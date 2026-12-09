@@ -102,7 +102,7 @@ jobs:
         continue-on-error: true
 
       - name: SonarQube Cloud Scan
-        uses: SonarSource/sonarqube-scan-action@e805d875275f728fac1885b413934be6d7c63f65 # v8.4.1
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: https://sonarcloud.io
@@ -120,7 +120,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: '1.26'
+          go-version-file: go.mod
           cache: true
 
       - name: Check code formatting
@@ -188,7 +188,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:18.6
+        image: postgres:18.7
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -249,7 +249,9 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: ${{ matrix.go-version }}
+          go-version-file: go.mod
+          go-version: ${{ matrix.go-version != '1.26' && matrix.go-version || '' }}
+          check-latest: ${{ matrix.go-version != '1.26' }}
           cache: true
 
       - name: Build
