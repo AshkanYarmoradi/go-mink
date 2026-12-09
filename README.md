@@ -99,7 +99,7 @@ Everything below is included, works together, and is covered by tests (**CI enfo
 
 ## Installation
 
-Requires **Go 1.26.12+** (matches `go.mod`; CI builds on the latest Go 1.26 and 1.27 patch releases).
+Requires **Go 1.26.12+**. CI builds with the minimum version in `go.mod` and the latest Go 1.27 patch release.
 
 ```bash
 go get go-mink.dev                      # core library (memory adapter included)
