@@ -620,6 +620,77 @@ repo, err := postgres.NewPostgresRepository[OrderSummary](db,
 err = repo.Migrate(ctx)
 ```
 
+### Atomic conditional updates
+
+Use `UpdateIf` when a projection shares a row with other writers. It checks the
+current row and writes only the named fields in one operation. The in-memory
+repository, PostgreSQL repository and its `WithTx` variant implement the optional
+`mink.ConditionalUpdater` interface. Existing `ReadModelRepository[T]`
+implementations can keep their current methods.
+
+For example, an order projection can advance a nullable version and record the
+first payment time. The table already exists and has a unique `order_id`. The
+caller supplies a transaction, the observed version and the new event data.
+
+```go
+type OrderPayment struct {
+    OrderID string     `mink:"order_id,pk"`
+    Version *int64     `mink:"version,nullable"`
+    PaidAt  *time.Time `mink:"paid_at,nullable"`
+    IsPaid  bool       `mink:"is_paid"`
+}
+
+func applyPayment(ctx context.Context, db *sql.DB, tx *sql.Tx, id string,
+    observed *int64, next int64, at time.Time, paid *bool) (bool, error) {
+    repo, err := postgres.NewPostgresRepository[OrderPayment](db,
+        postgres.WithTableName("order_payments"), postgres.WithAutoMigrate(false))
+    if err != nil {
+        return false, err
+    }
+
+    guard := mink.Filter{Field: "Version", Op: mink.FilterOpIsNull}
+    if observed != nil {
+        guard = mink.Filter{Field: "Version", Op: mink.FilterOpEq, Value: *observed}
+    }
+    changes := []mink.Assignment{
+        mink.Set("Version", next),
+        mink.SetIfNull("PaidAt", at),
+    }
+    if paid != nil {
+        changes = append(changes, mink.Set("IsPaid", *paid))
+    }
+    applied, err := repo.WithTx(tx).UpdateIf(ctx, id, []mink.Filter{guard}, changes...)
+    return applied, err
+}
+```
+
+- **A successful write** returns `true, nil`, even if the stored values stay
+  the same. In a transaction the write becomes durable when the caller commits.
+- **A missing ID or failed guard** returns `false, nil`. PostgreSQL also reports
+  zero affected rows if a [BEFORE UPDATE trigger suppresses the write](https://www.postgresql.org/docs/17/sql-update.html#SQL-UPDATE-OUTPUTS).
+  The application decides whether to reload, retry or insert a missing row.
+- **An error** preserves its cause for `errors.Is` and `errors.As`, including
+  cancellation, constraint violations and serialization failures. The caller
+  owns rollback and any retry of the entire transaction.
+
+Supply at least one guard and one assignment. All guards must match. Use
+`FilterOpEq` with a non-nil value or `FilterOpIsNull` without a value. Model
+nullable scalars as pointers to distinguish SQL `NULL` from zero. An `int64`
+version keeps its full precision.
+
+Use the exact exported Go field name or its mapped column name (the `mink`
+tag or default snake_case). For instance, `PaidAt` and `paid_at` name the same
+field. Unknown fields, unsupported filters, incompatible values, key changes
+and duplicate assignments return an error matching `mink.ErrInvalidQuery`.
+
+`Set` writes explicit values, including `false`, `0`, `""` and `nil` for pointer
+fields. Pass the field's Go type or the pointed-to value for a pointer field.
+`SetIfNull` checks the stored value at write time. Use `Set("PaidAt", at)`
+instead when a later event should replace an existing timestamp. Omitted
+columns, including columns outside the model, stay untouched.
+
+See [ADR-013](../adr/013-conditional-read-model-updates.md) for the adapter contract.
+
 ### Query Builder
 
 Fluent query construction:

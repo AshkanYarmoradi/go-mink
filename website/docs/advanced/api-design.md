@@ -478,15 +478,27 @@ if err := sub.Err(); err != nil {
 
 ```go
 // Generic repository for read models
-type Repository[T any] interface {
+type ReadModelRepository[T any] interface {
     Get(ctx context.Context, id string) (*T, error)
-    GetAll(ctx context.Context) ([]*T, error)
+    GetMany(ctx context.Context, ids []string) ([]*T, error)
     Find(ctx context.Context, query Query) ([]*T, error)
     FindOne(ctx context.Context, query Query) (*T, error)
-    Save(ctx context.Context, model *T) error
-    Delete(ctx context.Context, id string) error
     Count(ctx context.Context, query Query) (int64, error)
+    Insert(ctx context.Context, model *T) error
+    Update(ctx context.Context, id string, fn func(*T)) error
+    Upsert(ctx context.Context, model *T) error
+    Delete(ctx context.Context, id string) error
+    DeleteMany(ctx context.Context, query Query) (int64, error)
+    Clear(ctx context.Context) error
 }
+
+// Optional capability for guarded writes to one existing row.
+type ConditionalUpdater interface {
+    UpdateIf(ctx context.Context, id string, guards []Filter, changes ...Assignment) (bool, error)
+}
+
+func Set(field string, value any) Assignment
+func SetIfNull(field string, value any) Assignment
 
 // Query builder
 type Query struct {
@@ -516,6 +528,9 @@ query := mink.NewQuery().
     Build()
 items, err := repo.Find(ctx, query)
 ```
+
+See [atomic conditional updates](../core/read-models.md#atomic-conditional-updates)
+for guard validation, assignment semantics and a transaction example.
 
 `FilterOpContainsIgnoreCase` requires a string operand and returns
 `ErrInvalidQuery` for an invalid operand. See

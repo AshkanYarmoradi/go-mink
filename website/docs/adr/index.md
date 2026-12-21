@@ -33,6 +33,7 @@ Architecture Decision Records (ADRs) capture important architectural decisions m
 | [ADR-010](multi-tenancy) | Multi-tenancy via Metadata | Accepted | 2024-02-20 |
 | [ADR-011](audit-logging-middleware) | Audit Logging Middleware | Accepted | 2026-06-04 |
 | [ADR-012](012-case-insensitive-text-search.md) | Portable Case-Insensitive Text Search | Proposed | 2026-11-15 |
+| [ADR-013](013-conditional-read-model-updates.md) | Atomic Conditional Updates for Read Models | Proposed | 2026-12-21 |
 
 ## ADR Template
 
