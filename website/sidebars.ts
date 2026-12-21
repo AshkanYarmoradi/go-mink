@@ -57,6 +57,7 @@ const sidebars: SidebarsConfig = {
         "adr/error-handling",
         "adr/multi-tenancy",
         "adr/audit-logging-middleware",
+        "adr/conditional-read-model-updates",
       ],
     },
   ],
