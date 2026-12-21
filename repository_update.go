@@ -64,30 +64,33 @@ func updateModelFor(t reflect.Type) (*updateModel, error) {
 	}
 	m := &updateModel{fields: make(map[string]updateField)}
 	for i := range t.NumField() {
-		f := t.Field(i)
-		if !f.IsExported() {
-			continue
-		}
-		column, skip := readmodel.ColumnName(f)
-		if skip {
-			continue
-		}
-		for _, name := range []string{f.Name, column} {
-			if prev, ok := m.fields[name]; ok && prev.index != i {
-				return nil, fmt.Errorf("%w: ambiguous read-model field %q", ErrInvalidQuery, name)
-			}
-			m.fields[name] = updateField{column, i, f.Type}
-		}
-		_, options, _ := strings.Cut(f.Tag.Get("mink"), ",")
-		if slices.Contains(strings.Split(options, ","), "pk") {
-			if m.key != "" {
-				return nil, fmt.Errorf("%w: UpdateIf requires a single key", ErrInvalidQuery)
-			}
-			m.key = column
+		if err := m.addField(t.Field(i), i); err != nil {
+			return nil, err
 		}
 	}
 	updateModels.Store(t, m)
 	return m, nil
+}
+
+func (m *updateModel) addField(f reflect.StructField, index int) error {
+	column, skip := readmodel.ColumnName(f)
+	if !f.IsExported() || skip {
+		return nil
+	}
+	for _, name := range []string{f.Name, column} {
+		if prev, ok := m.fields[name]; ok && prev.index != index {
+			return fmt.Errorf("%w: ambiguous read-model field %q", ErrInvalidQuery, name)
+		}
+		m.fields[name] = updateField{column, index, f.Type}
+	}
+	_, options, _ := strings.Cut(f.Tag.Get("mink"), ",")
+	if slices.Contains(strings.Split(options, ","), "pk") {
+		if m.key != "" {
+			return fmt.Errorf("%w: UpdateIf requires a single key", ErrInvalidQuery)
+		}
+		m.key = column
+	}
+	return nil
 }
 
 // PrepareConditionalUpdate validates an UpdateIf request for a repository
@@ -111,28 +114,11 @@ func (m *updateModel) prepare(idColumn string, guards []Filter, changes []Assign
 	}
 	where := slices.Clone(guards)
 	for i, g := range where {
-		field, ok := m.fields[g.Field]
-		if !ok {
-			return nil, nil, &UnknownFilterFieldError{Field: g.Field}
+		guard, err := m.prepareGuard(g)
+		if err != nil {
+			return nil, nil, err
 		}
-		where[i].Field = field.column
-		switch g.Op {
-		case FilterOpEq:
-			value, err := field.value(g.Value)
-			if err != nil {
-				return nil, nil, err
-			}
-			if isNilValue(value) {
-				return nil, nil, fmt.Errorf("%w: use IS NULL for %q", ErrInvalidQuery, g.Field)
-			}
-			where[i].Value = value
-		case FilterOpIsNull:
-			if g.Value != nil {
-				return nil, nil, fmt.Errorf("%w: IS NULL takes no value", ErrInvalidQuery)
-			}
-		default:
-			return nil, nil, fmt.Errorf("%w: unsupported UpdateIf guard %q", ErrInvalidQuery, g.Op)
-		}
+		where[i] = guard
 	}
 
 	set := slices.Clone(changes)
@@ -156,6 +142,32 @@ func (m *updateModel) prepare(idColumn string, guards []Filter, changes []Assign
 		set[i].Field, set[i].Value = field.column, value
 	}
 	return where, set, nil
+}
+
+func (m *updateModel) prepareGuard(g Filter) (Filter, error) {
+	field, ok := m.fields[g.Field]
+	if !ok {
+		return Filter{}, &UnknownFilterFieldError{Field: g.Field}
+	}
+	switch g.Op {
+	case FilterOpEq:
+		value, err := field.value(g.Value)
+		if err != nil {
+			return Filter{}, err
+		}
+		if isNilValue(value) {
+			return Filter{}, fmt.Errorf("%w: use IS NULL for %q", ErrInvalidQuery, g.Field)
+		}
+		g.Value = value
+	case FilterOpIsNull:
+		if g.Value != nil {
+			return Filter{}, fmt.Errorf("%w: IS NULL takes no value", ErrInvalidQuery)
+		}
+	default:
+		return Filter{}, fmt.Errorf("%w: unsupported UpdateIf guard %q", ErrInvalidQuery, g.Op)
+	}
+	g.Field = field.column
+	return g, nil
 }
 
 // Normalize pointers and integer widths without passing through float64.
@@ -201,11 +213,9 @@ func (r *InMemoryRepository[T]) UpdateIf(ctx context.Context, id string, guards 
 	if err != nil {
 		return false, err
 	}
-	key := m.key
-	if key == "" {
-		key = m.fields["ID"].column
-	}
-	where, set, err := m.prepare(key, guards, changes)
+	// Only a pk tag identifies a key statically. The extractor below handles
+	// custom and derived keys, including models with an unrelated ID field.
+	where, set, err := m.prepare(m.key, guards, changes)
 	if err != nil {
 		return false, err
 	}

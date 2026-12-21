@@ -24,10 +24,6 @@ func ColumnName(field reflect.StructField) (name string, skip bool) {
 //   - "HTTPServer" -> "http_server"
 //   - "CustomerID" -> "customer_id"
 func SnakeCase(s string) string {
-	if s == "" {
-		return ""
-	}
-
 	var result strings.Builder
 	runes := []rune(s)
 
@@ -38,16 +34,9 @@ func SnakeCase(s string) string {
 	for i, r := range runes {
 		if i > 0 && isUpper(r) {
 			prev := runes[i-1]
-			var next rune
-			if i+1 < len(runes) {
-				next = runes[i+1]
-			}
-
-			// Insert underscore in two cases:
-			// 1) Transition from lower/digit to upper: "orderID" -> "order_id"
-			// 2) End of acronym before lower: "HTTPServer" -> "http_server"
-			if isLower(prev) || isDigit(prev) ||
-				(isUpper(prev) && next != 0 && isLower(next)) {
+			// Split before the last capital of an acronym, as in HTTPServer.
+			endsAcronym := isUpper(prev) && i+1 < len(runes) && isLower(runes[i+1])
+			if isLower(prev) || isDigit(prev) || endsAcronym {
 				result.WriteByte('_')
 			}
 		}

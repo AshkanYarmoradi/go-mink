@@ -45,6 +45,29 @@ func TestInMemoryRepository_UpdateIfConcurrent(t *testing.T) {
 	assert.Equal(t, int64(row.ItemCount), *row.Version)
 }
 
+func TestInMemoryRepository_UpdateIfCustomKey(t *testing.T) {
+	type item struct {
+		Key string
+		ID  string
+	}
+	ctx := t.Context()
+	repo := mink.NewInMemoryRepository(func(i *item) string { return i.Key })
+	require.NoError(t, repo.Insert(ctx, &item{Key: "a", ID: "old"}))
+	guard := []mink.Filter{{Field: "Key", Op: mink.FilterOpEq, Value: "a"}}
+	applied, err := repo.UpdateIf(ctx, "a", guard, mink.Set("ID", "new"))
+	require.NoError(t, err)
+	require.True(t, applied)
+
+	applied, err = repo.UpdateIf(ctx, "a", guard, mink.Set("ID", "partial"), mink.Set("Key", "b"))
+	assert.False(t, applied)
+	assert.ErrorIs(t, err, mink.ErrInvalidQuery)
+	row, err := repo.Get(ctx, "a")
+	require.NoError(t, err)
+	assert.Equal(t, &item{Key: "a", ID: "new"}, row)
+	_, err = repo.Get(ctx, "b")
+	assert.ErrorIs(t, err, mink.ErrNotFound)
+}
+
 func TestInMemoryRepository_UpdateIfDerivedKey(t *testing.T) {
 	type item struct {
 		Category string
