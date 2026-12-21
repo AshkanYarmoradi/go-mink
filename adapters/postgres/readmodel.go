@@ -14,6 +14,7 @@ import (
 	"time"
 
 	mink "go-mink.dev"
+	"go-mink.dev/internal/readmodel"
 )
 
 // dbExecutor abstracts database operations for both *sql.DB and *sql.Tx.
@@ -355,23 +356,20 @@ func (r *PostgresRepository[T]) buildTableSchema() (*TableSchema, error) {
 
 // parseFieldTag parses struct field tags and returns column configuration.
 func (r *PostgresRepository[T]) parseFieldTag(field reflect.StructField) (ColumnType, bool) {
+	name, skip := readmodel.ColumnName(field)
 	col := ColumnType{
-		Name:     toSnakeCase(field.Name),
+		Name:     name,
 		SQLType:  goTypeToSQL(field.Type),
 		Nullable: false,
 	}
 
 	tag := field.Tag.Get("mink")
-	if tag == "-" {
+	if skip {
 		return col, true // skip
 	}
 
 	if tag != "" {
 		parts := strings.Split(tag, ",")
-		if parts[0] != "" {
-			col.Name = parts[0]
-		}
-
 		for _, part := range parts[1:] {
 			switch {
 			case part == "pk":
@@ -1003,26 +1001,11 @@ func newFieldMapper(columns []string) *fieldMapper {
 	return &fieldMapper{colToIdx: colToIdx}
 }
 
-// getColumnName returns the column name for a struct field.
-func getColumnName(field reflect.StructField) (string, bool) {
-	tag := field.Tag.Get("mink")
-	if tag == "-" {
-		return "", true // skip
-	}
-	colName := toSnakeCase(field.Name)
-	if tag != "" {
-		if parts := strings.Split(tag, ","); parts[0] != "" {
-			colName = parts[0]
-		}
-	}
-	return colName, false
-}
-
 // buildScanPlan precomputes the per-column read plan once at construction: for
 // each column, columnField records the struct field index feeding it (-1 if no
 // exported field maps to it), and scanKinds records how a NULL is coalesced
 // (non-scanKindNone only for a `nullable` column whose field is a non-pointer
-// scalar). It resolves fields to columns with the same getColumnName +
+// scalar). It resolves fields to columns with the same readmodel.ColumnName +
 // fieldMapper logic getScanTargets used to run per row, so the plan is
 // drift-free and the scan path needs no reflection beyond addressing the row.
 func (r *PostgresRepository[T]) buildScanPlan() {
@@ -1039,7 +1022,7 @@ func (r *PostgresRepository[T]) buildScanPlan() {
 		if !field.IsExported() {
 			continue
 		}
-		colName, skip := getColumnName(field)
+		colName, skip := readmodel.ColumnName(field)
 		if skip {
 			continue
 		}
@@ -1173,7 +1156,7 @@ func (r *PostgresRepository[T]) extractValues(model *T) []interface{} {
 		if !field.IsExported() {
 			continue
 		}
-		colName, skip := getColumnName(field)
+		colName, skip := readmodel.ColumnName(field)
 		if skip {
 			continue
 		}
@@ -1233,7 +1216,7 @@ func (r *PostgresRepository[T]) fieldForColumn(colName string) (field, goType st
 		if !f.IsExported() {
 			continue
 		}
-		name, skip := getColumnName(f)
+		name, skip := readmodel.ColumnName(f)
 		if skip {
 			continue
 		}
@@ -1246,43 +1229,9 @@ func (r *PostgresRepository[T]) fieldForColumn(colName string) (field, goType st
 
 // Helper functions
 
-// toSnakeCase converts CamelCase to snake_case.
-// It handles acronyms like ID, HTTP, URL correctly:
-//   - "OrderID" -> "order_id"
-//   - "HTTPServer" -> "http_server"
-//   - "CustomerID" -> "customer_id"
+// toSnakeCase uses the same naming convention as conditional updates.
 func toSnakeCase(s string) string {
-	if s == "" {
-		return ""
-	}
-
-	var result strings.Builder
-	runes := []rune(s)
-
-	isUpper := func(r rune) bool { return r >= 'A' && r <= 'Z' }
-	isLower := func(r rune) bool { return r >= 'a' && r <= 'z' }
-	isDigit := func(r rune) bool { return r >= '0' && r <= '9' }
-
-	for i, r := range runes {
-		if i > 0 && isUpper(r) {
-			prev := runes[i-1]
-			var next rune
-			if i+1 < len(runes) {
-				next = runes[i+1]
-			}
-
-			// Insert underscore in two cases:
-			// 1) Transition from lower/digit to upper: "orderID" -> "order_id"
-			// 2) End of acronym before lower: "HTTPServer" -> "http_server"
-			if isLower(prev) || isDigit(prev) ||
-				(isUpper(prev) && next != 0 && isLower(next)) {
-				result.WriteByte('_')
-			}
-		}
-
-		result.WriteRune(r)
-	}
-	return strings.ToLower(result.String())
+	return readmodel.SnakeCase(s)
 }
 
 // safeIndexName creates a PostgreSQL-safe index name that respects the 63-character limit.
