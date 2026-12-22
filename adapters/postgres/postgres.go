@@ -1183,10 +1183,8 @@ func (a *PostgresAdapter) GetAppliedMigrations(ctx context.Context) ([]string, e
 	}
 
 	schemaQ := a.schemaQ
-	for _, stmt := range migrationSchemaStatements(a.schema) {
-		if _, err := a.db.ExecContext(ctx, stmt); err != nil {
-			return nil, fmt.Errorf("mink/postgres: failed to create migrations table: %w", err)
-		}
+	if err := a.ensureMigrationHistory(ctx, a.db); err != nil {
+		return nil, err
 	}
 
 	rows, err := a.db.QueryContext(ctx, "SELECT name FROM "+schemaQ+".migrations ORDER BY name")

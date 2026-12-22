@@ -580,6 +580,16 @@ type MigrationAdapter interface {
 	ExecuteSQL(ctx context.Context, sql string) error
 }
 
+// AtomicMigrationAdapter optionally executes a migration and changes its history
+// in one transaction. Each script must leave transaction control to the adapter.
+type AtomicMigrationAdapter interface {
+	// ApplyMigrationAtomic applies a pending migration and records its name.
+	ApplyMigrationAtomic(ctx context.Context, name, script string) error
+
+	// RollbackMigrationAtomic runs the latest migration's down script and removes its record.
+	RollbackMigrationAtomic(ctx context.Context, name, script string) error
+}
+
 // SchemaProvider generates database-specific schema SQL.
 type SchemaProvider interface {
 	// GenerateSchema returns the DDL for the event store schema.
