@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"go-mink.dev/internal/readmodel"
 )
@@ -25,7 +24,7 @@ type ConditionalUpdater interface {
 	UpdateIf(ctx context.Context, id string, guards []Filter, changes ...Assignment) (bool, error)
 }
 
-// Assignment describes one field to write with UpdateIf.
+// Assignment describes one field to write in a guarded update.
 type Assignment struct {
 	Field  string
 	Value  any
@@ -60,7 +59,7 @@ func updateModelFor(t reflect.Type) (*updateModel, error) {
 		return cached.(*updateModel), nil
 	}
 	if t.Kind() != reflect.Struct {
-		return nil, fmt.Errorf("%w: UpdateIf requires a struct model", ErrInvalidQuery)
+		return nil, fmt.Errorf("%w: a guarded update requires a struct model", ErrInvalidQuery)
 	}
 	m := &updateModel{fields: make(map[string]updateField)}
 	for i := range t.NumField() {
@@ -86,7 +85,7 @@ func (m *updateModel) addField(f reflect.StructField, index int) error {
 	_, options, _ := strings.Cut(f.Tag.Get("mink"), ",")
 	if slices.Contains(strings.Split(options, ","), "pk") {
 		if m.key != "" {
-			return fmt.Errorf("%w: UpdateIf requires a single key", ErrInvalidQuery)
+			return fmt.Errorf("%w: a guarded update requires a single key", ErrInvalidQuery)
 		}
 		m.key = column
 	}
@@ -98,50 +97,46 @@ func (m *updateModel) addField(f reflect.StructField, index int) error {
 // model's field types. idColumn is the configured key column. A mink pk tag
 // also protects the tagged field. Invalid requests wrap ErrInvalidQuery.
 func PrepareConditionalUpdate[T any](idColumn string, guards []Filter, changes []Assignment) ([]Filter, []Assignment, error) {
-	m, err := updateModelFor(reflect.TypeFor[T]())
+	guard, err := UpdateIfPredicate(guards)
 	if err != nil {
 		return nil, nil, err
 	}
-	if field, ok := m.fields[idColumn]; !ok || field.column != idColumn {
-		return nil, nil, fmt.Errorf("%w: unknown key column %q", ErrInvalidQuery, idColumn)
+	where, set, err := PreparePredicateUpdate[T](idColumn, guard, changes)
+	if err != nil {
+		return nil, nil, err
 	}
-	return m.prepare(idColumn, guards, changes)
+	filters := make([]Filter, len(where.And))
+	for i, child := range where.And {
+		filters[i] = *child.Filter
+	}
+	return filters, set, nil
 }
 
-func (m *updateModel) prepare(idColumn string, guards []Filter, changes []Assignment) ([]Filter, []Assignment, error) {
-	if len(guards) == 0 || len(changes) == 0 {
-		return nil, nil, fmt.Errorf("%w: UpdateIf requires guards and assignments", ErrInvalidQuery)
+func (m *updateModel) prepareAssignments(idColumn string, changes []Assignment) ([]Assignment, error) {
+	if len(changes) == 0 {
+		return nil, fmt.Errorf("%w: an update requires assignments", ErrInvalidQuery)
 	}
-	where := slices.Clone(guards)
-	for i, g := range where {
-		guard, err := m.prepareGuard(g)
-		if err != nil {
-			return nil, nil, err
-		}
-		where[i] = guard
-	}
-
 	set := slices.Clone(changes)
 	seen := make(map[string]bool, len(set))
 	for i, a := range set {
 		field, ok := m.fields[a.Field]
 		if !ok {
-			return nil, nil, fmt.Errorf("%w: unknown assignment field %q", ErrInvalidQuery, a.Field)
+			return nil, fmt.Errorf("%w: unknown assignment field %q", ErrInvalidQuery, a.Field)
 		}
 		if field.column == idColumn || field.column == m.key {
-			return nil, nil, fmt.Errorf("%w: cannot assign key %q", ErrInvalidQuery, a.Field)
+			return nil, fmt.Errorf("%w: cannot assign key %q", ErrInvalidQuery, a.Field)
 		}
 		if seen[field.column] {
-			return nil, nil, fmt.Errorf("%w: duplicate assignment to %q", ErrInvalidQuery, field.column)
+			return nil, fmt.Errorf("%w: duplicate assignment to %q", ErrInvalidQuery, field.column)
 		}
 		seen[field.column] = true
 		value, err := field.value(a.Value)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		set[i].Field, set[i].Value = field.column, value
 	}
-	return where, set, nil
+	return set, nil
 }
 
 func (m *updateModel) prepareGuard(g Filter) (Filter, error) {
@@ -150,7 +145,7 @@ func (m *updateModel) prepareGuard(g Filter) (Filter, error) {
 		return Filter{}, &UnknownFilterFieldError{Field: g.Field}
 	}
 	switch g.Op {
-	case FilterOpEq:
+	case FilterOpEq, FilterOpNe, FilterOpLt, FilterOpLte, FilterOpGt, FilterOpGte:
 		value, err := field.value(g.Value)
 		if err != nil {
 			return Filter{}, err
@@ -158,13 +153,16 @@ func (m *updateModel) prepareGuard(g Filter) (Filter, error) {
 		if isNilValue(value) {
 			return Filter{}, fmt.Errorf("%w: use IS NULL for %q", ErrInvalidQuery, g.Field)
 		}
+		if g.Op != FilterOpEq && g.Op != FilterOpNe && !orderedUpdateValue(value) {
+			return Filter{}, fmt.Errorf("%w: cannot order field %q", ErrInvalidQuery, g.Field)
+		}
 		g.Value = value
-	case FilterOpIsNull:
+	case FilterOpIsNull, FilterOpIsNotNull:
 		if g.Value != nil {
-			return Filter{}, fmt.Errorf("%w: IS NULL takes no value", ErrInvalidQuery)
+			return Filter{}, fmt.Errorf("%w: %s takes no value", ErrInvalidQuery, g.Op)
 		}
 	default:
-		return Filter{}, fmt.Errorf("%w: unsupported UpdateIf guard %q", ErrInvalidQuery, g.Op)
+		return Filter{}, fmt.Errorf("%w: unsupported update guard %q", ErrInvalidQuery, g.Op)
 	}
 	g.Field = field.column
 	return g, nil
@@ -209,62 +207,11 @@ func (f updateField) value(value any) (any, error) {
 // UpdateIf checks the guards and applies the assignments under one write lock.
 // The key extracted by the repository must remain unchanged.
 func (r *InMemoryRepository[T]) UpdateIf(ctx context.Context, id string, guards []Filter, changes ...Assignment) (bool, error) {
-	m, err := updateModelFor(reflect.TypeFor[T]())
+	guard, err := UpdateIfPredicate(guards)
 	if err != nil {
 		return false, err
 	}
-	// Only a pk tag identifies a key statically. The extractor below handles
-	// custom and derived keys, including models with an unrelated ID field.
-	where, set, err := m.prepare(m.key, guards, changes)
-	if err != nil {
-		return false, err
-	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	row, ok := r.data[id]
-	if !ok {
-		return false, nil
-	}
-	next := *row
-	v := reflect.ValueOf(&next).Elem()
-	for _, g := range where {
-		current := v.Field(m.fields[g.Field].index).Interface()
-		if g.Op == FilterOpIsNull {
-			if !isNilValue(current) {
-				return false, nil
-			}
-		} else if !equalUpdateValue(current, g.Value) {
-			return false, nil
-		}
-	}
-	for _, a := range set {
-		field := v.Field(m.fields[a.Field].index)
-		if !a.IfNull || isNilValue(field.Interface()) {
-			field.Set(reflect.ValueOf(a.Value))
-		}
-	}
-	// The extractor may compute a key from fields without a pk tag.
-	if r.getID(&next) != id {
-		return false, fmt.Errorf("%w: UpdateIf cannot change the model ID", ErrInvalidQuery)
-	}
-	*row = next
-	return true, nil
-}
-
-func equalUpdateValue(current, expected any) bool {
-	switch t := current.(type) {
-	case time.Time:
-		want, ok := expected.(time.Time)
-		return ok && t.Equal(want)
-	case *time.Time:
-		want, ok := expected.(*time.Time)
-		return ok && t != nil && want != nil && t.Equal(*want)
-	}
-	return reflect.DeepEqual(current, expected)
+	return r.UpdateWhere(ctx, id, guard, changes...)
 }
 
 var _ ConditionalUpdater = (*InMemoryRepository[any])(nil)
