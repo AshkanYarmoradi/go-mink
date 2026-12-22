@@ -361,8 +361,8 @@ Database schema migration management.
 ```bash
 $ mink migrate create add_customer_index
 
-Created migrations/20260107120000_add_customer_index.sql
-Created migrations/20260107120000_add_customer_index.down.sql
+Created migrations/003_20260107120000_add_customer_index.sql
+Created migrations/003_20260107120000_add_customer_index.down.sql
 ```
 
 **With SQL content:**
@@ -386,6 +386,9 @@ All migrations applied successfully.
 
 # Apply specific number of migrations
 $ mink migrate up --steps 1
+
+# Commit each PostgreSQL file and its history record together
+$ mink migrate up --atomic
 ```
 
 #### Rollback Migrations
@@ -415,8 +418,60 @@ $ mink migrate down --steps 2 --yes
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--steps` | `-n` | Number of migrations to roll back (default 1) |
+| `--atomic` | | Commit each down script and removal of its history record together |
 | `--yes` | `-y` | Skip the rollback confirmation prompt |
 | `--non-interactive` | | Skip interactive elements, including the confirmation |
+
+#### Atomic PostgreSQL migrations
+
+Use explicit SQL to rename a read model column or change its type. For example,
+suppose `projections.orders.qty` is an `integer`. Run `mink migrate create widen_quantity`
+and edit both generated files. In the up file (`.sql`), rename the column and widen it.
+
+```sql
+ALTER TABLE projections.orders RENAME COLUMN qty TO quantity;
+ALTER TABLE projections.orders
+  ALTER COLUMN quantity TYPE bigint USING quantity::bigint;
+```
+
+In the matching `.down.sql` file, restore the original type and name.
+
+```sql
+ALTER TABLE projections.orders
+  ALTER COLUMN quantity TYPE integer USING quantity::integer;
+ALTER TABLE projections.orders RENAME COLUMN quantity TO qty;
+```
+
+Check that this migration is next in order before applying it. Coordinate the rename
+with readers and writers that use the old column name.
+
+```bash
+mink migrate status
+mink migrate up --atomic --steps 1
+
+# To undo the latest migration, review and confirm the rollback
+mink migrate down --atomic --steps 1
+```
+
+`--atomic` runs each file and its history change in one PostgreSQL transaction.
+By default the CLI executes SQL and updates history separately. In atomic mode,
+the runner locks the history table and checks that the file is still pending
+on the way up or still the latest applied migration on the way down. A missing
+down file stops the rollback. Empty scripts and comment-only templates are
+rejected in both directions.
+
+If a statement fails, PostgreSQL rolls back that file and its history change.
+The CLI stops and earlier files stay committed. For example, a quantity outside
+the `integer` range prevents the down migration from completing. The column
+remains `quantity bigint` and the migration stays applied. Check `mink migrate status`,
+resolve the data issue, then retry.
+
+Use trusted SQL files and leave transaction control to the adapter. Atomic
+mode uses PostgreSQL's `plpgsql` language to execute the file inside the
+transaction. The server rejects transaction commands such as `BEGIN`,
+`COMMIT` and `ROLLBACK` in the script. Run statements that
+require execution outside a transaction, such as `CREATE INDEX CONCURRENTLY`,
+separately.
 
 :::note Security note
 Migration names are read back from the migrations table and must match

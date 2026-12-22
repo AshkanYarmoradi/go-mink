@@ -36,6 +36,7 @@ const sidebars: SidebarsConfig = {
       items: [
         "guide/testing",
         "guide/cli",
+        "guide/backfills",
         "guide/benchmarks",
       ],
     },
