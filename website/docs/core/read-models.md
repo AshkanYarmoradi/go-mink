@@ -691,6 +691,74 @@ columns, including columns outside the model, stay untouched.
 
 See [ADR-013](../adr/013-conditional-read-model-updates.md) for the adapter contract.
 
+### Grouped conditions and bulk updates
+
+Use `UpdateWhere` when an update to one ID needs alternatives or an ordered
+comparison. For example, a projection that receives complete snapshots can
+accept a newer version even if it missed an intermediate snapshot.
+
+```go
+func applySnapshot(ctx context.Context, repo mink.GuardedUpdater,
+    id string, next int64, paid bool) (bool, error) {
+    newer := mink.Or(
+        mink.Where("Version", mink.FilterOpIsNull, nil),
+        mink.Where("Version", mink.FilterOpLt, next),
+    )
+    return repo.UpdateWhere(ctx, id, newer,
+        mink.Set("Version", next), mink.Set("IsPaid", paid))
+}
+```
+
+The ID applies to every branch. Use an exact version check when each
+intermediate event must be processed. `UpdateIf` keeps its existing equality
+and null checks.
+
+Use `UpdateMany` to apply the same assignments to all rows matching a
+predicate. This example initializes the version on legacy, unpaid orders.
+
+```go
+func initializeVersions(ctx context.Context, repo mink.BulkUpdater) (int64, error) {
+    legacy := mink.And(
+        mink.Where("Version", mink.FilterOpIsNull, nil),
+        mink.Where("IsPaid", mink.FilterOpEq, false),
+    )
+    return repo.UpdateMany(ctx, legacy, mink.Set("Version", int64(0)))
+}
+```
+
+The count includes accepted writes that preserve the stored values. PostgreSQL
+executes one parameterized `UPDATE`. A constraint failure rolls back the whole
+statement. Memory stages all changes under one lock before publishing them.
+Both methods support `WithTx(tx)` on PostgreSQL and use the same assignment
+and field rules as `UpdateIf`.
+
+Combine `mink.Where` conditions with `mink.And` and `mink.Or`. Empty groups,
+missing assignments and invalid branches return `mink.ErrInvalidQuery`.
+Use `FilterOpEq` and `FilterOpNe` for equality and inequality. Numeric, string
+and time fields also support `FilterOpLt`, `FilterOpLte`, `FilterOpGt` and
+`FilterOpGte`. String order follows the column collation in PostgreSQL and Go
+string order in memory. Ordinary comparisons skip nulls. Pass `nil` with
+`FilterOpIsNull` or `FilterOpIsNotNull` to test for nulls explicitly.
+
+### Insert if absent
+
+Use `mink.ConditionalInserter[T]` to seed a row without overwriting an existing
+projection. The memory repository, PostgreSQL and its `WithTx` variant all
+implement this capability.
+
+```go
+inserted, err := repo.InsertIfAbsent(ctx, &OrderPayment{OrderID: id})
+```
+
+A duplicate ID returns `false, nil` and leaves the existing row and caller's
+transaction intact. PostgreSQL targets the configured unique key with
+`ON CONFLICT`. A violation of another unique constraint on a new ID returns
+the database error.
+
+For computed values or a large table, use a [resumable backfill](../guide/backfills.md)
+to preview and checkpoint batches. Use [explicit SQL migrations](../guide/cli.md#atomic-postgresql-migrations)
+to rename columns or change their types.
+
 ### Query Builder
 
 Fluent query construction:
