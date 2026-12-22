@@ -500,6 +500,31 @@ type ConditionalUpdater interface {
 func Set(field string, value any) Assignment
 func SetIfNull(field string, value any) Assignment
 
+func Where(field string, op FilterOp, value any) Predicate
+func And(guards ...Predicate) Predicate
+func Or(guards ...Predicate) Predicate
+
+type GuardedUpdater interface {
+    UpdateWhere(ctx context.Context, id string, guard Predicate, changes ...Assignment) (bool, error)
+}
+
+type BulkUpdater interface {
+    UpdateMany(ctx context.Context, guard Predicate, changes ...Assignment) (int64, error)
+}
+
+type ConditionalInserter[T any] interface {
+    InsertIfAbsent(ctx context.Context, model *T) (bool, error)
+}
+
+type BackfillRepository[T any] interface {
+    GuardedUpdater
+    ValidateUpdate(guard Predicate, changes ...Assignment) error
+    BackfillPage(ctx context.Context, after *string, limit int) ([]BackfillRow[T], error)
+}
+
+func RunBackfill[T any](ctx context.Context, repo BackfillRepository[T], opts BackfillOptions,
+    plan func(context.Context, *T) (BackfillPatch, error)) (BackfillProgress, error)
+
 // Query builder
 type Query struct {
     Filters      []Filter
@@ -530,7 +555,8 @@ items, err := repo.Find(ctx, query)
 ```
 
 See [atomic conditional updates](../core/read-models.md#atomic-conditional-updates)
-for guard validation, assignment semantics and a transaction example.
+for guard validation, assignment semantics and a transaction example. See
+[read-model backfills](../guide/backfills.md) for dry runs, checkpoints and replay.
 
 `FilterOpContainsIgnoreCase` requires a string operand and returns
 `ErrInvalidQuery` for an invalid operand. See

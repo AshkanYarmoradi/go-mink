@@ -215,6 +215,7 @@ type MigrationEnv struct {
 	Config        *config.Config
 	Cwd           string
 	MigrationsDir string
+	atomic        adapters.AtomicMigrationAdapter
 	cleanup       func()
 }
 

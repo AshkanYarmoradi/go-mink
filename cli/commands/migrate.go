@@ -13,6 +13,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
 	"github.com/spf13/cobra"
+	"go-mink.dev/adapters"
 	"go-mink.dev/cli/styles"
 	"go-mink.dev/cli/ui"
 )
@@ -39,9 +40,24 @@ Examples:
 	return requireSubcommand(cmd)
 }
 
+const atomicMigrationHelp = "Commit each SQL file and its history change in one transaction (omit transaction commands in scripts)"
+
+func (env *MigrationEnv) configureAtomic(enabled bool) error {
+	env.atomic = nil
+	if !enabled {
+		return nil
+	}
+	adapter, ok := env.Adapter.(adapters.AtomicMigrationAdapter)
+	if !ok {
+		return fmt.Errorf("the configured database adapter does not support --atomic migrations")
+	}
+	env.atomic = adapter
+	return nil
+}
+
 func newMigrateUpCommand() *cobra.Command {
 	var steps int
-	var nonInteractive bool
+	var nonInteractive, atomic bool
 
 	cmd := &cobra.Command{
 		Use:   "up",
@@ -61,6 +77,9 @@ By default, applies all pending migrations. Use --steps to limit.`,
 				return nil
 			}
 			defer env.Close()
+			if err := env.configureAtomic(atomic); err != nil {
+				return err
+			}
 
 			// Show spinner while connecting (skip if --non-interactive)
 			if !nonInteractive {
@@ -82,6 +101,7 @@ By default, applies all pending migrations. Use --steps to limit.`,
 	}
 
 	cmd.Flags().IntVarP(&steps, "steps", "n", 0, "Number of migrations to apply (0 = all)")
+	cmd.Flags().BoolVar(&atomic, "atomic", false, atomicMigrationHelp)
 	cmd.Flags().BoolVar(&nonInteractive, "non-interactive", false, "Skip interactive elements (for scripting)")
 
 	return cmd
@@ -91,10 +111,8 @@ By default, applies all pending migrations. Use --steps to limit.`,
 // adapter. If steps > 0, at most that many migrations are applied. It is
 // separated from the cobra closure so the apply/record logic is unit-testable.
 //
-// A RecordMigration failure is fatal: the migration SQL was already executed,
-// so a failure to record leaves the recorded state inconsistent with the
-// database. Applying further migrations could re-run non-idempotent SQL on the
-// next invocation, so this returns an error and stops immediately.
+// Without --atomic, failure to record a migration can leave the database
+// inconsistent with its history. Stop on the first error in either mode.
 func runMigrateUp(ctx context.Context, env *MigrationEnv, steps int) error {
 	pending, err := getPendingMigrations(ctx, env.Adapter, env.MigrationsDir)
 	if err != nil {
@@ -121,25 +139,36 @@ func runMigrateUp(ctx context.Context, env *MigrationEnv, steps int) error {
 			return fmt.Errorf("failed to read migration: %w", err)
 		}
 
-		// Execute migration using adapter
-		if err := env.Adapter.ExecuteSQL(ctx, string(content)); err != nil {
+		if err := env.applyMigration(ctx, m.Name, string(content)); err != nil {
 			styles.Println(styles.ErrorStyle.Render("FAILED"))
-			return fmt.Errorf("migration failed: %w", err)
-		}
-
-		// Record migration using adapter. A failure here is fatal (see the
-		// function doc): stop and surface the error so the operator knows the
-		// recorded state is inconsistent.
-		if err := env.Adapter.RecordMigration(ctx, m.Name); err != nil {
-			styles.Println(styles.ErrorStyle.Render("FAILED"))
-			return fmt.Errorf("migration %q applied but failed to record (recorded state is now inconsistent; "+
-				"reconcile the migrations table before retrying): %w", m.Name, err)
+			return err
 		}
 		styles.Println(styles.SuccessStyle.Render("OK"))
 	}
 
 	styles.Println()
 	styles.Println(styles.FormatSuccess(fmt.Sprintf("Applied %d migration(s)", len(pending))))
+	return nil
+}
+
+func (env *MigrationEnv) applyMigration(ctx context.Context, name, script string) error {
+	if env.atomic != nil {
+		// Down migrations must be able to resolve every recorded name.
+		if err := validateMigrationName(name); err != nil {
+			return err
+		}
+		if err := env.atomic.ApplyMigrationAtomic(ctx, name, script); err != nil {
+			return fmt.Errorf("atomic migration %q failed: %w", name, err)
+		}
+		return nil
+	}
+	if err := env.Adapter.ExecuteSQL(ctx, script); err != nil {
+		return fmt.Errorf("migration failed: %w", err)
+	}
+	if err := env.Adapter.RecordMigration(ctx, name); err != nil {
+		return fmt.Errorf("migration %q applied but failed to record (recorded state is now inconsistent; "+
+			"reconcile the migrations table before retrying): %w", name, err)
+	}
 	return nil
 }
 
@@ -156,8 +185,7 @@ func newMigrateDownCommand() *cobra.Command {
 // confirmer so the confirmation flow can be exercised without a terminal.
 func newMigrateDownCommandWithConfirm(confirm rollbackConfirmer) *cobra.Command {
 	var steps int
-	var nonInteractive bool
-	var yes bool
+	var nonInteractive, yes, atomic bool
 
 	cmd := &cobra.Command{
 		Use:   "down",
@@ -181,12 +209,16 @@ skip the prompt when scripting.`,
 				return nil
 			}
 			defer env.Close()
+			if err := env.configureAtomic(atomic); err != nil {
+				return err
+			}
 
 			return runMigrateDown(ctx, env, steps, resolveRollbackConfirmer(confirm, yes, nonInteractive))
 		},
 	}
 
 	cmd.Flags().IntVarP(&steps, "steps", "n", 1, "Number of migrations to rollback")
+	cmd.Flags().BoolVar(&atomic, "atomic", false, atomicMigrationHelp)
 	cmd.Flags().BoolVar(&nonInteractive, "non-interactive", false, "Skip interactive elements, including the rollback confirmation (for scripting)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Skip the rollback confirmation prompt")
 
@@ -261,31 +293,41 @@ func runMigrateDown(ctx context.Context, env *MigrationEnv, steps int, confirm r
 			styles.Println(styles.ErrorStyle.Render("FAILED"))
 			return fmt.Errorf("refusing to run down migration for %q: %w", m.Name, err)
 		}
-		if _, err := os.Stat(downPath); os.IsNotExist(err) {
+		content, err := os.ReadFile(downPath)
+		if os.IsNotExist(err) && env.atomic == nil {
 			styles.Println(styles.WarningStyle.Render("SKIPPED (no down migration)"))
 			continue
 		}
-
-		content, err := os.ReadFile(downPath)
 		if err != nil {
 			styles.Println(styles.ErrorStyle.Render("FAILED"))
 			return fmt.Errorf("failed to read down migration: %w", err)
 		}
 
-		if err := env.Adapter.ExecuteSQL(ctx, string(content)); err != nil {
+		if err := env.rollbackMigration(ctx, m.Name, string(content)); err != nil {
 			styles.Println(styles.ErrorStyle.Render("FAILED"))
-			return fmt.Errorf("rollback failed: %w", err)
-		}
-
-		if err := env.Adapter.RemoveMigrationRecord(ctx, m.Name); err != nil {
-			styles.Println(styles.ErrorStyle.Render("FAILED"))
-			return fmt.Errorf("failed to remove migration record %q (schema rolled back but the record remains — the migrations table is now inconsistent): %w", m.Name, err)
+			return err
 		}
 		styles.Println(styles.SuccessStyle.Render("OK"))
 	}
 
 	styles.Println()
 	styles.Println(styles.FormatSuccess("Rollback complete"))
+	return nil
+}
+
+func (env *MigrationEnv) rollbackMigration(ctx context.Context, name, script string) error {
+	if env.atomic != nil {
+		if err := env.atomic.RollbackMigrationAtomic(ctx, name, script); err != nil {
+			return fmt.Errorf("atomic rollback %q failed: %w", name, err)
+		}
+		return nil
+	}
+	if err := env.Adapter.ExecuteSQL(ctx, script); err != nil {
+		return fmt.Errorf("rollback failed: %w", err)
+	}
+	if err := env.Adapter.RemoveMigrationRecord(ctx, name); err != nil {
+		return fmt.Errorf("failed to remove migration record %q (schema rolled back but the record remains — the migrations table is now inconsistent): %w", name, err)
+	}
 	return nil
 }
 

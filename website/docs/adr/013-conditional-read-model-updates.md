@@ -43,11 +43,16 @@ against an empty repository of `readmodeltest.Order`. Durable adapters also need
 real-engine tests with independent connections, competing and disjoint writers,
 rollback, commit, constraint failures and extra columns.
 
+Adapters that support [grouped conditions and bulk updates](../core/read-models.md#grouped-conditions-and-bulk-updates)
+can use `mink.PreparePredicateUpdate[T]` to validate every branch before writing.
+Run `readmodeltest.AssertPredicateUpdates(t, repo)` against a fresh store. Test
+`InsertIfAbsent` with `readmodeltest.AssertInsertIfAbsent(t, repo, other)` using
+two writers on the same empty store.
+
 ## Follow-on work
 
-- **Insert-if-absent and counters.** A conflict on the declared key should leave
-  the transaction usable and return unapplied. Surface other constraint errors.
-  Concurrent increments should preserve every increment and return the new value.
+- **Counters.** Concurrent increments should preserve every increment and
+  return the new value.
 - **Claims and leases.** Test bounded batches, one owner per job, expired lease
   recovery and rejection of stale completion for fulfilment, retention,
   reconciliation and lifecycle mail workers.
@@ -55,7 +60,7 @@ rollback, commit, constraint failures and extra columns.
   another engine. Evaluate MySQL/InnoDB for multi-worker workloads and SQLite
   for embedded use with a single writer. Event-store adapters also need tests
   for expected-version appends, ordered replay, checkpoints and rollback.
-- **Queries.** Consider grouped predicates, streaming, stable cursor pagination,
+- **Read queries.** Consider grouped predicates, streaming, stable cursor pagination,
   typed aggregates and event-history filters separately as callers need them.
   Catalogs, backups and application-specific migrations and business rules
   stay with their existing owners.
