@@ -1425,26 +1425,28 @@ func (r *PostgresRepository[T]) getWithExecutor(ctx context.Context, exec dbExec
 	return model, nil
 }
 
-// insertWithExecutor creates a new read model using the provided executor.
-func (r *PostgresRepository[T]) insertWithExecutor(ctx context.Context, exec dbExecutor, model *T) error {
+// buildInsertQuery builds the common INSERT before any conflict clause.
+func (r *PostgresRepository[T]) buildInsertQuery() string {
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
 
 	cols := make([]string, len(r.columns))
 	placeholders := make([]string, len(r.columns))
-	values := r.extractValues(model)
 
 	for i, col := range r.columns {
 		cols[i] = quoteIdentifier(col)
 		placeholders[i] = fmt.Sprintf("$%d", i+1)
 	}
 
-	query := fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s)`,
+	return fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s)`,
 		tableQ,
 		strings.Join(cols, ", "),
 		strings.Join(placeholders, ", "),
 	)
+}
 
-	_, err := exec.ExecContext(ctx, query, values...)
+// insertWithExecutor creates a new read model using the provided executor.
+func (r *PostgresRepository[T]) insertWithExecutor(ctx context.Context, exec dbExecutor, model *T) error {
+	_, err := exec.ExecContext(ctx, r.buildInsertQuery(), r.extractValues(model)...)
 	if err != nil {
 		// Detect a PRIMARY KEY / UNIQUE violation via SQLState 23505
 		// (isUniqueViolation also falls back to a string match for non-pgconn
