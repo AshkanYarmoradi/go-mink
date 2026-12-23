@@ -49,13 +49,15 @@ Run `readmodeltest.AssertPredicateUpdates(t, repo)` against a fresh store. Test
 `InsertIfAbsent` with `readmodeltest.AssertInsertIfAbsent(t, repo, other)` using
 two writers on the same empty store.
 
+For computed updates, handle the normalized `mink.IntegerExpression`
+operand explicitly or reject it before executing a write. Run
+`readmodeltest.AssertComputedUpdates` on an empty repository. The
+[counter](../guide/computed-writes.md) and [lease](../guide/queue-claims.md)
+capabilities use separate interfaces so an adapter can advertise only the
+guarantees it implements.
+
 ## Follow-on work
 
-- **Counters.** Concurrent increments should preserve every increment and
-  return the new value.
-- **Claims and leases.** Test bounded batches, one owner per job, expired lease
-  recovery and rejection of stale completion for fulfilment, retention,
-  reconciliation and lifecycle mail workers.
 - **Additional storage engines.** Run the same write contract before advertising
   another engine. Evaluate MySQL/InnoDB for multi-worker workloads and SQLite
   for embedded use with a single writer. Event-store adapters also need tests
