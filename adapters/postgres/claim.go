@@ -80,6 +80,13 @@ func (r *PostgresRepository[T]) prepareClaim(opts mink.ClaimOptions) (claimPlan,
 	if err != nil {
 		return claimPlan{}, err
 	}
+	_, keyIndex, err := r.modelField(key)
+	if err != nil {
+		return claimPlan{}, err
+	}
+	if r.modelType.Field(keyIndex).Type.Kind() != reflect.String {
+		return claimPlan{}, fmt.Errorf("%w: claim requires a string key", mink.ErrInvalidQuery)
+	}
 	lease, err := r.leaseFields(opts.Lease)
 	if err != nil {
 		return claimPlan{}, err

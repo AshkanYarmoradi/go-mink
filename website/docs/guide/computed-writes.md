@@ -39,10 +39,31 @@ returns `nil, nil`. PostgreSQL reads `RETURNING` in the same statement.
 The memory adapter takes a snapshot under its write lock. Treat nested
 references in the snapshot as read-only.
 
+Some applications retain the last token to resolve repeated acknowledgements
+until another worker claims the row. For that policy, guard on the token and
+the current revision, advance only through the revision the worker saw, and
+clear the deadline alone.
+
+```go
+applied, err := repo.UpdateWhere(ctx, id, mink.And(
+    mink.Where("Token", mink.FilterOpEq, token),
+    mink.Where("Revision", mink.FilterOpGte, observed),
+), mink.Maximum("Completed", observed), mink.Set("Until", nil))
+```
+
+An acknowledgement of revision 4 while revision 5 is current leaves 5
+pending. A replaced token cannot clear another worker's lease. This policy
+accepts a matching token even after expiry. Use the
+[active lease fence](./queue-claims.md) when expiry must invalidate it.
+
+## Integer semantics
+
 Integer math is exact. Use signed `int16`, `int32` or `int64` backed by
 `smallint`, `integer` or `bigint` respectively. The default `int` mapping
 uses the 32-bit range. Pointers support NULL. Incrementing NULL leaves
 it NULL and taking the maximum of NULL and a value stores the value.
+Custom SQL type tags must match the integer width. On externally managed
+tables, ensure the actual database types match the model.
 Operands must fit the column. Result overflow fails the entire operation,
 including a bulk patch. PostgreSQL reports SQLSTATE `22003`.
 

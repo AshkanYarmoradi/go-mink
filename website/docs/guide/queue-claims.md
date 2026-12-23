@@ -102,7 +102,8 @@ as `postgres.Select`. Supply a nonempty eligibility condition, a positive limit
 and an order over the queue ending in its unique key. Return at least that key
 and the token. Name the lease fields and the destination version on the queue.
 The optional version pair copies one signed, non-null integer from the snapshot
-into a compatible field. Omit both fields if the lease alone is sufficient.
+into a compatible field. Rows with a NULL source version are ineligible.
+Omit both fields if the lease alone is sufficient.
 
 ```go
 type Dispatch struct {

@@ -314,7 +314,7 @@ func (r *PostgresRepository[T]) buildTableSchema() (*TableSchema, error) {
 			continue
 		}
 
-		col, skip := r.parseFieldTag(field)
+		col, skip := parseFieldTag(field)
 		if skip {
 			continue
 		}
@@ -355,7 +355,7 @@ func (r *PostgresRepository[T]) buildTableSchema() (*TableSchema, error) {
 }
 
 // parseFieldTag parses struct field tags and returns column configuration.
-func (r *PostgresRepository[T]) parseFieldTag(field reflect.StructField) (ColumnType, bool) {
+func parseFieldTag(field reflect.StructField) (ColumnType, bool) {
 	name, skip := readmodel.ColumnName(field)
 	col := ColumnType{
 		Name:     name,

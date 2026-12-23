@@ -234,3 +234,59 @@ func TestClaimJoinedValidation(t *testing.T) {
 		require.ErrorIs(t, err, mink.ErrInvalidQuery)
 	}
 }
+
+func TestClaimJoinedMissingVersion(t *testing.T) {
+	d := newDeliveryQueue(t)
+	ctx, now := t.Context(), time.Now().UTC().Truncate(time.Microsecond)
+	// Match a legacy table whose version is still being backfilled. The
+	// projection intentionally omits the source, so scanning cannot catch NULL.
+	_, err := d.mail.db.ExecContext(ctx, "ALTER TABLE "+d.prefs.TableName()+" ALTER COLUMN version DROP NOT NULL")
+	require.NoError(t, err)
+	require.NoError(t, d.prefs.Insert(ctx, &preference{UserID: "a", UpdatedAt: now}))
+	_, err = d.mail.db.ExecContext(ctx, "UPDATE "+d.prefs.TableName()+" SET version = NULL")
+	require.NoError(t, err)
+	require.NoError(t, d.mail.Insert(ctx, &delivery{ID: "a", UserID: "a", State: "pending", DueAt: now}))
+	q := d.messages(now)
+	q.Joins = q.Joins[:1]
+	q.Where = Where("m.State", mink.FilterOpEq, "pending")
+	q.Fields = map[string]string{"ID": "m.ID", "Token": "m.Token"}
+	jobs, err := ClaimJoined[struct{ ID, Token string }](ctx, q)
+	require.NoError(t, err)
+	require.Empty(t, jobs)
+	row, err := d.mail.Get(ctx, "a")
+	require.NoError(t, err)
+	require.Nil(t, row.Token)
+	require.Nil(t, row.Until)
+}
+
+func TestClaimRetainedTokenAcknowledgement(t *testing.T) {
+	d := newDeliveryQueue(t)
+	ctx, now := t.Context(), time.Now().UTC().Truncate(time.Microsecond)
+	require.NoError(t, d.prefs.Insert(ctx, &preference{
+		UserID: "a", Version: 5, SyncedVersion: 3, SyncVersion: 4, Token: new("current"),
+		Until: new(now.Add(time.Minute)), UpdatedAt: now,
+	}))
+	// Keep the token for idempotent lookups while clearing only the deadline.
+	ack := func(token string, observed int64) bool {
+		ok, err := d.prefs.UpdateWhere(ctx, "a", mink.And(
+			mink.Where("Token", mink.FilterOpEq, token),
+			mink.Where("Version", mink.FilterOpGte, observed),
+		), mink.Maximum("SyncedVersion", observed), mink.Set("Until", nil))
+		require.NoError(t, err)
+		return ok
+	}
+	require.False(t, ack("replaced", 4))
+	require.False(t, ack("current", 6))
+	before, err := d.prefs.Get(ctx, "a")
+	require.NoError(t, err)
+	require.Equal(t, int64(3), before.SyncedVersion)
+	require.NotNil(t, before.Until)
+	require.True(t, ack("current", 4))
+	require.True(t, ack("current", 4))
+	after, err := d.prefs.Get(ctx, "a")
+	require.NoError(t, err)
+	require.Equal(t, int64(4), after.SyncedVersion)
+	require.Less(t, after.SyncedVersion, after.Version)
+	require.Nil(t, after.Until)
+	require.Equal(t, "current", *after.Token)
+}

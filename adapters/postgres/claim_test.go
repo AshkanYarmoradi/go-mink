@@ -82,6 +82,27 @@ func TestClaimValidation(t *testing.T) {
 	require.ErrorIs(t, err, mink.ErrInvalidQuery)
 }
 
+func TestClaimQueueConfiguration(t *testing.T) {
+	type numberedJob struct {
+		ID       int64
+		State    string
+		Priority int
+		Token    *string    `mink:"lease_token,nullable"`
+		Until    *time.Time `mink:"lease_until,nullable"`
+	}
+	queue, err := NewPostgresRepository[numberedJob](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	_, err = queue.prepareClaim(claimOptions())
+	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+
+	repo, err := NewPostgresRepository[claimJob](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	_, err = repo.Claim(t.Context(), claimOptions())
+	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+	_, err = repo.WithTx(nil).Claim(t.Context(), claimOptions())
+	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+}
+
 func setupClaimQueue(t *testing.T, ids ...string) *PostgresRepository[claimJob] {
 	t.Helper()
 	db := getTestDBWithCleanup(t)

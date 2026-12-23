@@ -91,8 +91,11 @@ func (r *PostgresRepository[T]) ValidateUpdate(guard mink.Predicate, changes ...
 	if err != nil {
 		return err
 	}
-	_, _, err = mink.PreparePredicateUpdate[T](key, guard, changes)
-	return err
+	_, set, err := mink.PreparePredicateUpdate[T](key, guard, changes)
+	if err != nil {
+		return err
+	}
+	return r.validateComputed(set)
 }
 
 // ValidateUpdate checks a proposed update without using the transaction.
@@ -107,6 +110,9 @@ func (r *PostgresRepository[T]) buildUpdate(id *string, guard mink.Predicate, ch
 	}
 	where, set, err := mink.PreparePredicateUpdate[T](key, guard, changes)
 	if err != nil {
+		return "", nil, err
+	}
+	if err := r.validateComputed(set); err != nil {
 		return "", nil, err
 	}
 	args := make(parameters, 0, len(set)+2)
@@ -158,6 +164,9 @@ func qualifiedColumn(qualifier, name string) string {
 func (r *PostgresRepository[T]) updateMatching(ctx context.Context, exec dbExecutor, id *string, guard mink.Predicate, changes []mink.Assignment) (int64, error) {
 	query, args, err := r.buildUpdate(id, guard, changes)
 	if err != nil {
+		return 0, err
+	}
+	if err := requireExecutor(exec); err != nil {
 		return 0, err
 	}
 	result, err := exec.ExecContext(ctx, query, args...)

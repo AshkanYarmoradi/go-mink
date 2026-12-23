@@ -3,6 +3,7 @@ package postgres
 import (
 	"fmt"
 	"reflect"
+	"strings"
 
 	mink "go-mink.dev"
 	"go-mink.dev/internal/readmodel"
@@ -36,4 +37,40 @@ func modelField(typ reflect.Type, name string) (string, int, error) {
 		return modelField(typ, column)
 	}
 	return column, index, nil
+}
+
+// Reject custom storage types that would change the precision or overflow
+// behavior promised by the model's signed integer type.
+func integerColumn(model reflect.Type, name string) (string, int, error) {
+	column, index, err := modelField(model, name)
+	if err != nil {
+		return "", -1, err
+	}
+	field := model.Field(index)
+	mapping, _ := parseFieldTag(field)
+	sqlType := strings.ToUpper(strings.TrimSpace(mapping.SQLType))
+	var valid bool
+	switch scalarType(field.Type).Kind() {
+	case reflect.Int16:
+		valid = sqlType == "SMALLINT" || sqlType == "INT2"
+	case reflect.Int32, reflect.Int:
+		valid = sqlType == "INTEGER" || sqlType == "INT" || sqlType == "INT4"
+	case reflect.Int64:
+		valid = sqlType == "BIGINT" || sqlType == "INT8"
+	}
+	if !valid {
+		return "", -1, fmt.Errorf("%w: incompatible integer mapping for %q", mink.ErrInvalidQuery, name)
+	}
+	return column, index, nil
+}
+
+func (r *PostgresRepository[T]) validateComputed(set []mink.Assignment) error {
+	for _, a := range set {
+		if _, ok := a.Value.(mink.IntegerExpression); ok {
+			if _, _, err := integerColumn(r.modelType, a.Field); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

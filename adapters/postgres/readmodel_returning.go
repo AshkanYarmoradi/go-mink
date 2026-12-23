@@ -79,7 +79,7 @@ func (r *PostgresRepository[T]) validateUpsert(patch mink.UpsertPatch) (mink.Ups
 			}
 		}
 	}
-	return p, nil
+	return p, r.validateComputed(p.Update)
 }
 
 func (r *PostgresRepository[T]) upsertReturning(ctx context.Context, exec dbExecutor, patch mink.UpsertPatch) (*T, error) {
@@ -131,11 +131,14 @@ func (r *PostgresRepository[T]) scanMutation(row *sql.Row) (*T, error) {
 // Keep a scan or decode error from committing a standalone mutation. A
 // caller-supplied transaction always remains under the caller's control.
 func withMutationTx[R any](ctx context.Context, exec dbExecutor, run func(dbExecutor) (R, error)) (R, error) {
+	var zero R
+	if err := requireExecutor(exec); err != nil {
+		return zero, err
+	}
 	db, own := exec.(*sql.DB)
 	if !own {
 		return run(exec)
 	}
-	var zero R
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return zero, fmt.Errorf("mink/postgres: begin mutation: %w", err)
@@ -149,4 +152,11 @@ func withMutationTx[R any](ctx context.Context, exec dbExecutor, run func(dbExec
 		return zero, fmt.Errorf("mink/postgres: commit mutation: %w", err)
 	}
 	return result, nil
+}
+
+func requireExecutor(exec dbExecutor) error {
+	if exec == nil || exec == (*sql.DB)(nil) || exec == (*sql.Tx)(nil) {
+		return fmt.Errorf("%w: a database or transaction is required", mink.ErrInvalidQuery)
+	}
+	return nil
 }

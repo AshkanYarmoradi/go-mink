@@ -156,12 +156,16 @@ func (scope relationScope) add(from, table Relation) (string, error) {
 }
 
 func (scope relationScope) resolve(ref string) (string, reflect.Type, error) {
+	return scope.resolveField(ref, modelField)
+}
+
+func (scope relationScope) resolveField(ref string, resolve func(reflect.Type, string) (string, int, error)) (string, reflect.Type, error) {
 	alias, field, ok := strings.Cut(ref, ".")
 	rel, known := scope[alias]
 	if !ok || !known {
 		return "", nil, &mink.UnknownFilterFieldError{Field: ref}
 	}
-	name, index, err := modelField(rel.model, field)
+	name, index, err := resolve(rel.model, field)
 	if err != nil {
 		return "", nil, err
 	}
@@ -372,8 +376,8 @@ func (p projection) scan(rows *sql.Rows, dst any) error {
 }
 
 func selectRows[R any](ctx context.Context, exec dbExecutor, p projection, query string, args []any) ([]R, error) {
-	if exec == (*sql.DB)(nil) {
-		return nil, fmt.Errorf("mink/postgres: query requires a database")
+	if err := requireExecutor(exec); err != nil {
+		return nil, err
 	}
 	rows, err := exec.QueryContext(ctx, query, args...)
 	if err != nil {

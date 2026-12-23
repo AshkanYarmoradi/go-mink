@@ -15,6 +15,7 @@ import (
 // required and OrderBy must use queue fields ending in its unique key. Fields
 // must return the queue key and lease token. To record an observed version,
 // supply a qualified VersionFrom and an unqualified queue field VersionInto.
+// Rows without an observed version cannot be claimed when this pair is set.
 type ClaimQuery struct {
 	SelectQuery
 	Lease       mink.LeaseFields
@@ -97,19 +98,20 @@ func buildJoinedClaim[R any](q ClaimQuery) (projection, string, []any, error) {
 }
 
 func (q ClaimQuery) captureVersion(s *claimSelection, scope relationScope, plan claimPlan) error {
-	source, typ, err := scope.resolve(q.VersionFrom)
+	source, typ, err := scope.resolveField(q.VersionFrom, integerColumn)
 	if err != nil {
 		return err
 	}
-	column, index, err := modelField(q.From.model, q.VersionInto)
+	column, index, err := integerColumn(q.From.model, q.VersionInto)
 	if err != nil {
 		return err
 	}
 	dst := q.From.model.Field(index).Type
-	if column == plan.key || !matchingTypes(typ, dst) || typ.Kind() == reflect.Pointer ||
-		scalarKindForType(typ) != scanKindInt {
+	if column == plan.key || !matchingTypes(typ, dst) || typ.Kind() == reflect.Pointer {
 		return fmt.Errorf("%w: expected compatible signed version fields and a non-NULL source", mink.ErrInvalidQuery)
 	}
+	// Externally managed tables may allow NULL even for a scalar Go field.
+	s.eligible = "(" + s.eligible + ") AND " + source + " IS NOT NULL"
 	s.assignment = ", " + quoteIdentifier(column) + " = " + s.capture(source)
 	return nil
 }

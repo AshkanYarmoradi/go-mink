@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 
@@ -50,14 +49,9 @@ func (r *PostgresRepository[T]) upsertSum(ctx context.Context, exec dbExecutor, 
 	if where == "" {
 		return nil, fmt.Errorf("%w: sum requires a source condition", mink.ErrInvalidQuery)
 	}
-	column, typ, err := scope.resolve(q.Sum)
+	column, _, err := scope.resolveField(q.Sum, integerColumn)
 	if err != nil {
 		return nil, err
-	}
-	switch scalarType(typ).Kind() {
-	case reflect.Int16, reflect.Int32, reflect.Int, reflect.Int64:
-	default:
-		return nil, fmt.Errorf("%w: sum requires a signed integer source", mink.ErrInvalidQuery)
 	}
 	total := "COALESCE(SUM(" + column + "), 0)"
 	var floor int64

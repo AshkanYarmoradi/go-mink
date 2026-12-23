@@ -174,3 +174,28 @@ func TestComputedUpsertValidation(t *testing.T) {
 		require.ErrorIs(t, err, mink.ErrInvalidQuery)
 	}
 }
+
+func TestComputedIntegerMappings(t *testing.T) {
+	type measure struct {
+		ID     string
+		Small  int16 `mink:"small,type=int2"`
+		Approx int64 `mink:"approx,type=double precision"`
+		Narrow int64 `mink:"narrow,type=integer"`
+	}
+	repo, err := NewPostgresRepository[measure](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	guard := mink.Where("ID", mink.FilterOpEq, "a")
+	require.NoError(t, repo.ValidateUpdate(guard, mink.Maximum("Small", math.MaxInt16)))
+	for _, field := range []string{"Approx", "Narrow"} {
+		change := mink.Increment(field, 1)
+		require.ErrorIs(t, repo.ValidateUpdate(guard, change), mink.ErrInvalidQuery)
+		_, _, err := repo.buildUpdate(nil, guard, []mink.Assignment{change})
+		require.ErrorIs(t, err, mink.ErrInvalidQuery)
+		_, err = repo.validateUpsert(mink.UpsertPatch{
+			Conflict: []string{"ID"},
+			Insert:   []mink.Assignment{mink.Set("ID", "a"), mink.Set(field, 1)},
+			Update:   []mink.Assignment{change},
+		})
+		require.ErrorIs(t, err, mink.ErrInvalidQuery)
+	}
+}
