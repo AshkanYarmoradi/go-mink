@@ -24,7 +24,8 @@ CREATE INDEX items_label ON catalog.items (label);
 ```
 
 Supply the complete set of files, including those already applied. Names
-must be unique and strictly increasing in byte order. Zero-padded prefixes
+must be unique and strictly increasing in byte order in the client encoding.
+Use UTF-8 clients consistently across deployments. Zero-padded prefixes
 keep that order stable. Use the original file names as journal keys and
 convert each file directly to a string. Every byte, including a final newline,
 contributes to its lowercase hexadecimal SHA-256 digest.
@@ -124,6 +125,14 @@ context interrupts a wait for the lock. Once startup begins, the callback
 receives cancellation and retains the lock until it returns, including during
 cleanup. Keep cleanup bounded. Calling `ApplyMigrationBatch` inside it would
 wait on the same lock from a different transaction.
+
+The lock connection is idle in a transaction while the callback uses the
+application pool. Configure `idle_in_transaction_session_timeout` on the lock
+pool to exceed the longest startup and cleanup time. On PostgreSQL 17 and
+later, `transaction_timeout` must also cover lock acquisition, startup and
+cleanup. A value of zero disables the corresponding timeout. The adapter
+leaves these server settings unchanged. A disconnected session releases its
+lock immediately, even if work on another connection is still running.
 
 ## Transaction and error behavior
 

@@ -108,6 +108,20 @@ func TestMigrationBatch_AppliesOnce(t *testing.T) {
 	}
 }
 
+func TestMigrationBatch_FilenameByteOrder(t *testing.T) {
+	// These sort in reverse order in a WIN1252 database with a UTF-8 client.
+	a := newMigrationBatchAdapter(t)
+	batch := migrationBatch(
+		adapters.MigrationFile{Name: "001_é.sql", SQL: "SELECT 1"},
+		adapters.MigrationFile{Name: "001_€.sql", SQL: "SELECT 2"},
+	)
+	require.NoError(t, a.ApplyMigrationBatch(t.Context(), batch))
+	batch.Verify = func(context.Context, adapters.MigrationQuerier, string) error {
+		return errors.New("already verified")
+	}
+	require.NoError(t, a.ApplyMigrationBatch(t.Context(), batch))
+}
+
 func TestMigrationBatch_AdoptsJournalAndDetectsDrift(t *testing.T) {
 	ctx := t.Context()
 	a := newMigrationBatchAdapter(t)

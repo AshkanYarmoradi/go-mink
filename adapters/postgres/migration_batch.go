@@ -20,7 +20,9 @@ var _ adapters.TransactionalDDL = (*PostgresAdapter)(nil)
 // Use the same key as ApplyMigrationBatch and a separate pool for initialization
 // if the lock would otherwise occupy the last connection. Work done through
 // other connections commits independently. Cancellation interrupts lock
-// acquisition, but once fn starts it keeps the lock through its cleanup.
+// acquisition, but once fn starts the adapter holds the transaction open
+// through cleanup. Configure server transaction and idle timeouts on the
+// lock pool to outlast the callback. Losing the session releases the lock.
 func (a *PostgresAdapter) WithMigrationLock(ctx context.Context, lock adapters.MigrationLock, fn func(context.Context) error) error {
 	if fn == nil {
 		return errors.New("mink/postgres: migration lock callback is required")
@@ -163,9 +165,11 @@ func migrationChecksum(file adapters.MigrationFile) string {
 }
 
 // checkMigrationJournal checks the entire applied prefix before any scripts run.
-// C collation matches the bytewise ordering used for Go file names.
+// Compare the bytes returned to Go, even when PostgreSQL stores the names
+// in a different encoding.
 func checkMigrationJournal(ctx context.Context, tx *sql.Tx, journal string, files []adapters.MigrationFile) (int, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT name, sha256 FROM `+journal+` ORDER BY name COLLATE "C"`)
+	rows, err := tx.QueryContext(ctx, `SELECT name, sha256 FROM `+journal+`
+		ORDER BY pg_catalog.convert_to(name, pg_catalog.pg_client_encoding())`)
 	if err != nil {
 		return 0, fmt.Errorf("mink/postgres: read migration journal: %w", err)
 	}
