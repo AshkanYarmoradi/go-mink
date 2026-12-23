@@ -184,6 +184,54 @@ func TestRelationalSelectCompatibleColumns(t *testing.T) {
 	require.Equal(t, []result{{ID: id}}, rows)
 }
 
+func TestRelationalSelectPreservesUniqueKeys(t *testing.T) {
+	// With the same Go types on both sides, only the SQL mappings reveal
+	// whether an implicit conversion can collapse distinct key values.
+	type localKey struct {
+		ID time.Time `mink:"id,pk,type=timestamp(6) without time zone"`
+	}
+	type exactKey struct {
+		ID int64 `mink:"id,pk,type=bigint"`
+	}
+	type reference struct {
+		ID      string    `mink:"id,pk"`
+		Local   time.Time `mink:"local_time,type=timestamp"`
+		Day     time.Time `mink:"day,type=date"`
+		Instant time.Time `mink:"instant,type=timestamptz(6)"`
+		Exact   int64     `mink:"amount,type=numeric(16)"`
+		Approx  int64     `mink:"approx,type=double precision"`
+	}
+	local, err := NewPostgresRepository[localKey](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	exact, err := NewPostgresRepository[exactKey](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	refs, err := NewPostgresRepository[reference](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	type result struct{ ID string }
+	for _, tt := range []struct {
+		key            Relation
+		valid, invalid string
+	}{
+		{local.As("k"), "r.Local", "r.Instant"},
+		{local.As("k"), "r.Day", "r.Instant"},
+		{exact.As("k"), "r.Exact", "r.Approx"},
+	} {
+		q := SelectQuery{
+			From: refs.As("r"), Fields: map[string]string{"ID": "r.ID"},
+			Joins: []Join{{Table: tt.key, On: tt.valid}},
+		}
+		_, _, _, err := buildSelect[result](q)
+		require.NoError(t, err, tt.valid)
+		q.Joins[0].On = tt.invalid
+		_, _, _, err = buildSelect[result](q)
+		require.ErrorIs(t, err, mink.ErrInvalidQuery, tt.invalid)
+		q.Joins = nil
+		q.Where = Where(tt.invalid, mink.FilterOpEq, Column(tt.valid))
+		_, _, _, err = buildSelect[result](q)
+		require.ErrorIs(t, err, mink.ErrInvalidQuery, tt.invalid)
+	}
+}
+
 func TestRelationalSelectPrecision(t *testing.T) {
 	type sample struct {
 		ID       string    `mink:"id,pk"`
