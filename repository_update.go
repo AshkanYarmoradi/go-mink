@@ -49,12 +49,20 @@ type updateField struct {
 
 type updateModel struct {
 	fields map[string]updateField
-	key    string
+	keys   []string
 }
 
 var updateModels sync.Map // reflect.Type -> *updateModel
 
 func updateModelFor(t reflect.Type) (*updateModel, error) {
+	m, err := writeModelFor(t)
+	if err == nil && len(m.keys) > 1 {
+		return nil, fmt.Errorf("%w: a guarded update requires a single key", ErrInvalidQuery)
+	}
+	return m, err
+}
+
+func writeModelFor(t reflect.Type) (*updateModel, error) {
 	if cached, ok := updateModels.Load(t); ok {
 		return cached.(*updateModel), nil
 	}
@@ -84,10 +92,7 @@ func (m *updateModel) addField(f reflect.StructField, index int) error {
 	}
 	_, options, _ := strings.Cut(f.Tag.Get("mink"), ",")
 	if slices.Contains(strings.Split(options, ","), "pk") {
-		if m.key != "" {
-			return fmt.Errorf("%w: a guarded update requires a single key", ErrInvalidQuery)
-		}
-		m.key = column
+		m.keys = append(m.keys, column)
 	}
 	return nil
 }
@@ -112,7 +117,7 @@ func PrepareConditionalUpdate[T any](idColumn string, guards []Filter, changes [
 	return filters, set, nil
 }
 
-func (m *updateModel) prepareAssignments(idColumn string, changes []Assignment) ([]Assignment, error) {
+func (m *updateModel) prepareAssignments(changes []Assignment, protected []string, insert bool) ([]Assignment, error) {
 	if len(changes) == 0 {
 		return nil, fmt.Errorf("%w: an update requires assignments", ErrInvalidQuery)
 	}
@@ -123,14 +128,14 @@ func (m *updateModel) prepareAssignments(idColumn string, changes []Assignment) 
 		if !ok {
 			return nil, fmt.Errorf("%w: unknown assignment field %q", ErrInvalidQuery, a.Field)
 		}
-		if field.column == idColumn || field.column == m.key {
+		if !insert && (slices.Contains(protected, field.column) || slices.Contains(m.keys, field.column)) {
 			return nil, fmt.Errorf("%w: cannot assign key %q", ErrInvalidQuery, a.Field)
 		}
 		if seen[field.column] {
 			return nil, fmt.Errorf("%w: duplicate assignment to %q", ErrInvalidQuery, field.column)
 		}
 		seen[field.column] = true
-		value, err := field.value(a.Value)
+		value, err := field.assignmentValue(a, insert)
 		if err != nil {
 			return nil, err
 		}

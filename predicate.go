@@ -85,7 +85,7 @@ func (m *updateModel) prepareUpdate(key string, guard Predicate, changes []Assig
 	if err != nil {
 		return Predicate{}, nil, err
 	}
-	set, err := m.prepareAssignments(key, changes)
+	set, err := m.prepareAssignments(changes, []string{key}, false)
 	return where, set, err
 }
 
