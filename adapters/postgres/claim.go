@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"time"
 
@@ -49,6 +50,9 @@ func leaseDeadline(now time.Time, duration time.Duration) (time.Time, error) {
 	return now.UTC().Truncate(time.Microsecond).Add(duration), nil
 }
 
+// A lower timestamp precision can round a valid deadline back to Now.
+var leaseDeadlineType = regexp.MustCompile(`(?i)^(?:timestamptz(?:\s*\(\s*6\s*\))?|timestamp(?:\s*\(\s*6\s*\))?\s+with\s+time\s+zone)$`)
+
 func (r *PostgresRepository[T]) leaseFields(fields mink.LeaseFields) (mink.LeaseFields, error) {
 	token, t, err := r.modelField(fields.Token)
 	if err != nil {
@@ -60,6 +64,10 @@ func (r *PostgresRepository[T]) leaseFields(fields mink.LeaseFields) (mink.Lease
 	}
 	if r.modelType.Field(t).Type != reflect.TypeFor[*string]() || r.modelType.Field(u).Type != reflect.TypeFor[*time.Time]() {
 		return mink.LeaseFields{}, fmt.Errorf("%w: expected *string token and *time.Time deadline", mink.ErrInvalidQuery)
+	}
+	mapping, _ := parseFieldTag(r.modelType.Field(u))
+	if !leaseDeadlineType.MatchString(strings.TrimSpace(mapping.SQLType)) {
+		return mink.LeaseFields{}, fmt.Errorf("%w: lease deadline %q requires microsecond precision timestamptz", mink.ErrInvalidQuery, until)
 	}
 	if token == r.columns[r.idIndex] || until == r.columns[r.idIndex] {
 		return mink.LeaseFields{}, fmt.Errorf("%w: a lease field cannot be the repository key", mink.ErrInvalidQuery)
@@ -182,7 +190,7 @@ func (p claimPlan) statement(s claimSelection, bind func(any) string) string {
 	deadline := s.alias + "." + expiry
 	return fmt.Sprintf(`WITH ready AS (
 		SELECT %s FROM %s
-		WHERE (%s) AND (%s IS NULL OR %s <= %s)
+		WHERE (%s) AND %s.%s::text <> '' AND (%s IS NULL OR %s <= %s)
 		ORDER BY %s LIMIT %s FOR UPDATE OF %s SKIP LOCKED
 	), leased AS (
 		UPDATE %s AS q SET %s = gen_random_uuid(), %s = %s%s
@@ -190,7 +198,7 @@ func (p claimPlan) statement(s claimSelection, bind func(any) string) string {
 		RETURNING %s
 	)
 	SELECT %s FROM leased ORDER BY %s`,
-		strings.Join(append(selected, s.extra...), ", "), s.source, s.eligible, deadline, deadline, bind(p.now),
+		strings.Join(append(selected, s.extra...), ", "), s.source, s.eligible, s.alias, key, deadline, deadline, bind(p.now),
 		strings.Join(order, ", "), bind(p.limit), s.alias, p.table, quoteIdentifier(p.lease.Token), expiry, bind(p.until), s.assignment,
 		key, len(p.order)-1, strings.Join(returning, ", "), strings.Join(output, ", "), strings.Join(finalOrder, ", "))
 }

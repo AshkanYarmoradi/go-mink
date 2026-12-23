@@ -108,6 +108,55 @@ func TestMigrationBatch_AppliesOnce(t *testing.T) {
 	}
 }
 
+func TestMigrationBatch_FilenameByteOrder(t *testing.T) {
+	// These sort in reverse order in a WIN1252 database with a UTF-8 client.
+	a := newMigrationBatchAdapter(t)
+	batch := migrationBatch(
+		adapters.MigrationFile{Name: "001_é.sql", SQL: "SELECT 1"},
+		adapters.MigrationFile{Name: "001_€.sql", SQL: "SELECT 2"},
+	)
+	require.NoError(t, a.ApplyMigrationBatch(t.Context(), batch))
+	batch.Verify = func(context.Context, adapters.MigrationQuerier, string) error {
+		return errors.New("already verified")
+	}
+	require.NoError(t, a.ApplyMigrationBatch(t.Context(), batch))
+}
+
+func TestMigrationBatch_DifferentClientEncoding(t *testing.T) {
+	// Exercise the reverse direction on a standard UTF-8 test server without
+	// requiring permission to create databases. SET LOCAL ends at rollback.
+	ctx := t.Context()
+	db := getTestDBWithCleanup(t)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	var server, client string
+	require.NoError(t, tx.QueryRowContext(ctx, "SHOW server_encoding").Scan(&server))
+	if server != "UTF8" {
+		t.Skip("requires a UTF-8 database")
+	}
+	_, err = tx.ExecContext(ctx, "SET LOCAL client_encoding = 'WIN1252'")
+	require.NoError(t, err)
+	require.NoError(t, tx.QueryRowContext(ctx, "SHOW client_encoding").Scan(&client))
+	require.Equal(t, "WIN1252", client)
+	_, err = tx.ExecContext(ctx, "CREATE TEMP TABLE history (name text PRIMARY KEY, sha256 text NOT NULL)")
+	require.NoError(t, err)
+
+	// The euro sign (0x80) precedes é (0xe9) in the client encoding.
+	// ORDER BY name COLLATE "C" would instead put é first.
+	files := []adapters.MigrationFile{
+		{Name: "001_\x80.sql", SQL: "SELECT 1"},
+		{Name: "001_\xe9.sql", SQL: "SELECT 2"},
+	}
+	for _, file := range files {
+		_, err = tx.ExecContext(ctx, "INSERT INTO history VALUES ($1, $2)", file.Name, migrationChecksum(file))
+		require.NoError(t, err)
+	}
+	applied, err := checkMigrationJournal(ctx, tx, "pg_temp.history", files)
+	require.NoError(t, err)
+	require.Equal(t, len(files), applied)
+}
+
 func TestMigrationBatch_AdoptsJournalAndDetectsDrift(t *testing.T) {
 	ctx := t.Context()
 	a := newMigrationBatchAdapter(t)

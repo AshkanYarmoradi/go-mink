@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -124,6 +125,89 @@ func TestRelationalSelectLikeTextColumns(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, []result{{Label: row.Label}}, got)
+}
+
+type relatedRecord struct {
+	ID       string  `mink:"id,pk"`
+	ParentID *string `mink:"parent_id,nullable,type=UUID"`
+	Data     string  `mink:"data,type=json"`
+}
+
+func TestRelationalSelectIncompatibleColumns(t *testing.T) {
+	left, err := NewPostgresRepository[likeRecord](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	right, err := NewPostgresRepository[relatedRecord](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	type result struct{ ID string }
+	for _, tt := range []struct {
+		name  string
+		from  Relation
+		join  Join
+		where Condition
+	}{
+		{"uuid to text join", left.As("a"), Join{Table: right.As("b"), On: "a.ID"}, Condition{}},
+		{"text to uuid join", right.As("a"), Join{Table: left.As("b"), On: "a.ID"}, Condition{}},
+		{"uuid equals text", left.As("a"), Join{Table: right.As("b"), On: "a.Label"}, Where("a.record_id", mink.FilterOpEq, Column("b.id"))},
+		{"varchar less than uuid", left.As("a"), Join{Table: right.As("b"), On: "a.Label"}, Where("a.Label", mink.FilterOpLt, Column("b.parent_id"))},
+		{"json has no equality", right.As("a"), Join{Table: right.As("b"), On: "a.ID"}, Where("a.Data", mink.FilterOpEq, Column("b.Data"))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, _, err := buildSelect[result](SelectQuery{
+				From: tt.from, Fields: map[string]string{"ID": "a.ID"}, Joins: []Join{tt.join}, Where: tt.where,
+			})
+			require.ErrorIs(t, err, mink.ErrInvalidQuery)
+		})
+	}
+}
+
+func TestRelationalSelectCompatibleColumns(t *testing.T) {
+	ctx := t.Context()
+	db := getTestDBWithCleanup(t)
+	schema := WithReadModelSchema(createReadModelTestSchema(t, db))
+	records, err := NewPostgresRepository[likeRecord](db, schema)
+	require.NoError(t, err)
+	related, err := NewPostgresRepository[relatedRecord](db, schema)
+	require.NoError(t, err)
+	id := "8a66ff11-34ae-4a0f-a0b8-578afb7f6493"
+	require.NoError(t, records.Insert(ctx, &likeRecord{ID: id, Label: "record"}))
+	require.NoError(t, related.Insert(ctx, &relatedRecord{ID: "record", ParentID: &id, Data: "{}"}))
+	type result struct{ ID string }
+	rows, err := Select[result](ctx, SelectQuery{
+		From: related.As("a"), Fields: map[string]string{"ID": "r.ID"},
+		Joins: []Join{{Table: records.As("r"), On: "a.ParentID"}, {Table: related.As("b"), On: "r.Label"}},
+		Where: And(
+			Where("r.ID", mink.FilterOpEq, Column("b.ParentID")),
+			Where("r.Label", mink.FilterOpEq, Column("a.ID")),
+		),
+	})
+	require.NoError(t, err)
+	require.Equal(t, []result{{ID: id}}, rows)
+}
+
+func TestRelationalSelectPrecision(t *testing.T) {
+	type sample struct {
+		ID       string    `mink:"id,pk"`
+		From     time.Time `mink:"started,type=timestamptz(6)"`
+		Until    time.Time `mink:"deadline,type=TIMESTAMP(6) WITH TIME ZONE"`
+		Actual   int64     `mink:"actual,type=numeric(12)"`
+		Expected int64     `mink:"expected,type=decimal(10)"`
+	}
+	ctx := t.Context()
+	db := getTestDBWithCleanup(t)
+	repo, err := NewPostgresRepository[sample](db, WithReadModelSchema(createReadModelTestSchema(t, db)))
+	require.NoError(t, err)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	require.NoError(t, repo.Insert(ctx, &sample{"one", now, now.Add(time.Microsecond), 42, 42}))
+	type result struct{ ID string }
+	rows, err := Select[result](ctx, SelectQuery{
+		From: repo.As("s"), Fields: map[string]string{"ID": "s.ID"},
+		Where: And(
+			Where("s.From", mink.FilterOpLt, Column("s.Until")),
+			Where("s.Actual", mink.FilterOpEq, Column("s.Expected")),
+		),
+	})
+	require.NoError(t, err)
+	require.Equal(t, []result{{ID: "one"}}, rows)
 }
 
 func TestRelationalSelectRejectsInvalidMetadata(t *testing.T) {

@@ -103,6 +103,39 @@ func TestClaimQueueConfiguration(t *testing.T) {
 	require.ErrorIs(t, err, mink.ErrInvalidQuery)
 }
 
+func TestClaimDeadlineMapping(t *testing.T) {
+	type mappedJob struct {
+		ID       string `mink:"job_id,pk"`
+		State    string
+		Priority int
+		Token    *string    `mink:"lease_token,nullable"`
+		Default  *time.Time `mink:",nullable"`
+		Short    *time.Time `mink:",nullable,type=timestamptz(6)"`
+		Long     *time.Time `mink:",nullable,type=timestamp with time zone"`
+		Precise  *time.Time `mink:",nullable,type=TIMESTAMP(6) WITH TIME ZONE"`
+		Date     *time.Time `mink:",nullable,type=date"`
+		Local    *time.Time `mink:",nullable,type=timestamp(6)"`
+		Seconds  *time.Time `mink:",nullable,type=timestamptz(0)"`
+		Millis   *time.Time `mink:",nullable,type=timestamp(3) with time zone"`
+	}
+	repo, err := NewPostgresRepository[mappedJob](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	opts := claimOptions()
+	for _, field := range []string{"Default", "Short", "Long", "Precise"} {
+		opts.Lease.Until = field
+		_, _, err := repo.claimSQL(opts)
+		require.NoError(t, err, field)
+	}
+	for _, field := range []string{"Date", "Local", "Seconds", "Millis"} {
+		opts.Lease.Until = field
+		_, _, err := repo.claimSQL(opts)
+		require.ErrorIs(t, err, mink.ErrInvalidQuery, field)
+		lease := mink.Lease{Fields: opts.Lease, ID: "a", Token: "token", Now: opts.Now}
+		_, err = repo.RenewClaim(t.Context(), lease, opts.Duration)
+		require.ErrorIs(t, err, mink.ErrInvalidQuery, field)
+	}
+}
+
 func setupClaimQueue(t *testing.T, ids ...string) *PostgresRepository[claimJob] {
 	t.Helper()
 	db := getTestDBWithCleanup(t)
@@ -112,6 +145,61 @@ func setupClaimQueue(t *testing.T, ids ...string) *PostgresRepository[claimJob] 
 		require.NoError(t, repo.Insert(t.Context(), &claimJob{ID: id, State: "ready", Version: 1}))
 	}
 	return repo
+}
+
+func TestClaimSkipsEmptyKeyBeforeLimit(t *testing.T) {
+	ctx, opts := t.Context(), claimOptions()
+	repo := setupClaimQueue(t, "a", "b")
+	require.NoError(t, repo.Insert(ctx, &claimJob{ID: "", State: "ready", Priority: 10}))
+	opts.Limit = 1
+	jobs, err := repo.Claim(ctx, opts)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	require.Equal(t, "a", jobs[0].ID)
+
+	type claimed struct{ ID, Token string }
+	next, err := ClaimJoined[claimed](ctx, ClaimQuery{
+		SelectQuery: SelectQuery{
+			From: repo.As("jobs"), Fields: map[string]string{"ID": "jobs.ID", "Token": "jobs.Token"},
+			Where:   Where("jobs.State", mink.FilterOpEq, "ready"),
+			OrderBy: []mink.OrderBy{{Field: "jobs.Priority", Desc: true}, {Field: "jobs.ID"}}, Limit: 1,
+		},
+		Lease: opts.Lease, Now: opts.Now, Duration: opts.Duration,
+	})
+	require.NoError(t, err)
+	require.Len(t, next, 1)
+	require.Equal(t, "b", next[0].ID)
+	skipped, err := repo.Get(ctx, "")
+	require.NoError(t, err)
+	require.Nil(t, skipped.Token)
+	require.Nil(t, skipped.Until)
+}
+
+func TestClaimUUIDKeyAndMicrosecondDeadline(t *testing.T) {
+	type uuidJob struct {
+		ID       string `mink:"job_id,pk,type=uuid"`
+		State    string
+		Priority int
+		Token    *string    `mink:"lease_token,nullable,type=uuid"`
+		Until    *time.Time `mink:"lease_until,nullable,type=timestamptz(6)"`
+	}
+	ctx, opts := t.Context(), claimOptions()
+	db := getTestDBWithCleanup(t)
+	repo, err := NewPostgresRepository[uuidJob](db, WithReadModelSchema(createReadModelTestSchema(t, db)))
+	require.NoError(t, err)
+	const id = "741b3698-d2c3-49eb-b11b-eb0094513fde"
+	require.NoError(t, repo.Insert(ctx, &uuidJob{ID: id, State: "ready"}))
+	opts.Duration = time.Microsecond
+	jobs, err := repo.Claim(ctx, opts)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	require.Equal(t, id, jobs[0].ID)
+	require.NotNil(t, jobs[0].Until)
+	require.True(t, jobs[0].Until.Equal(opts.Now.Truncate(time.Microsecond).Add(time.Microsecond)))
+	lease := mink.Lease{Fields: opts.Lease, ID: id, Token: *jobs[0].Token, Now: opts.Now}
+	ok, err := repo.ReleaseClaim(ctx, lease)
+	require.NoError(t, err)
+	require.True(t, ok)
 }
 
 func TestClaimBatch(t *testing.T) {

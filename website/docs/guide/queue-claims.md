@@ -11,10 +11,17 @@ repository has no row locks and does not provide this capability.
 
 ## Claim a due job
 
-Use a unique, immutable, nonempty string key. Map the token to nullable
-`text` or `uuid` and the deadline to nullable `timestamptz`. PostgreSQL
-generates a fresh token with `gen_random_uuid()` for each acquired row,
-including on reclamation.
+Use a unique, immutable, nonempty string key. Both claim paths skip rows
+with empty keys before applying the batch limit. PostgreSQL `uuid` keys
+can also map to Go strings. Map the token to nullable `text` or `uuid`.
+PostgreSQL generates a fresh token with `gen_random_uuid()` for each
+acquired row, including on reclamation.
+
+Map the deadline to nullable `timestamptz` or `timestamp with time zone`
+with default precision or explicit precision 6. The adapter rejects
+`date`, timestamps without a time zone and lower precision mappings before
+execution. For externally managed tables, keep the actual column type
+consistent with the model so that deadlines retain microsecond precision.
 
 ```go
 type Job struct {
