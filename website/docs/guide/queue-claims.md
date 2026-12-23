@@ -147,7 +147,9 @@ have separate statement snapshots at read committed isolation. A new
 preference change can arrive between calls. After commit, check current
 consent, contact state, observed version, token and expiry again before
 dispatch. A fresh read cannot make an external request atomic with that
-check. Use application-level idempotency.
+check. Use [a joined update](./relational-queries.md#decide-and-update-in-one-statement)
+to check eligibility and move the row out of pending in one statement.
+Use application-level idempotency for external effects.
 
 The runnable fixtures in `adapters/postgres/claim_joined_test.go` also
 filter on a live contact, a delivery window and an accepted earlier message,

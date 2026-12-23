@@ -200,6 +200,31 @@ func (scope relationScope) orderBy(order []mink.OrderBy, distinctColumns []strin
 	return strings.Join(parts, ", "), nil
 }
 
+// addJoin resolves the left side before adding the new alias. A SELECT uses
+// the comparison in ON, while UPDATE ... FROM places it in WHERE.
+func (scope relationScope) addJoin(from Relation, join Join) (string, string, error) {
+	left, lt, err := scope.resolve(join.On)
+	if err != nil {
+		return "", "", err
+	}
+	table, err := scope.add(from, join.Table)
+	if err != nil {
+		return "", "", err
+	}
+	key, err := join.Table.key()
+	if err != nil {
+		return "", "", err
+	}
+	right, rt, err := scope.resolve(join.Table.alias + "." + key)
+	if err != nil {
+		return "", "", err
+	}
+	if !matchingTypes(lt, rt) {
+		return "", "", fmt.Errorf("%w: incompatible join on %q", mink.ErrInvalidQuery, join.On)
+	}
+	return table, left + " = " + right, nil
+}
+
 // Keep the table, eligibility and ordering separate so a locking SELECT
 // can use the same validated expressions as a read.
 func compileRelations(from Relation, joins []Join, where Condition, bind func(any) string) (relationScope, string, string, error) {
@@ -211,26 +236,11 @@ func compileRelations(from Relation, joins []Join, where Condition, bind func(an
 	var source strings.Builder
 	source.WriteString(table)
 	for _, join := range joins {
-		left, lt, err := scope.resolve(join.On)
+		table, on, err := scope.addJoin(from, join)
 		if err != nil {
 			return nil, "", "", err
 		}
-		table, err := scope.add(from, join.Table)
-		if err != nil {
-			return nil, "", "", err
-		}
-		key, err := join.Table.key()
-		if err != nil {
-			return nil, "", "", err
-		}
-		right, rt, err := scope.resolve(join.Table.alias + "." + key)
-		if err != nil {
-			return nil, "", "", err
-		}
-		if !matchingTypes(lt, rt) {
-			return nil, "", "", fmt.Errorf("%w: incompatible join on %q", mink.ErrInvalidQuery, join.On)
-		}
-		source.WriteString(" JOIN " + table + " ON " + left + " = " + right)
+		source.WriteString(" JOIN " + table + " ON " + on)
 	}
 	var predicate string
 	if where.op != "" {

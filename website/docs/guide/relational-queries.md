@@ -141,6 +141,69 @@ mapped names for the same column are interchangeable within an alias.
 validation failures wrap `mink.ErrInvalidQuery` before execution. The default
 `Distinct: false` keeps repeated results.
 
+## Decide and update in one statement
+
+Use `UpdateJoined` to recheck a claim against related rows and record the
+decision with PostgreSQL `UPDATE ... FROM ... RETURNING`. For example, a
+worker can suppress a follow-up when the recipient already has an active
+workspace. The application supplies the eligibility and suppression rules.
+
+```go
+guard := postgres.JoinedUpdate{
+    Alias: "m",
+    Joins: []postgres.Join{
+        {Table: preferences.As("p"), On: "m.UserID"},
+        {Table: contacts.As("u"), On: "p.UserID"},
+    },
+    Where: postgres.And(
+        postgres.Where("m.State", mink.FilterOpEq, "pending"),
+        postgres.Where("m.Token", mink.FilterOpEq, job.Token),
+        postgres.Where("m.Until", mink.FilterOpGt, now),
+        postgres.Where("u.Status", mink.FilterOpEq, "active"),
+        postgres.Where("p.Consent", mink.FilterOpEq, true),
+        postgres.Where("p.Version", mink.FilterOpEq, postgres.Column("m.ConsentVersion")),
+    ),
+}
+suppress := postgres.And(
+    postgres.Where("m.Kind", mink.FilterOpEq, "followup"),
+    postgres.Exists(workspaces.As("w"), postgres.And(
+        postgres.Where("w.OwnerType", mink.FilterOpEq, "user"),
+        postgres.Where("w.OwnerID", mink.FilterOpEq, postgres.Column("m.UserID")),
+        postgres.Where("w.Status", mink.FilterOpEq, "active"),
+    )),
+)
+row, err := messages.UpdateJoined(ctx, job.ID, guard,
+    postgres.Case("State", suppress, "suppressed", "sending"))
+if err != nil {
+    return err
+}
+if row == nil || row.State != "sending" {
+    return nil
+}
+// The standalone write has committed. Use an idempotency key for delivery.
+```
+
+The target ID and a nonempty `Where` must match. A missing target, missing
+join partner, rejected guard or suppressed update returns `nil, nil`. A
+successful update returns the persisted target model, including unchanged
+fields. Use inner joins to unique keys and correlated `Exists` tests for
+one-to-many relationships. The dispatch fixture in
+`adapters/postgres/dispatch_test.go` also checks membership and nested
+existence conditions.
+
+`Case` takes an unqualified target field, a condition and two bound literal
+values. SQL false and unknown select the second value. Both values are
+validated before execution. Use `nil` for a nullable pointer field. Combine
+it with ordinary assignments on other fields. All assignments see the
+pre-update row. Duplicate fields and key changes are invalid.
+
+At read committed isolation, a competing update waits for the target row
+and rechecks its guard. The joined rows come from the statement snapshot
+and remain available to other writers. The standalone call commits after
+scanning. With `messages.WithTx(tx).UpdateJoined`, commit before dispatch
+and roll back on any error. Driver errors retain their causes. This operation
+is specific to the PostgreSQL adapter.
+
 ## Validation and results
 
 - Qualify each field by alias and Go name or mapped column name. Aliases must

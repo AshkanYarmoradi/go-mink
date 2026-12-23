@@ -117,6 +117,17 @@ func PrepareConditionalUpdate[T any](idColumn string, guards []Filter, changes [
 	return filters, set, nil
 }
 
+// PrepareAssignments validates a patch for adapters that compile their own
+// guards. It normalizes values and field names, protecting the configured key
+// and any tagged key. The adapter must still validate its guard.
+func PrepareAssignments[T any](idColumn string, changes []Assignment) ([]Assignment, error) {
+	m, err := keyedUpdateModel[T](idColumn)
+	if err != nil {
+		return nil, err
+	}
+	return m.prepareAssignments(changes, []string{idColumn}, false)
+}
+
 func (m *updateModel) prepareAssignments(changes []Assignment, protected []string, insert bool) ([]Assignment, error) {
 	if len(changes) == 0 {
 		return nil, fmt.Errorf("%w: an update requires assignments", ErrInvalidQuery)

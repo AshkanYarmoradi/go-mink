@@ -133,25 +133,28 @@ func (r *PostgresRepository[T]) buildUpdate(id *string, guard mink.Predicate, ch
 func renderAssignments(set []mink.Assignment, qualifier string, bind func(any) string) []string {
 	assignments := make([]string, len(set))
 	for i, a := range set {
-		col := quoteIdentifier(a.Field)
-		stored := qualifiedColumn(qualifier, a.Field)
-		var value string
-		switch v := a.Value.(type) {
-		case mink.IntegerExpression:
-			if v.Maximum {
-				value = "GREATEST(" + stored + ", " + bind(v.Operand) + ")"
-			} else {
-				value = stored + " + " + bind(v.Operand)
-			}
-		default:
-			value = bind(v)
-			if a.IfNull {
-				value = "COALESCE(" + stored + ", " + value + ")"
-			}
-		}
-		assignments[i] = col + " = " + value
+		assignments[i] = renderAssignment(a, qualifier, bind)
 	}
 	return assignments
+}
+
+func renderAssignment(a mink.Assignment, qualifier string, bind func(any) string) string {
+	stored := qualifiedColumn(qualifier, a.Field)
+	var value string
+	switch v := a.Value.(type) {
+	case mink.IntegerExpression:
+		if v.Maximum {
+			value = "GREATEST(" + stored + ", " + bind(v.Operand) + ")"
+		} else {
+			value = stored + " + " + bind(v.Operand)
+		}
+	default:
+		value = bind(v)
+		if a.IfNull {
+			value = "COALESCE(" + stored + ", " + value + ")"
+		}
+	}
+	return quoteIdentifier(a.Field) + " = " + value
 }
 
 func qualifiedColumn(qualifier, name string) string {
