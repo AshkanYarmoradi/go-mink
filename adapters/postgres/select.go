@@ -88,16 +88,20 @@ func NotExists(table Relation, where Condition) Condition {
 // SelectQuery describes a single SELECT. Fields maps every exported Go field
 // of the result to an alias-qualified model field. The zero Where includes
 // all rows. Limit zero means unbounded. Order is unspecified without OrderBy.
+// Distinct keeps one row per projected tuple before ordering and limiting.
+// In that mode each order field must be part of the projection.
 type SelectQuery struct {
-	From    Relation
-	Fields  map[string]string
-	Joins   []Join
-	Where   Condition
-	OrderBy []mink.OrderBy
-	Limit   int
+	From     Relation
+	Fields   map[string]string
+	Joins    []Join
+	Where    Condition
+	OrderBy  []mink.OrderBy
+	Limit    int
+	Distinct bool
 }
 
-// Select returns one projected struct per matching base row. From owns the
+// Select returns one projected struct per matching base row, optionally
+// eliminating duplicate results with SelectQuery.Distinct. From owns the
 // executor. Use repo.WithTx(tx).As(alias) to run in a caller-owned transaction.
 // The caller owns commit, rollback and transaction retries.
 func Select[R any](ctx context.Context, q SelectQuery) ([]R, error) {
@@ -118,11 +122,17 @@ func buildSelect[R any](q SelectQuery) (projection, string, []any, error) {
 	if err != nil {
 		return projection{}, "", nil, err
 	}
-	order, err := scope.orderBy(q.OrderBy)
+	prefix := "SELECT "
+	var distinctColumns []string
+	if q.Distinct {
+		prefix = "SELECT DISTINCT "
+		distinctColumns = p.columns
+	}
+	order, err := scope.orderBy(q.OrderBy, distinctColumns)
 	if err != nil {
 		return projection{}, "", nil, err
 	}
-	query := "SELECT " + strings.Join(p.columns, ", ") + " FROM " + from
+	query := prefix + strings.Join(p.columns, ", ") + " FROM " + from
 	if where != "" {
 		query += " WHERE " + where
 	}
@@ -172,12 +182,15 @@ func (scope relationScope) resolveField(ref string, resolve func(reflect.Type, s
 	return quoteIdentifier(alias) + "." + quoteIdentifier(name), rel.model.Field(index).Type, nil
 }
 
-func (scope relationScope) orderBy(order []mink.OrderBy) (string, error) {
+func (scope relationScope) orderBy(order []mink.OrderBy, distinctColumns []string) (string, error) {
 	parts := make([]string, len(order))
 	for i, o := range order {
 		field, _, err := scope.resolve(o.Field)
 		if err != nil {
 			return "", err
+		}
+		if distinctColumns != nil && !slices.Contains(distinctColumns, field) {
+			return "", fmt.Errorf("%w: DISTINCT requires order field %q in the projection", mink.ErrInvalidQuery, o.Field)
 		}
 		parts[i] = field
 		if o.Desc {

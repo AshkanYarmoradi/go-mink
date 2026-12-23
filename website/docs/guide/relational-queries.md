@@ -95,6 +95,52 @@ rows, err := postgres.Select[OwnerStatus](ctx, postgres.SelectQuery{
 Joined and nested repositories supply metadata. If they use `WithTx`, they must
 use the same transaction. The caller owns commit, rollback and retries.
 
+## Page through distinct workspaces
+
+Set `Distinct: true` to apply PostgreSQL `SELECT DISTINCT` to the complete
+projection. For example, several ledger entries in the same expiry window can
+belong to one workspace. Project just the workspace ID to get each workspace
+once per result. The application supplies the conditions for eligible entries.
+
+```go
+type ExpiryEntry struct {
+    ID          string `mink:"id,pk"`
+    WorkspaceID string
+    ExpiresAt   *time.Time `mink:"expires_at,nullable"`
+}
+
+type WorkspaceKey struct{ ID string }
+
+func expiryPage(ctx context.Context, ledger *postgres.PostgresRepository[ExpiryEntry],
+    from, through time.Time, after string, limit int,
+) ([]WorkspaceKey, error) {
+    return postgres.Select[WorkspaceKey](ctx, postgres.SelectQuery{
+        From:     ledger.As("l"),
+        Fields:   map[string]string{"ID": "l.WorkspaceID"},
+        Distinct: true,
+        Where: postgres.And(
+            postgres.Where("l.ExpiresAt", mink.FilterOpGt, from),
+            postgres.Where("l.ExpiresAt", mink.FilterOpLte, through),
+            postgres.Where("l.WorkspaceID", mink.FilterOpGt, after),
+        ),
+        OrderBy: []mink.OrderBy{{Field: "l.WorkspaceID"}},
+        Limit:   limit,
+    })
+}
+```
+
+PostgreSQL filters and removes duplicates before applying the order and limit.
+Pass the last ID as `after` on the next page. Use a single repeatable-read
+transaction if all pages must observe the same snapshot. Adding a field to
+`Fields` changes the comparison to include that value. Two projected tuples
+with matching values and `NULL` in the same positions count as one.
+
+Every `OrderBy` field in a distinct query must be projected. Go names and
+mapped names for the same column are interchangeable within an alias.
+`ClaimJoined` requires individual queue rows and rejects `Distinct`. Both
+validation failures wrap `mink.ErrInvalidQuery` before execution. The default
+`Distinct: false` keeps repeated results.
+
 ## Validation and results
 
 - Qualify each field by alias and Go name or mapped column name. Aliases must

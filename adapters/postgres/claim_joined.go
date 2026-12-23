@@ -16,6 +16,7 @@ import (
 // must return the queue key and lease token. To record an observed version,
 // supply a qualified VersionFrom and an unqualified queue field VersionInto.
 // Rows without an observed version cannot be claimed when this pair is set.
+// Distinct is unsupported because a claim locks individual queue rows.
 type ClaimQuery struct {
 	SelectQuery
 	Lease       mink.LeaseFields
@@ -40,6 +41,9 @@ func ClaimJoined[R any](ctx context.Context, q ClaimQuery) ([]R, error) {
 }
 
 func (q ClaimQuery) plan() (claimPlan, error) {
+	if q.Distinct {
+		return claimPlan{}, fmt.Errorf("%w: a row claim cannot use DISTINCT", mink.ErrInvalidQuery)
+	}
 	if q.From.prepareClaim == nil || q.Where.op == "" {
 		return claimPlan{}, fmt.Errorf("%w: a claim needs a queue and eligibility condition", mink.ErrInvalidQuery)
 	}
