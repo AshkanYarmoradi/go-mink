@@ -14,18 +14,20 @@ import (
 
 // Relation names a read model in a query. Use a repository's As method.
 type Relation struct {
-	alias string
-	table string
-	model reflect.Type
-	key   func() (string, error)
-	db    *sql.DB
-	exec  dbExecutor
+	prepareClaim func(mink.ClaimOptions) (claimPlan, error)
+	alias        string
+	table        string
+	model        reflect.Type
+	key          func() (string, error)
+	db           *sql.DB
+	exec         dbExecutor
 }
 
 // As assigns a query-local alias to this repository's table.
 func (r *PostgresRepository[T]) As(alias string) Relation {
 	return Relation{
-		alias: alias, table: quoteQualifiedTable(r.config.schema, r.config.tableName),
+		prepareClaim: r.prepareClaim,
+		alias:        alias, table: quoteQualifiedTable(r.config.schema, r.config.tableName),
 		model: r.modelType, key: r.mutationKey, db: r.db, exec: r.db,
 	}
 }

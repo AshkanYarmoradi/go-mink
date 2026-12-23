@@ -84,6 +84,9 @@ func (r *PostgresRepository[T]) prepareClaim(opts mink.ClaimOptions) (claimPlan,
 	if err != nil {
 		return claimPlan{}, err
 	}
+	if key == lease.Token || key == lease.Until {
+		return claimPlan{}, fmt.Errorf("%w: cannot use a key as a lease field", mink.ErrInvalidQuery)
+	}
 	until, err := leaseDeadline(opts.Now, opts.Duration)
 	if err != nil {
 		return claimPlan{}, err
@@ -133,45 +136,56 @@ func (r *PostgresRepository[T]) claimSQL(opts mink.ClaimOptions) (string, []any,
 		}
 		projection[i] = qualifiedColumn("q", column)
 	}
-	query := p.statement(qualifiedPredicateSQL(where, "q", args.bind), projection, args.bind)
+	query := p.statement(claimSelection{
+		source: p.table + " AS q", alias: "q",
+		eligible: qualifiedPredicateSQL(where, "q", args.bind), projection: projection,
+	}, args.bind)
 	return query, args, nil
+}
+
+type claimSelection struct {
+	source, alias, eligible string
+	projection, extra       []string
+	assignment              string
 }
 
 // RETURNING has no ordering guarantee. Carry the original sort keys through
 // the update and order by them again, even if a lease field itself changed.
-func (p claimPlan) statement(eligible string, projection []string, bind func(any) string) string {
+func (p claimPlan) statement(s claimSelection, bind func(any) string) string {
 	var selected, order, returning, output, finalOrder []string
 	for i, field := range p.order {
-		column := quoteIdentifier(field.Field)
+		column := s.alias + "." + quoteIdentifier(field.Field)
 		alias := fmt.Sprintf("s%d", i)
 		dir := ""
 		if field.Desc {
 			dir = " DESC"
 		}
-		selected = append(selected, "q."+column)
-		order = append(order, "q."+column+dir)
-		returning = append(returning, "ready."+column+" AS "+alias)
+		selected = append(selected, column+" AS "+alias)
+		order = append(order, column+dir)
+		returning = append(returning, "ready."+alias)
 		finalOrder = append(finalOrder, alias+dir)
 	}
-	for i, expr := range projection {
+	for i, expr := range s.projection {
 		alias := fmt.Sprintf("c%d", i)
 		returning = append(returning, expr+" AS "+alias)
 		output = append(output, alias)
 	}
+	// The last sort field is always the unique queue key.
 	key, expiry := quoteIdentifier(p.key), quoteIdentifier(p.lease.Until)
+	deadline := s.alias + "." + expiry
 	return fmt.Sprintf(`WITH ready AS (
-		SELECT %s FROM %s AS q
-		WHERE (%s) AND (q.%s IS NULL OR q.%s <= %s)
-		ORDER BY %s LIMIT %s FOR UPDATE OF q SKIP LOCKED
+		SELECT %s FROM %s
+		WHERE (%s) AND (%s IS NULL OR %s <= %s)
+		ORDER BY %s LIMIT %s FOR UPDATE OF %s SKIP LOCKED
 	), leased AS (
-		UPDATE %s AS q SET %s = gen_random_uuid(), %s = %s
-		FROM ready WHERE q.%s = ready.%s
+		UPDATE %s AS q SET %s = gen_random_uuid(), %s = %s%s
+		FROM ready WHERE q.%s = ready.s%d
 		RETURNING %s
 	)
 	SELECT %s FROM leased ORDER BY %s`,
-		strings.Join(selected, ", "), p.table, eligible, expiry, expiry, bind(p.now),
-		strings.Join(order, ", "), bind(p.limit), p.table, quoteIdentifier(p.lease.Token), expiry, bind(p.until),
-		key, key, strings.Join(returning, ", "), strings.Join(output, ", "), strings.Join(finalOrder, ", "))
+		strings.Join(append(selected, s.extra...), ", "), s.source, s.eligible, deadline, deadline, bind(p.now),
+		strings.Join(order, ", "), bind(p.limit), s.alias, p.table, quoteIdentifier(p.lease.Token), expiry, bind(p.until), s.assignment,
+		key, len(p.order)-1, strings.Join(returning, ", "), strings.Join(output, ", "), strings.Join(finalOrder, ", "))
 }
 
 // CompleteClaim applies a nonempty guarded patch and clears the active lease.

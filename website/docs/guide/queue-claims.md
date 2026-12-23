@@ -94,3 +94,60 @@ Invalid options wrap `mink.ErrInvalidQuery` before execution. Execution
 errors preserve their causes. On a cancellation or a lost commit response,
 avoid dispatching work without a confirmed commit. An unacknowledged
 lease becomes available again at expiry.
+
+## Claim with related data
+
+`postgres.ClaimJoined[Result]` uses the same [typed relations](./relational-queries.md)
+as `postgres.Select`. Supply a nonempty eligibility condition, a positive limit
+and an order over the queue ending in its unique key. Return at least that key
+and the token. Name the lease fields and the destination version on the queue.
+The optional version pair copies one signed, non-null integer from the snapshot
+into a compatible field. Omit both fields if the lease alone is sufficient.
+
+```go
+type Dispatch struct {
+    ID, Token, Locale string
+    Version           int64
+}
+
+jobs, err := postgres.ClaimJoined[Dispatch](ctx, postgres.ClaimQuery{
+    SelectQuery: postgres.SelectQuery{
+        From: messages.As("m"),
+        Joins: []postgres.Join{{Table: preferences.As("p"), On: "m.UserID"}},
+        Fields: map[string]string{
+            "ID": "m.ID", "Token": "m.Token",
+            "Locale": "p.Locale", "Version": "p.Version",
+        },
+        Where: postgres.And(
+            postgres.Where("m.State", mink.FilterOpEq, "pending"),
+            postgres.Where("m.DueAt", mink.FilterOpLte, now),
+            postgres.Where("p.Consent", mink.FilterOpEq, true),
+            postgres.Where("p.SyncedVersion", mink.FilterOpEq, postgres.Column("p.Version")),
+        ),
+        OrderBy: []mink.OrderBy{{Field: "m.DueAt"}, {Field: "m.ID"}},
+        Limit: 1,
+    },
+    Lease: mink.LeaseFields{Token: "Token", Until: "Until"},
+    Now: now, Duration: 3 * time.Minute,
+    VersionFrom: "p.Version", VersionInto: "ConsentVersion",
+})
+```
+
+In the locking selection, PostgreSQL locks only the queue alias with
+`FOR UPDATE OF … SKIP LOCKED`. Each joined key must be unique. A missing
+join partner removes a candidate. The result combines the persisted queue
+fields with the related fields seen during that selection. Use
+`messages.WithTx(tx).As("m")` for a caller-owned transaction.
+
+An application that prioritizes preference changes can first claim from
+preferences with `SyncedVersion < Version`, copying `Version` to
+`SyncVersion`. If no change is available, claim messages. The two calls
+have separate statement snapshots at read committed isolation. A new
+preference change can arrive between calls. After commit, check current
+consent, contact state, observed version, token and expiry again before
+dispatch. A fresh read cannot make an external request atomic with that
+check. Use application-level idempotency.
+
+The runnable fixtures in `adapters/postgres/claim_joined_test.go` also
+filter on a live contact, a delivery window and an accepted earlier message,
+and exercise revocation, expired work and a guarded acknowledgement.

@@ -55,7 +55,7 @@ func orphanQuery(workspaces, users Relation) SelectQuery {
 			)),
 		),
 		OrderBy: []mink.OrderBy{{Field: "w.workspace_id"}},
-		Limit: 500,
+		Limit:   500,
 	}
 }
 
@@ -186,8 +186,8 @@ func TestRelationalSelectJoinsAndTransaction(t *testing.T) {
 
 	type owner struct{ Key string }
 	q := SelectQuery{
-		From: u.WithTx(tx).As("u"),
-		Fields: map[string]string{"Key": "u.UserKey"},
+		From:    u.WithTx(tx).As("u"),
+		Fields:  map[string]string{"Key": "u.UserKey"},
 		Where:   Exists(w.As("w"), Where("w.OwnerID", mink.FilterOpEq, Column("u.UserKey"))),
 		OrderBy: []mink.OrderBy{{Field: "u.UserKey"}},
 	}
