@@ -204,6 +204,28 @@ scanning. With `messages.WithTx(tx).UpdateJoined`, commit before dispatch
 and roll back on any error. Driver errors retain their causes. This operation
 is specific to the PostgreSQL adapter.
 
+### Recover interrupted delivery
+
+Lease expiry alone leaves a row in `sending` outside a pending-only queue.
+If the worker crashes, reconcile the external delivery first. Record a
+confirmed success. If the outcome is unknown, retry only when the provider
+deduplicates requests using the original delivery key. Otherwise leave the
+row for reconciliation. When a retry is safe, fence it with the expired
+token and version.
+
+```go
+requeued, err := messages.UpdateWhere(ctx, job.ID, mink.And(
+    mink.Where("State", mink.FilterOpEq, "sending"),
+    mink.Where("Token", mink.FilterOpEq, job.Token),
+    mink.Where("ConsentVersion", mink.FilterOpEq, job.Version),
+    mink.Where("Until", mink.FilterOpLte, now),
+), mink.Set("State", "pending"), mink.Set("Token", nil), mink.Set("Until", nil))
+```
+
+If the guard fails, another worker may have changed the row. The next
+successful claim must check eligibility again and use a fresh lease token.
+Keep the delivery idempotency key stable across claims.
+
 ## Validation and results
 
 - Qualify each field by alias and Go name or mapped column name. Aliases must
@@ -211,7 +233,9 @@ is specific to the PostgreSQL adapter.
   An existence test can reference outer aliases. Its own alias stays local.
 - Use `postgres.Column` for a column comparison. Plain values and the limit
   become bound parameters. Supported tests are equality, inequality, ordered
-  comparisons, string `LIKE` and the two null tests. Use `And` and `Or` for
+  comparisons, string `LIKE` and the two null tests. Both columns in a
+  `LIKE` comparison must map to text or character types. A string mapped to
+  `uuid` cannot be used for a pattern match. Use `And` and `Or` for
   nonempty groups. Omitting `Where` includes all matching rows.
 - Map each exported result field explicitly. Use matching scalar types,
   `time.Time` or `[]byte`. Pointer and value forms can be compared. A pointer

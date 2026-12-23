@@ -19,12 +19,27 @@ var _ adapters.TransactionalDDL = (*PostgresAdapter)(nil)
 // WithMigrationLock holds a PostgreSQL transaction advisory lock while fn runs.
 // Use the same key as ApplyMigrationBatch and a separate pool for initialization
 // if the lock would otherwise occupy the last connection. Work done through
-// other connections commits independently.
+// other connections commits independently. Cancellation interrupts lock
+// acquisition, but once fn starts it keeps the lock through its cleanup.
 func (a *PostgresAdapter) WithMigrationLock(ctx context.Context, lock adapters.MigrationLock, fn func(context.Context) error) error {
 	if fn == nil {
 		return errors.New("mink/postgres: migration lock callback is required")
 	}
-	return a.withMigrationTx(ctx, lock, func(_ *sql.Tx) error { return fn(ctx) })
+	// database/sql automatically rolls back on cancellation of the BeginTx
+	// context. Forward cancellation only while obtaining the connection and
+	// lock. The callback still sees the original context throughout.
+	setup, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	err := a.withMigrationTx(setup, lock, func(_ *sql.Tx) error {
+		stop()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fn(ctx)
+	})
+	return errors.Join(err, ctx.Err())
 }
 
 func (a *PostgresAdapter) withMigrationTx(ctx context.Context, lock adapters.MigrationLock, fn func(*sql.Tx) error) error {
@@ -88,6 +103,13 @@ func (a *PostgresAdapter) ApplyMigrationBatch(ctx context.Context, batch adapter
 		if err := a.ensureMigrationSchema(ctx, tx); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+journal+` (
+			name text PRIMARY KEY,
+			sha256 text NOT NULL,
+			applied_at timestamptz NOT NULL DEFAULT now()
+		)`); err != nil {
+			return fmt.Errorf("mink/postgres: create migration journal: %w", err)
+		}
 		applied, err := checkMigrationJournal(ctx, tx, journal, files)
 		if err != nil {
 			return err
@@ -117,6 +139,21 @@ func (a *PostgresAdapter) ApplyMigrationBatch(ctx context.Context, batch adapter
 				return fmt.Errorf("%w: journal changed entry for %q", adapters.ErrMigrationHistory, file.Name)
 			}
 		}
+		if len(pending) == 0 {
+			return nil
+		}
+		// RETURNING cannot see separate writes made by AFTER triggers. Fire
+		// deferred triggers too, then check the complete history before commit.
+		if _, err := tx.ExecContext(ctx, "SET CONSTRAINTS ALL IMMEDIATE"); err != nil {
+			return fmt.Errorf("mink/postgres: check deferred constraints: %w", err)
+		}
+		recorded, err := checkMigrationJournal(ctx, tx, journal, files)
+		if err != nil {
+			return err
+		}
+		if recorded != len(files) {
+			return fmt.Errorf("%w: expected %d journal entries, found %d", adapters.ErrMigrationHistory, len(files), recorded)
+		}
 		return nil
 	})
 }
@@ -128,13 +165,6 @@ func migrationChecksum(file adapters.MigrationFile) string {
 // checkMigrationJournal checks the entire applied prefix before any scripts run.
 // C collation matches the bytewise ordering used for Go file names.
 func checkMigrationJournal(ctx context.Context, tx *sql.Tx, journal string, files []adapters.MigrationFile) (int, error) {
-	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+journal+` (
-		name text PRIMARY KEY,
-		sha256 text NOT NULL,
-		applied_at timestamptz NOT NULL DEFAULT now()
-	)`); err != nil {
-		return 0, fmt.Errorf("mink/postgres: create migration journal: %w", err)
-	}
 	rows, err := tx.QueryContext(ctx, `SELECT name, sha256 FROM `+journal+` ORDER BY name COLLATE "C"`)
 	if err != nil {
 		return 0, fmt.Errorf("mink/postgres: read migration journal: %w", err)

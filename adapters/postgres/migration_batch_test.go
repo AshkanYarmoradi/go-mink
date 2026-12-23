@@ -212,6 +212,40 @@ func TestMigrationBatch_RequiresJournalInsert(t *testing.T) {
 	require.True(t, absent)
 }
 
+func TestMigrationBatch_RechecksHistoryAfterTriggers(t *testing.T) {
+	for _, tc := range []struct{ name, trigger, timing, mutation string }{
+		{"delete pending entry", "TRIGGER", "", "DELETE FROM %s WHERE name = NEW.name"},
+		{"deferred change to earlier checksum", "CONSTRAINT TRIGGER", "DEFERRABLE INITIALLY DEFERRED", "UPDATE %s SET sha256 = 'replaced' WHERE name = '001'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			a := newMigrationBatchAdapter(t)
+			journal := quoteQualifiedTable(a.schema, "schema_migrations")
+			items := quoteQualifiedTable(a.schema, "items")
+			batch := migrationBatch(adapters.MigrationFile{Name: "001", SQL: "SELECT 1"})
+			require.NoError(t, a.ApplyMigrationBatch(ctx, batch))
+			_, err := a.db.ExecContext(ctx, fmt.Sprintf(`
+				CREATE FUNCTION %s.rewrite() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN %s; RETURN NULL; END $$;
+				CREATE %s rewrite AFTER INSERT ON %s %s
+				FOR EACH ROW EXECUTE FUNCTION %s.rewrite()`,
+				a.schemaQ, fmt.Sprintf(tc.mutation, journal), tc.trigger, journal, tc.timing, a.schemaQ))
+			require.NoError(t, err)
+			batch.Files = append(batch.Files, adapters.MigrationFile{Name: "002", SQL: "CREATE TABLE " + items + " (qty int)"})
+			require.ErrorIs(t, a.ApplyMigrationBatch(ctx, batch), adapters.ErrMigrationHistory)
+			var absent bool
+			var digest string
+			err = a.db.QueryRowContext(ctx, "SELECT to_regclass($1) IS NULL, sha256 FROM "+journal+" WHERE name = '001'", items).Scan(&absent, &digest)
+			require.NoError(t, err)
+			require.True(t, absent)
+			require.Equal(t, migrationChecksum(batch.Files[0]), digest)
+			_, err = a.db.ExecContext(ctx, "DROP TRIGGER rewrite ON "+journal)
+			require.NoError(t, err)
+			require.NoError(t, a.ApplyMigrationBatch(ctx, batch))
+		})
+	}
+}
+
 func TestMigrationBatch_ScriptAndCommitFailures(t *testing.T) {
 	ctx := t.Context()
 	a := newMigrationBatchAdapter(t)
@@ -286,6 +320,52 @@ func TestMigrationBatch_BootLock(t *testing.T) {
 	require.ErrorIs(t, err, bootErr)
 	require.NoError(t, admin.ApplyMigrationBatch(ctx, batch))
 	require.NoError(t, boot.WithMigrationLock(ctx, batch.Lock, func(context.Context) error { return nil }))
+}
+
+func TestMigrationBatch_CanceledBootRetainsLockDuringCleanup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	admin := newMigrationBatchAdapter(t)
+	boot := newTestAdapter(t, getTestDBWithCleanup(t), WithSchema(admin.schema))
+	batch := migrationBatch(adapters.MigrationFile{Name: "001", SQL: "SELECT 1"})
+	bootCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	err := boot.WithMigrationLock(bootCtx, batch.Lock, func(callback context.Context) error {
+		stop()
+		<-callback.Done()
+		// During cleanup an independent runner must still hit its lock limit.
+		short := batch
+		short.Lock.Timeout = 100 * time.Millisecond
+		err := admin.ApplyMigrationBatch(ctx, short)
+		require.Equal(t, "55P03", pgErrorCode(err), "%v", err)
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, admin.ApplyMigrationBatch(ctx, batch))
+}
+
+func TestMigrationBatch_BootLockAcquisitionIsCancelable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	admin := newMigrationBatchAdapter(t)
+	boot := newTestAdapter(t, getTestDBWithCleanup(t), WithSchema(admin.schema))
+	lock := migrationBatch().Lock
+	err := admin.WithMigrationLock(ctx, lock, func(ctx context.Context) error {
+		wait, stop := context.WithCancel(ctx)
+		defer stop()
+		done := make(chan error, 1)
+		go func() {
+			done <- boot.WithMigrationLock(wait, lock, func(context.Context) error {
+				t.Error("canceled waiter ran its callback")
+				return nil
+			})
+		}()
+		waitForMigrationLock(t, admin, lock.Key)
+		stop()
+		require.ErrorIs(t, <-done, context.Canceled)
+		return nil
+	})
+	require.NoError(t, err)
 }
 
 func TestMigrationBatch_ConcurrentRunners(t *testing.T) {

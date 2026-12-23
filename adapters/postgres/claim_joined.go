@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -111,8 +110,8 @@ func (q ClaimQuery) captureVersion(s *claimSelection, scope relationScope, plan 
 		return err
 	}
 	dst := q.From.model.Field(index).Type
-	if column == plan.key || !matchingTypes(typ, dst) || typ.Kind() == reflect.Pointer {
-		return fmt.Errorf("%w: expected compatible signed version fields and a non-NULL source", mink.ErrInvalidQuery)
+	if column == plan.key || !matchingTypes(typ, dst) {
+		return fmt.Errorf("%w: expected compatible signed version fields", mink.ErrInvalidQuery)
 	}
 	// Externally managed tables may allow NULL even for a scalar Go field.
 	s.eligible = "(" + s.eligible + ") AND " + source + " IS NOT NULL"

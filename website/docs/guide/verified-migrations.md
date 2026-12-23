@@ -119,9 +119,11 @@ func Boot(ctx context.Context, lockPool *sql.DB, initialize func(context.Context
 ```
 
 The callback runs while the adapter holds a transaction-scoped advisory lock.
-Work on other connections commits independently. Honor cancellation in the
-callback. Calling `ApplyMigrationBatch` inside it would wait on the same lock
-from a different transaction.
+Work on other connections commits independently. Cancelling the caller's
+context interrupts a wait for the lock. Once startup begins, the callback
+receives cancellation and retains the lock until it returns, including during
+cleanup. Keep cleanup bounded. Calling `ApplyMigrationBatch` inside it would
+wait on the same lock from a different transaction.
 
 ## Transaction and error behavior
 
@@ -138,6 +140,9 @@ from a different transaction.
 - Each pending file runs once, followed by its required verifier and journal
   insert on the same connection. The verifier may issue trusted read queries
   through `MigrationQuerier` only during this callback. Avoid external effects.
+  Before committing new entries the runner fires deferred constraints and
+  rechecks the complete journal. A trigger that removes or rewrites history
+  causes the batch to roll back.
   A successful rerun with matching history returns `nil` without executing
   scripts or verifiers.
 - Use trusted scripts that support transactional execution. PostgreSQL rejects

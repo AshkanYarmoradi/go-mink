@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -60,6 +61,7 @@ type Condition struct {
 
 // Where compares an alias-qualified model field with a value or Column.
 // Use nil only with FilterOpIsNull and FilterOpIsNotNull.
+// LIKE requires string fields mapped to PostgreSQL text or character types.
 func Where(field string, op mink.FilterOp, value any) Condition {
 	return Condition{op: "WHERE", filter: mink.Filter{Field: field, Op: op, Value: value}}
 }
@@ -295,8 +297,28 @@ func (b *conditionBuilder) render(scope relationScope, c Condition, depth int) (
 	}
 }
 
+var likeColumnType = regexp.MustCompile(`(?i)^(?:text|citext|(?:varchar|char|character(?:\s+varying)?|bpchar)(?:\s*\(\s*[1-9][0-9]*\s*\))?)$`)
+
+// A Go string may map to a UUID or another SQL type without a LIKE operator.
+func likeColumn(model reflect.Type, name string) (string, int, error) {
+	column, index, err := modelField(model, name)
+	if err != nil {
+		return "", -1, err
+	}
+	field := model.Field(index)
+	mapping, _ := parseFieldTag(field)
+	if scalarType(field.Type).Kind() != reflect.String || !likeColumnType.MatchString(strings.TrimSpace(mapping.SQLType)) {
+		return "", -1, fmt.Errorf("%w: LIKE requires a text column for %q", mink.ErrInvalidQuery, name)
+	}
+	return column, index, nil
+}
+
 func (scope relationScope) comparison(f mink.Filter, bind func(any) string) (string, error) {
-	left, typ, err := scope.resolve(f.Field)
+	resolve := modelField
+	if f.Op == mink.FilterOpLike {
+		resolve = likeColumn
+	}
+	left, typ, err := scope.resolveField(f.Field, resolve)
 	if err != nil {
 		return "", err
 	}
@@ -307,11 +329,11 @@ func (scope relationScope) comparison(f mink.Filter, bind func(any) string) (str
 		return left + " " + string(f.Op), nil
 	}
 	op, ok := filterOpToSQL[f.Op]
-	if !ok || (f.Op == mink.FilterOpLike && scalarType(typ).Kind() != reflect.String) {
+	if !ok {
 		return "", fmt.Errorf("%w: unsupported comparison %q for %q", mink.ErrInvalidQuery, f.Op, f.Field)
 	}
 	if ref, ok := f.Value.(Column); ok {
-		right, other, err := scope.resolve(string(ref))
+		right, other, err := scope.resolveField(string(ref), resolve)
 		if err != nil {
 			return "", err
 		}
