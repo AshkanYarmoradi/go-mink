@@ -101,8 +101,9 @@ lease becomes available again at expiry.
 as `postgres.Select`. Supply a nonempty eligibility condition, a positive limit
 and an order over the queue ending in its unique key. Return at least that key
 and the token. Name the lease fields and the destination version on the queue.
-The optional version pair copies one signed, non-null integer from the snapshot
-into a compatible field. Rows with a NULL source version are ineligible.
+The optional version pair copies a signed integer from the snapshot into a
+compatible field. A nullable source such as `*int64` can populate an `int64`
+destination. Rows with a NULL source version are skipped before the batch limit.
 Omit both fields if the lease alone is sufficient.
 
 ```go

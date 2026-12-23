@@ -259,6 +259,48 @@ func TestClaimJoinedMissingVersion(t *testing.T) {
 	require.Nil(t, row.Until)
 }
 
+func TestClaimJoinedNullableVersion(t *testing.T) {
+	type revision struct {
+		UserID  string `mink:"user_id,pk"`
+		Version *int64 `mink:"version,nullable"`
+	}
+	type job struct {
+		ID, Token string
+		Observed  int64
+	}
+	d := newDeliveryQueue(t)
+	ctx, now := t.Context(), claimOptions().Now.Truncate(time.Microsecond)
+	revisions, err := NewPostgresRepository[revision](d.mail.db, WithReadModelSchema(d.mail.Schema()))
+	require.NoError(t, err)
+	for _, id := range []string{"a", "b"} {
+		require.NoError(t, revisions.Insert(ctx, &revision{UserID: id}))
+		require.NoError(t, d.mail.Insert(ctx, &delivery{ID: id, UserID: id, State: "pending", DueAt: now}))
+	}
+	q := d.messages(now)
+	q.Joins = []Join{{revisions.As("p"), "m.UserID"}}
+	q.Where = Where("m.State", mink.FilterOpEq, "pending")
+	q.Fields = map[string]string{"ID": "m.ID", "Token": "m.Token", "Observed": "m.ConsentVersion"}
+	jobs, err := ClaimJoined[job](ctx, q)
+	require.NoError(t, err)
+	require.Empty(t, jobs)
+
+	// With a limit of one, the earlier NULL row must not hide a backfilled row.
+	const version int64 = 1<<53 + 1
+	ok, err := revisions.UpdateWhere(ctx, "b", mink.Where("Version", mink.FilterOpIsNull, nil), mink.Set("Version", version))
+	require.NoError(t, err)
+	require.True(t, ok)
+	jobs, err = ClaimJoined[job](ctx, q)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	require.Equal(t, "b", jobs[0].ID)
+	require.NotEmpty(t, jobs[0].Token)
+	require.Equal(t, version, jobs[0].Observed)
+	skipped, err := d.mail.Get(ctx, "a")
+	require.NoError(t, err)
+	require.Nil(t, skipped.Token)
+	require.Nil(t, skipped.Until)
+}
+
 func TestClaimRetainedTokenAcknowledgement(t *testing.T) {
 	d := newDeliveryQueue(t)
 	ctx, now := t.Context(), time.Now().UTC().Truncate(time.Microsecond)

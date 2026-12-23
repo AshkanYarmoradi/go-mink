@@ -74,6 +74,58 @@ func TestRelationalSelectBoundData(t *testing.T) {
 	assert.Equal(t, []any{"user", "deleted", "deleted", input, 500}, args)
 }
 
+type likeRecord struct {
+	ID      string  `mink:"record_id,pk,type=uuid"`
+	Label   string  `mink:"label,type=varchar(60)"`
+	Pattern *string `mink:"pattern,nullable,type=CHARACTER VARYING (60)"`
+	Note    string
+}
+
+func TestRelationalSelectLikeValidation(t *testing.T) {
+	repo, err := NewPostgresRepository[likeRecord](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	q := SelectQuery{From: repo.As("r"), Fields: map[string]string{"Label": "r.Label"}}
+	type result struct{ Label string }
+	for _, tt := range []struct {
+		name  string
+		left  string
+		right any
+	}{
+		{"uuid with literal", "r.ID", "x%"},
+		{"uuid with column", "r.record_id", Column("r.Pattern")},
+		{"uuid as pattern", "r.Note", Column("r.record_id")},
+		{"invalid literal", "r.Label", 42},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			q.Where = Where(tt.left, mink.FilterOpLike, tt.right)
+			_, _, _, err := buildSelect[result](q)
+			require.ErrorIs(t, err, mink.ErrInvalidQuery)
+		})
+	}
+}
+
+func TestRelationalSelectLikeTextColumns(t *testing.T) {
+	ctx := t.Context()
+	db := getTestDBWithCleanup(t)
+	repo, err := NewPostgresRepository[likeRecord](db, WithReadModelSchema(createReadModelTestSchema(t, db)))
+	require.NoError(t, err)
+	row := likeRecord{ID: "8a66ff11-34ae-4a0f-a0b8-578afb7f6493", Label: "alpha", Pattern: new("a%"), Note: "also matches"}
+	require.NoError(t, repo.Insert(ctx, &row))
+	type result struct{ Label string }
+	got, err := Select[result](ctx, SelectQuery{
+		From:   repo.As("r"),
+		Fields: map[string]string{"Label": "r.Label"},
+		Where: And(
+			Where("r.ID", mink.FilterOpEq, row.ID),
+			Where("r.Label", mink.FilterOpLike, "a%"),
+			Where("r.label", mink.FilterOpLike, Column("r.Pattern")),
+			Where("r.Note", mink.FilterOpLike, Column("r.pattern")),
+		),
+	})
+	require.NoError(t, err)
+	require.Equal(t, []result{{Label: row.Label}}, got)
+}
+
 func TestRelationalSelectRejectsInvalidMetadata(t *testing.T) {
 	// The repositories have no database. A query reaching execution fails the test.
 	w, u := selectRepositories(t, nil, "app")
