@@ -13,7 +13,7 @@ var _ adapters.AtomicMigrationAdapter = (*PostgresAdapter)(nil)
 
 // The migration CLI can run before the event store has initialized its schema.
 // Avoid requesting database-wide CREATE privileges for an existing schema.
-func (a *PostgresAdapter) ensureMigrationHistory(ctx context.Context, exec dbExecutor) error {
+func (a *PostgresAdapter) ensureMigrationSchema(ctx context.Context, exec dbExecutor) error {
 	var exists bool
 	if err := exec.QueryRowContext(ctx, "SELECT pg_catalog.to_regnamespace($1) IS NOT NULL", a.schemaQ).Scan(&exists); err != nil {
 		return fmt.Errorf("mink/postgres: check migration schema: %w", err)
@@ -22,6 +22,13 @@ func (a *PostgresAdapter) ensureMigrationHistory(ctx context.Context, exec dbExe
 		if _, err := exec.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+a.schemaQ); err != nil {
 			return fmt.Errorf("mink/postgres: create migration schema: %w", err)
 		}
+	}
+	return nil
+}
+
+func (a *PostgresAdapter) ensureMigrationHistory(ctx context.Context, exec dbExecutor) error {
+	if err := a.ensureMigrationSchema(ctx, exec); err != nil {
+		return err
 	}
 	for _, stmt := range migrationSchemaStatements(a.schema) {
 		if _, err := exec.ExecContext(ctx, stmt); err != nil {

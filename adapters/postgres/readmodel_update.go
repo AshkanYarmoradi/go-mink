@@ -91,8 +91,11 @@ func (r *PostgresRepository[T]) ValidateUpdate(guard mink.Predicate, changes ...
 	if err != nil {
 		return err
 	}
-	_, _, err = mink.PreparePredicateUpdate[T](key, guard, changes)
-	return err
+	_, set, err := mink.PreparePredicateUpdate[T](key, guard, changes)
+	if err != nil {
+		return err
+	}
+	return r.validateComputed(set)
 }
 
 // ValidateUpdate checks a proposed update without using the transaction.
@@ -100,29 +103,21 @@ func (tr *TxRepository[T]) ValidateUpdate(guard mink.Predicate, changes ...mink.
 	return tr.repo.ValidateUpdate(guard, changes...)
 }
 
-func (r *PostgresRepository[T]) updateMatching(ctx context.Context, exec dbExecutor, id *string, guard mink.Predicate, changes []mink.Assignment) (int64, error) {
+func (r *PostgresRepository[T]) buildUpdate(id *string, guard mink.Predicate, changes []mink.Assignment) (string, []any, error) {
 	key, err := r.mutationKey()
 	if err != nil {
-		return 0, err
+		return "", nil, err
 	}
 	where, set, err := mink.PreparePredicateUpdate[T](key, guard, changes)
 	if err != nil {
-		return 0, err
+		return "", nil, err
 	}
-	args := make([]any, 0, len(set)+2)
-	bind := func(value any) string {
-		args = append(args, value)
-		return fmt.Sprintf("$%d", len(args))
+	if err := r.validateComputed(set); err != nil {
+		return "", nil, err
 	}
-	assignments := make([]string, len(set))
-	for i, a := range set {
-		col := quoteIdentifier(a.Field)
-		value := bind(a.Value)
-		if a.IfNull {
-			value = "COALESCE(" + col + ", " + value + ")"
-		}
-		assignments[i] = col + " = " + value
-	}
+	args := make(parameters, 0, len(set)+2)
+	bind := args.bind
+	assignments := renderAssignments(set, "", bind)
 	var condition string
 	if id != nil {
 		condition = quoteIdentifier(key) + " = " + bind(*id) + " AND "
@@ -132,6 +127,51 @@ func (r *PostgresRepository[T]) updateMatching(ctx context.Context, exec dbExecu
 	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s",
 		quoteQualifiedTable(r.config.schema, r.config.tableName),
 		strings.Join(assignments, ", "), condition)
+	return query, args, nil
+}
+
+func renderAssignments(set []mink.Assignment, qualifier string, bind func(any) string) []string {
+	assignments := make([]string, len(set))
+	for i, a := range set {
+		assignments[i] = renderAssignment(a, qualifier, bind)
+	}
+	return assignments
+}
+
+func renderAssignment(a mink.Assignment, qualifier string, bind func(any) string) string {
+	stored := qualifiedColumn(qualifier, a.Field)
+	var value string
+	switch v := a.Value.(type) {
+	case mink.IntegerExpression:
+		if v.Maximum {
+			value = "GREATEST(" + stored + ", " + bind(v.Operand) + ")"
+		} else {
+			value = stored + " + " + bind(v.Operand)
+		}
+	default:
+		value = bind(v)
+		if a.IfNull {
+			value = "COALESCE(" + stored + ", " + value + ")"
+		}
+	}
+	return quoteIdentifier(a.Field) + " = " + value
+}
+
+func qualifiedColumn(qualifier, name string) string {
+	if qualifier == "" {
+		return quoteIdentifier(name)
+	}
+	return quoteIdentifier(qualifier) + "." + quoteIdentifier(name)
+}
+
+func (r *PostgresRepository[T]) updateMatching(ctx context.Context, exec dbExecutor, id *string, guard mink.Predicate, changes []mink.Assignment) (int64, error) {
+	query, args, err := r.buildUpdate(id, guard, changes)
+	if err != nil {
+		return 0, err
+	}
+	if err := requireExecutor(exec); err != nil {
+		return 0, err
+	}
 	result, err := exec.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("mink/postgres/readmodel: conditional update failed: %w", err)
@@ -146,8 +186,12 @@ func (r *PostgresRepository[T]) updateMatching(ctx context.Context, exec dbExecu
 // predicateSQL receives only validated, canonical predicates. Parenthesizing
 // each disjunction keeps every branch subject to the outer ID condition.
 func predicateSQL(p mink.Predicate, bind func(any) string) string {
+	return qualifiedPredicateSQL(p, "", bind)
+}
+
+func qualifiedPredicateSQL(p mink.Predicate, qualifier string, bind func(any) string) string {
 	if f := p.Filter; f != nil {
-		column := quoteIdentifier(f.Field)
+		column := qualifiedColumn(qualifier, f.Field)
 		switch f.Op {
 		case mink.FilterOpIsNull:
 			return column + " IS NULL"
@@ -163,7 +207,7 @@ func predicateSQL(p mink.Predicate, bind func(any) string) string {
 	}
 	parts := make([]string, len(children))
 	for i, child := range children {
-		parts[i] = predicateSQL(child, bind)
+		parts[i] = qualifiedPredicateSQL(child, qualifier, bind)
 	}
 	if p.Or != nil {
 		return "(" + strings.Join(parts, " OR ") + ")"
