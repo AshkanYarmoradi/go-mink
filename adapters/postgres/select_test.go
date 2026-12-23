@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -181,6 +182,32 @@ func TestRelationalSelectCompatibleColumns(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, []result{{ID: id}}, rows)
+}
+
+func TestRelationalSelectPrecision(t *testing.T) {
+	type sample struct {
+		ID       string    `mink:"id,pk"`
+		From     time.Time `mink:"started,type=timestamptz(6)"`
+		Until    time.Time `mink:"deadline,type=TIMESTAMP(6) WITH TIME ZONE"`
+		Actual   int64     `mink:"actual,type=numeric(12)"`
+		Expected int64     `mink:"expected,type=decimal(10)"`
+	}
+	ctx := t.Context()
+	db := getTestDBWithCleanup(t)
+	repo, err := NewPostgresRepository[sample](db, WithReadModelSchema(createReadModelTestSchema(t, db)))
+	require.NoError(t, err)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	require.NoError(t, repo.Insert(ctx, &sample{"one", now, now.Add(time.Microsecond), 42, 42}))
+	type result struct{ ID string }
+	rows, err := Select[result](ctx, SelectQuery{
+		From: repo.As("s"), Fields: map[string]string{"ID": "s.ID"},
+		Where: And(
+			Where("s.From", mink.FilterOpLt, Column("s.Until")),
+			Where("s.Actual", mink.FilterOpEq, Column("s.Expected")),
+		),
+	})
+	require.NoError(t, err)
+	require.Equal(t, []result{{ID: "one"}}, rows)
 }
 
 func TestRelationalSelectRejectsInvalidMetadata(t *testing.T) {
