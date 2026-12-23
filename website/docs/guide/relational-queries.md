@@ -237,6 +237,12 @@ Keep the delivery idempotency key stable across claims.
   `LIKE` comparison must map to text or character types. A string mapped to
   `uuid` cannot be used for a pattern match. Use `And` and `Or` for
   nonempty groups. Omitting `Where` includes all matching rows.
+- Joins and column comparisons require compatible Go types and PostgreSQL
+  mappings. For example, `text` and `varchar(60)` can match. A UUID-backed
+  string requires another UUID column. The adapter recognizes character,
+  numeric, date and timestamp, boolean, UUID, bytea, JSONB and interval
+  types. Unknown mappings and plain JSON are rejected for column comparisons
+  before execution.
 - Map each exported result field explicitly. Use matching scalar types,
   `time.Time` or `[]byte`. Pointer and value forms can be compared. A pointer
   in the result preserves `NULL` as `nil`. Scanning `NULL` into a non-pointer

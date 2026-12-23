@@ -172,16 +172,21 @@ func (scope relationScope) resolve(ref string) (string, reflect.Type, error) {
 }
 
 func (scope relationScope) resolveField(ref string, resolve func(reflect.Type, string) (string, int, error)) (string, reflect.Type, error) {
+	name, field, err := scope.lookup(ref, resolve)
+	return name, field.Type, err
+}
+
+func (scope relationScope) lookup(ref string, resolve func(reflect.Type, string) (string, int, error)) (string, reflect.StructField, error) {
 	alias, field, ok := strings.Cut(ref, ".")
 	rel, known := scope[alias]
 	if !ok || !known {
-		return "", nil, &mink.UnknownFilterFieldError{Field: ref}
+		return "", reflect.StructField{}, &mink.UnknownFilterFieldError{Field: ref}
 	}
 	name, index, err := resolve(rel.model, field)
 	if err != nil {
-		return "", nil, err
+		return "", reflect.StructField{}, err
 	}
-	return quoteIdentifier(alias) + "." + quoteIdentifier(name), rel.model.Field(index).Type, nil
+	return quoteIdentifier(alias) + "." + quoteIdentifier(name), rel.model.Field(index), nil
 }
 
 func (scope relationScope) orderBy(order []mink.OrderBy, distinctColumns []string) (string, error) {
@@ -205,7 +210,7 @@ func (scope relationScope) orderBy(order []mink.OrderBy, distinctColumns []strin
 // addJoin resolves the left side before adding the new alias. A SELECT uses
 // the comparison in ON, while UPDATE ... FROM places it in WHERE.
 func (scope relationScope) addJoin(from Relation, join Join) (string, string, error) {
-	left, lt, err := scope.resolve(join.On)
+	left, lt, err := scope.lookup(join.On, modelField)
 	if err != nil {
 		return "", "", err
 	}
@@ -217,11 +222,11 @@ func (scope relationScope) addJoin(from Relation, join Join) (string, string, er
 	if err != nil {
 		return "", "", err
 	}
-	right, rt, err := scope.resolve(join.Table.alias + "." + key)
+	right, rt, err := scope.lookup(join.Table.alias+"."+key, modelField)
 	if err != nil {
 		return "", "", err
 	}
-	if !matchingTypes(lt, rt) {
+	if !comparableColumns(lt, rt) {
 		return "", "", fmt.Errorf("%w: incompatible join on %q", mink.ErrInvalidQuery, join.On)
 	}
 	return table, left + " = " + right, nil
@@ -299,26 +304,35 @@ func (b *conditionBuilder) render(scope relationScope, c Condition, depth int) (
 
 var likeColumnType = regexp.MustCompile(`(?i)^(?:text|citext|(?:varchar|char|character(?:\s+varying)?|bpchar)(?:\s*\(\s*[1-9][0-9]*\s*\))?)$`)
 
-// A Go string may map to a UUID or another SQL type without a LIKE operator.
-func likeColumn(model reflect.Type, name string) (string, int, error) {
-	column, index, err := modelField(model, name)
-	if err != nil {
-		return "", -1, err
-	}
-	field := model.Field(index)
+// Group SQL types with compatible equality and ordering operators. Go types
+// alone cannot distinguish a UUID from text or JSON from JSONB.
+func comparisonFamily(field reflect.StructField) string {
 	mapping, _ := parseFieldTag(field)
-	if scalarType(field.Type).Kind() != reflect.String || !likeColumnType.MatchString(strings.TrimSpace(mapping.SQLType)) {
-		return "", -1, fmt.Errorf("%w: LIKE requires a text column for %q", mink.ErrInvalidQuery, name)
+	name := strings.ToUpper(strings.TrimSpace(mapping.SQLType))
+	if likeColumnType.MatchString(name) {
+		return "TEXT"
 	}
-	return column, index, nil
+	switch name {
+	case "SMALLINT", "INT2", "INTEGER", "INT", "INT4", "BIGINT", "INT8",
+		"REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT8", "NUMERIC", "DECIMAL":
+		return "NUMERIC"
+	case "BOOL", "BOOLEAN":
+		return "BOOLEAN"
+	case "DATE", "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+		return "TIMESTAMP"
+	case "UUID", "BYTEA", "JSONB", "INTERVAL":
+		return name
+	}
+	return ""
+}
+
+func comparableColumns(a, b reflect.StructField) bool {
+	family := comparisonFamily(a)
+	return family != "" && family == comparisonFamily(b) && matchingTypes(a.Type, b.Type)
 }
 
 func (scope relationScope) comparison(f mink.Filter, bind func(any) string) (string, error) {
-	resolve := modelField
-	if f.Op == mink.FilterOpLike {
-		resolve = likeColumn
-	}
-	left, typ, err := scope.resolveField(f.Field, resolve)
+	left, field, err := scope.lookup(f.Field, modelField)
 	if err != nil {
 		return "", err
 	}
@@ -332,18 +346,22 @@ func (scope relationScope) comparison(f mink.Filter, bind func(any) string) (str
 	if !ok {
 		return "", fmt.Errorf("%w: unsupported comparison %q for %q", mink.ErrInvalidQuery, f.Op, f.Field)
 	}
+	typ := scalarType(field.Type)
+	if f.Op == mink.FilterOpLike && (typ.Kind() != reflect.String || comparisonFamily(field) != "TEXT") {
+		return "", fmt.Errorf("%w: LIKE requires a text column for %q", mink.ErrInvalidQuery, f.Field)
+	}
 	if ref, ok := f.Value.(Column); ok {
-		right, other, err := scope.resolveField(string(ref), resolve)
+		right, other, err := scope.lookup(string(ref), modelField)
 		if err != nil {
 			return "", err
 		}
-		if !matchingTypes(typ, other) {
+		if !comparableColumns(field, other) {
 			return "", fmt.Errorf("%w: incompatible columns %q and %q", mink.ErrInvalidQuery, f.Field, ref)
 		}
 		return left + " " + op + " " + right, nil
 	}
 	v := reflect.Indirect(reflect.ValueOf(f.Value))
-	if !v.IsValid() || v.Kind() == reflect.Pointer || (v.Kind() == reflect.Slice && v.IsNil()) || !compatibleLiteral(scalarType(typ), v) {
+	if !v.IsValid() || v.Kind() == reflect.Pointer || (v.Kind() == reflect.Slice && v.IsNil()) || !compatibleLiteral(typ, v) {
 		return "", fmt.Errorf("%w: invalid value of type %T for %q", mink.ErrInvalidQuery, f.Value, f.Field)
 	}
 	return left + " " + op + " " + bind(v.Interface()), nil
