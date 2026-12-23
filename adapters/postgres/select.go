@@ -1,0 +1,393 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+
+	mink "go-mink.dev"
+)
+
+// Relation names a read model in a query. Use a repository's As method.
+type Relation struct {
+	alias string
+	table string
+	model reflect.Type
+	key   func() (string, error)
+	db    *sql.DB
+	exec  dbExecutor
+}
+
+// As assigns a query-local alias to this repository's table.
+func (r *PostgresRepository[T]) As(alias string) Relation {
+	return Relation{
+		alias: alias, table: quoteQualifiedTable(r.config.schema, r.config.tableName),
+		model: r.modelType, key: r.mutationKey, db: r.db, exec: r.db,
+	}
+}
+
+// As binds the query to the caller's transaction when used as SelectQuery.From.
+func (tr *TxRepository[T]) As(alias string) Relation {
+	rel := tr.repo.As(alias)
+	rel.exec = tr.tx
+	return rel
+}
+
+// Join matches On, a qualified field of an earlier relation, to Table's
+// configured primary key. Externally managed tables must enforce its uniqueness.
+type Join struct {
+	Table Relation
+	On    string
+}
+
+// Column refers to an alias-qualified model field on the right side of Where.
+// An ordinary string in that position is always a bound value.
+type Column string
+
+// Condition represents a comparison, a group or an existence test.
+type Condition struct {
+	op       string
+	filter   mink.Filter
+	table    Relation
+	children []Condition
+}
+
+// Where compares an alias-qualified model field with a value or Column.
+// Use nil only with FilterOpIsNull and FilterOpIsNotNull.
+func Where(field string, op mink.FilterOp, value any) Condition {
+	return Condition{op: "WHERE", filter: mink.Filter{Field: field, Op: op, Value: value}}
+}
+
+// And requires every condition in a nonempty group to match.
+func And(conditions ...Condition) Condition {
+	return Condition{op: "AND", children: slices.Clone(conditions)}
+}
+
+// Or requires at least one condition in a nonempty group to match.
+func Or(conditions ...Condition) Condition {
+	return Condition{op: "OR", children: slices.Clone(conditions)}
+}
+
+// Exists matches if any row in table satisfies where. The condition may
+// reference outer aliases without multiplying the outer result rows.
+func Exists(table Relation, where Condition) Condition {
+	return Condition{op: "EXISTS", table: table, children: []Condition{where}}
+}
+
+// NotExists matches if no row in table satisfies where.
+func NotExists(table Relation, where Condition) Condition {
+	return Condition{op: "NOT EXISTS", table: table, children: []Condition{where}}
+}
+
+// SelectQuery describes a single SELECT. Fields maps every exported Go field
+// of the result to an alias-qualified model field. The zero Where includes
+// all rows. Limit zero means unbounded. Order is unspecified without OrderBy.
+type SelectQuery struct {
+	From    Relation
+	Fields  map[string]string
+	Joins   []Join
+	Where   Condition
+	OrderBy []mink.OrderBy
+	Limit   int
+}
+
+// Select returns one projected struct per matching base row. From owns the
+// executor. Use repo.WithTx(tx).As(alias) to run in a caller-owned transaction.
+// The caller owns commit, rollback and transaction retries.
+func Select[R any](ctx context.Context, q SelectQuery) ([]R, error) {
+	p, query, args, err := buildSelect[R](q)
+	if err != nil {
+		return nil, err
+	}
+	return selectRows[R](ctx, q.From.exec, p, query, args)
+}
+
+func buildSelect[R any](q SelectQuery) (projection, string, []any, error) {
+	var args parameters
+	scope, from, where, err := compileRelations(q.From, q.Joins, q.Where, args.bind)
+	if err != nil {
+		return projection{}, "", nil, err
+	}
+	p, err := makeProjection[R](scope, q.Fields)
+	if err != nil {
+		return projection{}, "", nil, err
+	}
+	order, err := scope.orderBy(q.OrderBy)
+	if err != nil {
+		return projection{}, "", nil, err
+	}
+	query := "SELECT " + strings.Join(p.columns, ", ") + " FROM " + from
+	if where != "" {
+		query += " WHERE " + where
+	}
+	if order != "" {
+		query += " ORDER BY " + order
+	}
+	if q.Limit < 0 {
+		return projection{}, "", nil, fmt.Errorf("%w: negative select limit", mink.ErrInvalidQuery)
+	}
+	if q.Limit > 0 {
+		query += " LIMIT " + args.bind(q.Limit)
+	}
+	return p, query, args, nil
+}
+
+type relationScope map[string]Relation
+
+func (scope relationScope) add(from, table Relation) (string, error) {
+	if table.model == nil || isValidIdentifier(table.alias) != "" {
+		return "", fmt.Errorf("%w: invalid relation alias %q", mink.ErrInvalidQuery, table.alias)
+	}
+	if _, ok := scope[table.alias]; ok {
+		return "", fmt.Errorf("%w: duplicate alias %q", mink.ErrInvalidQuery, table.alias)
+	}
+	tx, bound := table.exec.(*sql.Tx)
+	if table.db != from.db || (bound && (tx == nil || tx != from.exec)) {
+		return "", fmt.Errorf("%w: %q uses a different database or transaction", mink.ErrInvalidQuery, table.alias)
+	}
+	scope[table.alias] = table
+	return table.table + " AS " + quoteIdentifier(table.alias), nil
+}
+
+func (scope relationScope) resolve(ref string) (string, reflect.Type, error) {
+	alias, field, ok := strings.Cut(ref, ".")
+	rel, known := scope[alias]
+	if !ok || !known {
+		return "", nil, &mink.UnknownFilterFieldError{Field: ref}
+	}
+	name, index, err := modelField(rel.model, field)
+	if err != nil {
+		return "", nil, err
+	}
+	return quoteIdentifier(alias) + "." + quoteIdentifier(name), rel.model.Field(index).Type, nil
+}
+
+func (scope relationScope) orderBy(order []mink.OrderBy) (string, error) {
+	parts := make([]string, len(order))
+	for i, o := range order {
+		field, _, err := scope.resolve(o.Field)
+		if err != nil {
+			return "", err
+		}
+		parts[i] = field
+		if o.Desc {
+			parts[i] += " DESC"
+		}
+	}
+	return strings.Join(parts, ", "), nil
+}
+
+// Keep the table, eligibility and ordering separate so a locking SELECT
+// can use the same validated expressions as a read.
+func compileRelations(from Relation, joins []Join, where Condition, bind func(any) string) (relationScope, string, string, error) {
+	scope := make(relationScope)
+	table, err := scope.add(from, from)
+	if err != nil {
+		return nil, "", "", err
+	}
+	var source strings.Builder
+	source.WriteString(table)
+	for _, join := range joins {
+		left, lt, err := scope.resolve(join.On)
+		if err != nil {
+			return nil, "", "", err
+		}
+		table, err := scope.add(from, join.Table)
+		if err != nil {
+			return nil, "", "", err
+		}
+		key, err := join.Table.key()
+		if err != nil {
+			return nil, "", "", err
+		}
+		right, rt, err := scope.resolve(join.Table.alias + "." + key)
+		if err != nil {
+			return nil, "", "", err
+		}
+		if !matchingTypes(lt, rt) {
+			return nil, "", "", fmt.Errorf("%w: incompatible join on %q", mink.ErrInvalidQuery, join.On)
+		}
+		source.WriteString(" JOIN " + table + " ON " + left + " = " + right)
+	}
+	var predicate string
+	if where.op != "" {
+		// Reserve room for the claim clock, limit and lease deadline within
+		// PostgreSQL's 65,535 bind parameters.
+		builder := conditionBuilder{from: from, bind: bind, budget: 65535 - 3}
+		predicate, err = builder.render(scope, where, 0)
+	}
+	return scope, source.String(), predicate, err
+}
+
+type conditionBuilder struct {
+	from   Relation
+	bind   func(any) string
+	budget int
+}
+
+func (b *conditionBuilder) render(scope relationScope, c Condition, depth int) (string, error) {
+	b.budget--
+	if depth > 64 || b.budget < 0 || len(c.children) > b.budget {
+		return "", fmt.Errorf("%w: condition is too large or deeply nested", mink.ErrInvalidQuery)
+	}
+	switch c.op {
+	case "WHERE":
+		return scope.comparison(c.filter, b.bind)
+	case "EXISTS", "NOT EXISTS":
+		inner := maps.Clone(scope)
+		table, err := inner.add(b.from, c.table)
+		if err != nil {
+			return "", err
+		}
+		where, err := b.render(inner, c.children[0], depth+1)
+		if err != nil {
+			return "", err
+		}
+		return c.op + " (SELECT 1 FROM " + table + " WHERE " + where + ")", nil
+	case "AND", "OR":
+		if len(c.children) == 0 {
+			return "", fmt.Errorf("%w: empty %s group", mink.ErrInvalidQuery, c.op)
+		}
+		children := make([]string, len(c.children))
+		for i, child := range c.children {
+			expr, err := b.render(scope, child, depth+1)
+			if err != nil {
+				return "", err
+			}
+			children[i] = expr
+		}
+		return "(" + strings.Join(children, " "+c.op+" ") + ")", nil
+	default:
+		return "", fmt.Errorf("%w: missing condition", mink.ErrInvalidQuery)
+	}
+}
+
+func (scope relationScope) comparison(f mink.Filter, bind func(any) string) (string, error) {
+	left, typ, err := scope.resolve(f.Field)
+	if err != nil {
+		return "", err
+	}
+	if f.Op == mink.FilterOpIsNull || f.Op == mink.FilterOpIsNotNull {
+		if f.Value != nil {
+			return "", fmt.Errorf("%w: %s takes no value", mink.ErrInvalidQuery, f.Op)
+		}
+		return left + " " + string(f.Op), nil
+	}
+	op, ok := filterOpToSQL[f.Op]
+	if !ok || (f.Op == mink.FilterOpLike && scalarType(typ).Kind() != reflect.String) {
+		return "", fmt.Errorf("%w: unsupported comparison %q for %q", mink.ErrInvalidQuery, f.Op, f.Field)
+	}
+	if ref, ok := f.Value.(Column); ok {
+		right, other, err := scope.resolve(string(ref))
+		if err != nil {
+			return "", err
+		}
+		if !matchingTypes(typ, other) {
+			return "", fmt.Errorf("%w: incompatible columns %q and %q", mink.ErrInvalidQuery, f.Field, ref)
+		}
+		return left + " " + op + " " + right, nil
+	}
+	v := reflect.Indirect(reflect.ValueOf(f.Value))
+	if !v.IsValid() || v.Kind() == reflect.Pointer || (v.Kind() == reflect.Slice && v.IsNil()) || !compatibleLiteral(scalarType(typ), v) {
+		return "", fmt.Errorf("%w: invalid value of type %T for %q", mink.ErrInvalidQuery, f.Value, f.Field)
+	}
+	return left + " " + op + " " + bind(v.Interface()), nil
+}
+
+func scalarType(t reflect.Type) reflect.Type {
+	if t.Kind() == reflect.Pointer {
+		return t.Elem()
+	}
+	return t
+}
+
+func matchingTypes(a, b reflect.Type) bool {
+	a, b = scalarType(a), scalarType(b)
+	if a == reflect.TypeFor[[]byte]() {
+		return a == b
+	}
+	kind := scalarKindForType(a)
+	return kind != scanKindNone && kind == scalarKindForType(b) && a.Kind() == b.Kind()
+}
+
+func compatibleLiteral(typ reflect.Type, v reflect.Value) bool {
+	switch scalarKindForType(typ) {
+	case scanKindInt:
+		return v.CanInt() && !typ.OverflowInt(v.Int())
+	case scanKindUint:
+		return v.CanUint() && !typ.OverflowUint(v.Uint())
+	}
+	return matchingTypes(typ, v.Type())
+}
+
+type projection struct {
+	columns []string
+	aliases []string
+	indexes []int
+}
+
+func makeProjection[R any](scope relationScope, fields map[string]string) (projection, error) {
+	var p projection
+	typ := reflect.TypeFor[R]()
+	if typ.Kind() != reflect.Struct {
+		return p, fmt.Errorf("%w: projection requires a struct", mink.ErrInvalidQuery)
+	}
+	for index := range typ.NumField() {
+		field := typ.Field(index)
+		if !field.IsExported() {
+			continue
+		}
+		ref := fields[field.Name]
+		name, src, err := scope.resolve(ref)
+		if err != nil {
+			return p, fmt.Errorf("projection field %s: %w", field.Name, err)
+		}
+		if !matchingTypes(src, field.Type) {
+			return p, fmt.Errorf("%w: cannot project %q into %s", mink.ErrInvalidQuery, ref, field.Name)
+		}
+		alias, _, _ := strings.Cut(ref, ".")
+		p.aliases = append(p.aliases, alias)
+		p.columns = append(p.columns, name)
+		p.indexes = append(p.indexes, index)
+	}
+	if len(p.columns) == 0 || len(p.columns) != len(fields) {
+		return p, fmt.Errorf("%w: provide exactly one source per exported result field", mink.ErrInvalidQuery)
+	}
+	return p, nil
+}
+
+func (p projection) scan(rows *sql.Rows, dst any) error {
+	v := reflect.ValueOf(dst).Elem()
+	args := make([]any, len(p.indexes))
+	for i, index := range p.indexes {
+		args[i] = v.Field(index).Addr().Interface()
+	}
+	return rows.Scan(args...)
+}
+
+func selectRows[R any](ctx context.Context, exec dbExecutor, p projection, query string, args []any) ([]R, error) {
+	if exec == (*sql.DB)(nil) {
+		return nil, fmt.Errorf("mink/postgres: query requires a database")
+	}
+	rows, err := exec.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("mink/postgres: query: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var result []R
+	for rows.Next() {
+		var row R
+		if err := p.scan(rows, &row); err != nil {
+			return nil, fmt.Errorf("mink/postgres: scan result: %w", err)
+		}
+		result = append(result, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("mink/postgres: read results: %w", err)
+	}
+	return result, nil
+}
