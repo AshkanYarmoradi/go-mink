@@ -67,14 +67,22 @@ func UpdateIfPredicate(guards []Filter) (Predicate, error) {
 // repository adapter and returns copies with canonical column names.
 // idColumn must be the configured key column of the struct model T.
 func PreparePredicateUpdate[T any](idColumn string, guard Predicate, changes []Assignment) (Predicate, []Assignment, error) {
-	m, err := updateModelFor(reflect.TypeFor[T]())
+	m, err := keyedUpdateModel[T](idColumn)
 	if err != nil {
 		return Predicate{}, nil, err
 	}
-	if field, ok := m.fields[idColumn]; !ok || field.column != idColumn {
-		return Predicate{}, nil, fmt.Errorf("%w: unknown key column %q", ErrInvalidQuery, idColumn)
-	}
 	return m.prepareUpdate(idColumn, guard, changes)
+}
+
+func keyedUpdateModel[T any](idColumn string) (*updateModel, error) {
+	m, err := updateModelFor(reflect.TypeFor[T]())
+	if err != nil {
+		return nil, err
+	}
+	if field, ok := m.fields[idColumn]; !ok || field.column != idColumn {
+		return nil, fmt.Errorf("%w: unknown key column %q", ErrInvalidQuery, idColumn)
+	}
+	return m, nil
 }
 
 func (m *updateModel) prepareUpdate(key string, guard Predicate, changes []Assignment) (Predicate, []Assignment, error) {
@@ -85,7 +93,7 @@ func (m *updateModel) prepareUpdate(key string, guard Predicate, changes []Assig
 	if err != nil {
 		return Predicate{}, nil, err
 	}
-	set, err := m.prepareAssignments(key, changes)
+	set, err := m.prepareAssignments(changes, []string{key}, false)
 	return where, set, err
 }
 

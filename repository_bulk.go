@@ -22,7 +22,7 @@ func prepareMemoryUpdate[T any](guard Predicate, changes []Assignment) (memoryUp
 	if err != nil {
 		return memoryUpdate{}, err
 	}
-	where, set, err := m.prepareUpdate(m.key, guard, changes)
+	where, set, err := m.prepareUpdate("", guard, changes)
 	return memoryUpdate{m, where, set}, err
 }
 
@@ -35,25 +35,39 @@ func (r *InMemoryRepository[T]) ValidateUpdate(guard Predicate, changes ...Assig
 
 // UpdateWhere checks the predicate and applies a patch under one write lock.
 func (r *InMemoryRepository[T]) UpdateWhere(ctx context.Context, id string, guard Predicate, changes ...Assignment) (bool, error) {
+	row, err := r.updateRow(ctx, id, guard, changes, false)
+	return row != nil, err
+}
+
+// UpdateReturning returns the row as patched under the same write lock.
+// As with backfill snapshots, nested references are read-only.
+func (r *InMemoryRepository[T]) UpdateReturning(ctx context.Context, id string, guard Predicate, changes ...Assignment) (*T, error) {
+	return r.updateRow(ctx, id, guard, changes, true)
+}
+
+func (r *InMemoryRepository[T]) updateRow(ctx context.Context, id string, guard Predicate, changes []Assignment, snapshot bool) (*T, error) {
 	update, err := prepareMemoryUpdate[T](guard, changes)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return nil, err
 	}
 	row, ok := r.data[id]
 	if !ok {
-		return false, nil
+		return nil, nil
 	}
 	next, err := r.patchedRow(id, row, update)
 	if next == nil || err != nil {
-		return false, err
+		return nil, err
 	}
 	*row = *next
-	return true, nil
+	if snapshot {
+		return copyBackfillModel(row), nil
+	}
+	return next, nil
 }
 
 // UpdateMany patches every matching row atomically. An invalid change to a
@@ -100,7 +114,13 @@ func (r *InMemoryRepository[T]) patchedRow(id string, row *T, update memoryUpdat
 		if a.IfNull && !isNilValue(field.Interface()) {
 			continue
 		}
-		field.Set(cloneReadModelValue(reflect.ValueOf(a.Value)))
+		if expr, ok := a.Value.(IntegerExpression); ok {
+			if err := expr.apply(field); err != nil {
+				return nil, fmt.Errorf("mink: computing %q: %w", a.Field, err)
+			}
+		} else {
+			field.Set(cloneReadModelValue(reflect.ValueOf(a.Value)))
+		}
 	}
 	// The extractor may compute a key from fields without a pk tag.
 	if r.getID(&next) != id {

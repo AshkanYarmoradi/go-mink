@@ -755,9 +755,26 @@ transaction intact. PostgreSQL targets the configured unique key with
 `ON CONFLICT`. A violation of another unique constraint on a new ID returns
 the database error.
 
-For computed values or a large table, use a [resumable backfill](../guide/backfills.md)
-to preview and checkpoint batches. Use [explicit SQL migrations](../guide/cli.md#atomic-postgresql-migrations)
-to rename columns or change their types.
+### Choosing a database operation
+
+| Requirement | API and example | Memory | PostgreSQL |
+|---|---|---|---|
+| Patch from stored integers and return the row | [`UpdateReturning`, `Increment`, `Maximum`](../guide/computed-writes.md) | Yes | Yes |
+| Insert or increment by composite key | [`UpsertReturning`](../guide/computed-writes.md#a-daily-counter-with-two-key-columns) | No | Yes |
+| Lease eligible work and fence completion | [`Claim`, `ClaimJoined`, `CompleteClaim`](../guide/queue-claims.md) | No | Yes |
+| Select fields across tables and remove duplicates | [`Select`, `Distinct`, `Exists`, `NotExists`](../guide/relational-queries.md) | No | Yes |
+| Check related rows and update one target | [`UpdateJoined`, `Case`](../guide/relational-queries.md#decide-and-update-in-one-statement) | No | Yes |
+| Replace a balance from a filtered ledger | [`UpsertSum`](../guide/aggregate-writes.md) | No | Yes |
+| Apply, verify and journal schema changes together | [`ApplyMigrationBatch`](../guide/verified-migrations.md) | No | Yes |
+
+Use the optional interfaces or PostgreSQL-specific operations directly. There
+is no automatic fallback to a sequence of reads and writes. With PostgreSQL
+`WithTx(tx)`, the caller owns the transaction for read-model operations.
+The verified migration runner owns its transaction and lock.
+
+Use a [resumable backfill](../guide/backfills.md) to preview and checkpoint
+row changes across batches. The [single-file CLI](../guide/cli.md#atomic-postgresql-migrations)
+keeps its own migration history.
 
 ### Query Builder
 
