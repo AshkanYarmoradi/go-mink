@@ -241,7 +241,11 @@ Keep the delivery idempotency key stable across claims.
   mappings. For example, `text` and `varchar(60)` can match. A UUID-backed
   string requires another UUID column. The adapter recognizes character,
   numeric, date and timestamp, boolean, UUID, bytea, JSONB and interval
-  types. Unknown mappings and plain JSON are rejected for column comparisons
+  types. Compare exact numbers with exact numbers and floating-point values
+  with floating-point values. Compare zoned timestamps only with other zoned
+  timestamps. Dates can match local timestamps. These rules prevent rounding
+  and daylight-saving transitions from turning a unique key into multiple
+  matches. Unknown mappings and plain JSON are rejected for column comparisons
   before execution.
 - Map each exported result field explicitly. Use matching scalar types,
   `time.Time` or `[]byte`. Pointer and value forms can be compared. A pointer

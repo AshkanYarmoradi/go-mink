@@ -305,31 +305,37 @@ func (b *conditionBuilder) render(scope relationScope, c Condition, depth int) (
 var likeColumnType = regexp.MustCompile(`(?i)^(?:text|citext|(?:varchar|char|character(?:\s+varying)?|bpchar)(?:\s*\(\s*[1-9][0-9]*\s*\))?)$`)
 
 // Precision changes storage and rounding, but leaves comparison operators intact.
-var timestampColumnType = regexp.MustCompile(`^(?:TIMESTAMPTZ\s*(?:\(\s*[0-6]\s*\))?|TIMESTAMP(?:\s*\(\s*[0-6]\s*\))?(?:\s+WITH(?:OUT)?\s+TIME\s+ZONE)?)$`)
+const timestampPrecision = `(?:\s*\(\s*[0-6]\s*\))?`
+
+var localTimestampType = regexp.MustCompile(`^TIMESTAMP` + timestampPrecision + `(?:\s+WITHOUT\s+TIME\s+ZONE)?$`)
+var zonedTimestampType = regexp.MustCompile(`^(?:TIMESTAMPTZ` + timestampPrecision + `|TIMESTAMP` + timestampPrecision + `\s+WITH\s+TIME\s+ZONE)$`)
 var numericColumnType = regexp.MustCompile(`^(?:NUMERIC|DECIMAL)(?:\s*\(\s*(?:[1-9][0-9]{0,2}|1000)\s*\))?$`)
 
-// Group SQL types with compatible equality and ordering operators. Go types
-// alone cannot distinguish a UUID from text or JSON from JSONB.
+// Group SQL types whose comparisons preserve key uniqueness. Converting
+// local timestamps across a daylight-saving gap or rounding exact numbers
+// to floats can make two distinct primary keys equal to one joined value.
 func comparisonFamily(field reflect.StructField) string {
 	mapping, _ := parseFieldTag(field)
 	name := strings.ToUpper(strings.TrimSpace(mapping.SQLType))
 	if likeColumnType.MatchString(name) {
 		return "TEXT"
 	}
-	if timestampColumnType.MatchString(name) {
+	if zonedTimestampType.MatchString(name) {
+		return "TIMESTAMPTZ"
+	}
+	if name == "DATE" || localTimestampType.MatchString(name) {
 		return "TIMESTAMP"
 	}
 	if numericColumnType.MatchString(name) {
 		return "NUMERIC"
 	}
 	switch name {
-	case "SMALLINT", "INT2", "INTEGER", "INT", "INT4", "BIGINT", "INT8",
-		"REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT8":
+	case "SMALLINT", "INT2", "INTEGER", "INT", "INT4", "BIGINT", "INT8":
 		return "NUMERIC"
+	case "REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT8":
+		return "FLOAT"
 	case "BOOL", "BOOLEAN":
 		return "BOOLEAN"
-	case "DATE":
-		return "TIMESTAMP"
 	case "UUID", "BYTEA", "JSONB", "INTERVAL":
 		return name
 	}
