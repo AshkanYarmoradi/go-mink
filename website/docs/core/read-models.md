@@ -769,6 +769,7 @@ the database error.
 | Check related rows and update one target | [`UpdateJoined`, `Case`](../guide/relational-queries.md#decide-and-update-in-one-statement) | No | Yes |
 | Replace a balance from a filtered ledger | [`UpsertSum`](../guide/aggregate-writes.md) | No | Yes |
 | Apply, verify and journal schema changes together | [`ApplyMigrationBatch`](../guide/verified-migrations.md) | No | Yes |
+| Inspect physical columns, constraints and unique keys | [`adapters.SchemaInspector`](../guide/schema-inspection.md) | No | Yes |
 
 Use the optional interfaces or PostgreSQL-specific operations directly. There
 is no automatic fallback to a sequence of reads and writes. With PostgreSQL

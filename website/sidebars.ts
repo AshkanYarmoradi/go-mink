@@ -45,6 +45,7 @@ const sidebars: SidebarsConfig = {
         "guide/relational-counts",
         "guide/aggregate-writes",
         "guide/verified-migrations",
+        "guide/schema-inspection",
         "guide/benchmarks",
       ],
     },
