@@ -164,19 +164,48 @@ type claimSelection struct {
 	assignment              string
 }
 
-// RETURNING has no ordering guarantee. Carry the original sort keys through
-// the update and order by them again, even if a lease field itself changed.
 func (p claimPlan) statement(s claimSelection, bind func(any) string) string {
-	var selected, order, returning, output, finalOrder []string
+	order := make([]claimOrder, len(p.order))
 	for i, field := range p.order {
-		column := s.alias + "." + quoteIdentifier(field.Field)
+		order[i] = claimOrder{s.alias + "." + quoteIdentifier(field.Field), field.Desc}
+	}
+	s.available(p.lease.Until, bind(p.now))
+	limit := bind(p.limit)
+	s.assignment = quoteIdentifier(p.lease.Token) + " = gen_random_uuid(), " +
+		quoteIdentifier(p.lease.Until) + " = " + bind(p.until) + s.assignment
+	return s.statement(p.table, []string{p.key}, order, limit)
+}
+
+func (s *claimSelection) available(until, now string) {
+	deadline := s.alias + "." + quoteIdentifier(until)
+	s.eligible = "(" + s.eligible + ") AND (" + deadline + " IS NULL OR " + deadline + " <= " + now + ")"
+}
+
+type claimOrder struct {
+	expr string
+	desc bool
+}
+
+// RETURNING has no ordering guarantee. Carry the original sort keys through
+// the update and order by them again, even if a sort field itself changed.
+func (s claimSelection) statement(table string, keys []string, sort []claimOrder, limit string) string {
+	var selected, order, returning, output, finalOrder []string
+	var matches []string
+	for i, key := range keys {
+		column := quoteIdentifier(key)
+		name := fmt.Sprintf("k%d", i)
+		selected = append(selected, s.alias+"."+column+" AS "+name)
+		matches = append(matches, "q."+column+" = ready."+name)
+		s.eligible += " AND " + s.alias + "." + column + "::text <> ''"
+	}
+	for i, field := range sort {
 		alias := fmt.Sprintf("s%d", i)
 		dir := ""
-		if field.Desc {
+		if field.desc {
 			dir = " DESC"
 		}
-		selected = append(selected, column+" AS "+alias)
-		order = append(order, column+dir)
+		selected = append(selected, field.expr+" AS "+alias)
+		order = append(order, field.expr+dir)
 		returning = append(returning, "ready."+alias)
 		finalOrder = append(finalOrder, alias+dir)
 	}
@@ -185,22 +214,19 @@ func (p claimPlan) statement(s claimSelection, bind func(any) string) string {
 		returning = append(returning, expr+" AS "+alias)
 		output = append(output, alias)
 	}
-	// The last sort field is always the unique queue key.
-	key, expiry := quoteIdentifier(p.key), quoteIdentifier(p.lease.Until)
-	deadline := s.alias + "." + expiry
 	return fmt.Sprintf(`WITH ready AS (
 		SELECT %s FROM %s
-		WHERE (%s) AND %s.%s::text <> '' AND (%s IS NULL OR %s <= %s)
+		WHERE %s
 		ORDER BY %s LIMIT %s FOR UPDATE OF %s SKIP LOCKED
-	), leased AS (
-		UPDATE %s AS q SET %s = gen_random_uuid(), %s = %s%s
-		FROM ready WHERE q.%s = ready.s%d
+	), claimed AS (
+		UPDATE %s AS q SET %s
+		FROM ready WHERE %s
 		RETURNING %s
 	)
-	SELECT %s FROM leased ORDER BY %s`,
-		strings.Join(append(selected, s.extra...), ", "), s.source, s.eligible, s.alias, key, deadline, deadline, bind(p.now),
-		strings.Join(order, ", "), bind(p.limit), s.alias, p.table, quoteIdentifier(p.lease.Token), expiry, bind(p.until), s.assignment,
-		key, len(p.order)-1, strings.Join(returning, ", "), strings.Join(output, ", "), strings.Join(finalOrder, ", "))
+	SELECT %s FROM claimed ORDER BY %s`,
+		strings.Join(append(selected, s.extra...), ", "), s.source, s.eligible,
+		strings.Join(order, ", "), limit, s.alias, table, s.assignment,
+		strings.Join(matches, " AND "), strings.Join(returning, ", "), strings.Join(output, ", "), strings.Join(finalOrder, ", "))
 }
 
 // CompleteClaim applies a nonempty guarded patch and clears the active lease.

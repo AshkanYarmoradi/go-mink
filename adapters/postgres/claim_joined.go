@@ -34,7 +34,14 @@ func ClaimJoined[R any](ctx context.Context, q ClaimQuery) ([]R, error) {
 	if err != nil {
 		return nil, err
 	}
-	return withMutationTx(ctx, q.From.exec, func(tx dbExecutor) ([]R, error) {
+	return runClaim[R](ctx, q.From, p, query, args)
+}
+
+func runClaim[R any](ctx context.Context, from Relation, p projection, query string, args []any) ([]R, error) {
+	if len(args) > 65535 {
+		return nil, fmt.Errorf("%w: too many claim parameters", mink.ErrInvalidQuery)
+	}
+	return withMutationTx(ctx, from.exec, func(tx dbExecutor) ([]R, error) {
 		return selectRows[R](ctx, tx, p, query, args)
 	})
 }
@@ -74,19 +81,8 @@ func buildJoinedClaim[R any](q ClaimQuery) (projection, string, []any, error) {
 		return projection{}, "", nil, err
 	}
 	selection := claimSelection{source: source, alias: quoteIdentifier(q.From.alias), eligible: where}
-	for i, expr := range proj.columns {
-		if proj.aliases[i] == q.From.alias {
-			// The UPDATE uses its own fixed alias, independent of the SELECT.
-			expr = "q" + strings.TrimPrefix(expr, selection.alias)
-		} else {
-			expr = selection.capture(expr)
-		}
-		selection.projection = append(selection.projection, expr)
-	}
-	for _, col := range []string{plan.key, plan.lease.Token} {
-		if !slices.Contains(selection.projection, "q."+quoteIdentifier(col)) {
-			return projection{}, "", nil, fmt.Errorf("%w: claim must return queue field %q", mink.ErrInvalidQuery, col)
-		}
+	if err := selection.returnFields(proj, q.From.alias, []string{plan.key, plan.lease.Token}); err != nil {
+		return projection{}, "", nil, err
 	}
 	if q.VersionFrom != "" || q.VersionInto != "" {
 		if err := q.captureVersion(&selection, scope, plan); err != nil {
@@ -94,10 +90,25 @@ func buildJoinedClaim[R any](q ClaimQuery) (projection, string, []any, error) {
 		}
 	}
 	statement := plan.statement(selection, args.bind)
-	if len(args) > 65535 {
-		return projection{}, "", nil, fmt.Errorf("%w: too many claim parameters", mink.ErrInvalidQuery)
-	}
 	return proj, statement, args, nil
+}
+
+func (s *claimSelection) returnFields(proj projection, alias string, required []string) error {
+	for i, expr := range proj.columns {
+		if proj.aliases[i] == alias {
+			// The UPDATE uses its own fixed alias, independent of the SELECT.
+			expr = "q" + strings.TrimPrefix(expr, s.alias)
+		} else {
+			expr = s.capture(expr)
+		}
+		s.projection = append(s.projection, expr)
+	}
+	for _, col := range required {
+		if !slices.Contains(s.projection, "q."+quoteIdentifier(col)) {
+			return fmt.Errorf("%w: claim must return queue field %q", mink.ErrInvalidQuery, col)
+		}
+	}
+	return nil
 }
 
 func (q ClaimQuery) captureVersion(s *claimSelection, scope relationScope, plan claimPlan) error {

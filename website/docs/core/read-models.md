@@ -763,6 +763,7 @@ the database error.
 | Insert or increment by composite key | [`UpsertReturning`](../guide/computed-writes.md#a-daily-counter-with-two-key-columns) | No | Yes |
 | Compare stored and incoming rows or copy from a unique source | [`UpsertWhen`, `IncrementIf`, `FromKey`](../guide/conditional-upserts.md) | No | Yes |
 | Lease eligible work and fence completion | [`Claim`, `ClaimJoined`, `CompleteClaim`](../guide/queue-claims.md) | No | Yes |
+| Patch ordered batches with optional leases and composite keys | [`ClaimRows`, `UpdateKey`](../guide/ordered-claims.md) | No | Yes |
 | Select fields across tables and remove duplicates | [`Select`, `Distinct`, `Exists`, `NotExists`](../guide/relational-queries.md) | No | Yes |
 | Check related rows and update one target | [`UpdateJoined`, `Case`](../guide/relational-queries.md#decide-and-update-in-one-statement) | No | Yes |
 | Replace a balance from a filtered ledger | [`UpsertSum`](../guide/aggregate-writes.md) | No | Yes |

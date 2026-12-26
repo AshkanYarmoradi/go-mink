@@ -15,6 +15,7 @@ import (
 
 // Relation names a read model in a query. Use a repository's As method.
 type Relation struct {
+	queuePatch   func(mink.LeaseFields, []mink.Assignment) (queuePatch, error)
 	prepareClaim func(mink.ClaimOptions) (claimPlan, error)
 	alias        string
 	table        string
@@ -27,6 +28,7 @@ type Relation struct {
 // As assigns a query-local alias to this repository's table.
 func (r *PostgresRepository[T]) As(alias string) Relation {
 	return Relation{
+		queuePatch:   r.queuePatch,
 		prepareClaim: r.prepareClaim,
 		alias:        alias, table: quoteQualifiedTable(r.config.schema, r.config.tableName),
 		model: r.modelType, key: r.mutationKey, db: r.db, exec: r.db,
