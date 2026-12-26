@@ -15,6 +15,7 @@ import (
 
 // Relation names a read model in a query. Use a repository's As method.
 type Relation struct {
+	queuePatch   func(mink.LeaseFields, []mink.Assignment) (queuePatch, error)
 	prepareClaim func(mink.ClaimOptions) (claimPlan, error)
 	alias        string
 	table        string
@@ -22,11 +23,13 @@ type Relation struct {
 	key          func() (string, error)
 	db           *sql.DB
 	exec         dbExecutor
+	left         *Condition
 }
 
 // As assigns a query-local alias to this repository's table.
 func (r *PostgresRepository[T]) As(alias string) Relation {
 	return Relation{
+		queuePatch:   r.queuePatch,
 		prepareClaim: r.prepareClaim,
 		alias:        alias, table: quoteQualifiedTable(r.config.schema, r.config.tableName),
 		model: r.modelType, key: r.mutationKey, db: r.db, exec: r.db,
@@ -47,9 +50,21 @@ type Join struct {
 	On    string
 }
 
+// LeftJoin matches on to table's explicitly tagged single primary key. The
+// optional filter (Condition{} for none) is part of ON. An unmatched row
+// survives with NULLs for table's fields. Only read queries accept this join.
+func LeftJoin(table Relation, on string, filter Condition) Join {
+	table.left = &filter
+	return Join{Table: table, On: on}
+}
+
 // Column refers to an alias-qualified model field on the right side of Where.
 // An ordinary string in that position is always a bound value.
 type Column string
+
+// IsDistinctFrom compares nullable operands in Where. Two NULLs are equal,
+// and exactly one NULL counts as a difference.
+const IsDistinctFrom mink.FilterOp = "IS DISTINCT FROM"
 
 // Condition represents a comparison, a group or an existence test.
 type Condition struct {
@@ -115,10 +130,24 @@ func Select[R any](ctx context.Context, q SelectQuery) ([]R, error) {
 }
 
 func buildSelect[R any](q SelectQuery) (projection, string, []any, error) {
+	return buildPage[R](q, nil)
+}
+
+func buildPage[R any](q SelectQuery, before *seekPosition) (projection, string, []any, error) {
 	var args parameters
-	scope, from, where, err := compileRelations(q.From, q.Joins, q.Where, args.bind)
+	scope, from, where, err := compileRead(q, args.bind)
 	if err != nil {
 		return projection{}, "", nil, err
+	}
+	if before != nil {
+		seek, err := before.predicate(scope, q, args.bind)
+		if err != nil {
+			return projection{}, "", nil, err
+		}
+		if where != "" {
+			seek = "(" + where + ") AND " + seek
+		}
+		where = seek
 	}
 	p, err := makeProjection[R](scope, q.Fields)
 	if err != nil {
@@ -153,6 +182,9 @@ func buildSelect[R any](q SelectQuery) (projection, string, []any, error) {
 type relationScope map[string]Relation
 
 func (scope relationScope) add(from, table Relation) (string, error) {
+	if table.left != nil {
+		return "", fmt.Errorf("%w: left joins are only allowed in read query joins", mink.ErrInvalidQuery)
+	}
 	if table.model == nil || isValidIdentifier(table.alias) != "" {
 		return "", fmt.Errorf("%w: invalid relation alias %q", mink.ErrInvalidQuery, table.alias)
 	}
@@ -235,6 +267,14 @@ func (scope relationScope) addJoin(from Relation, join Join) (string, string, er
 // Keep the table, eligibility and ordering separate so a locking SELECT
 // can use the same validated expressions as a read.
 func compileRelations(from Relation, joins []Join, where Condition, bind func(any) string) (relationScope, string, string, error) {
+	return relationSQL(from, joins, where, bind, false)
+}
+
+func compileRead(q SelectQuery, bind func(any) string) (relationScope, string, string, error) {
+	return relationSQL(q.From, q.Joins, q.Where, bind, true)
+}
+
+func relationSQL(from Relation, joins []Join, where Condition, bind func(any) string, allowLeft bool) (relationScope, string, string, error) {
 	scope := make(relationScope)
 	table, err := scope.add(from, from)
 	if err != nil {
@@ -242,21 +282,48 @@ func compileRelations(from Relation, joins []Join, where Condition, bind func(an
 	}
 	var source strings.Builder
 	source.WriteString(table)
+	// Leave room for a tuple cursor and limit, or the three lease arguments.
+	builder := conditionBuilder{from: from, bind: bind, budget: 65535 - 3}
 	for _, join := range joins {
-		table, on, err := scope.addJoin(from, join)
+		part, err := builder.joinSQL(scope, join, allowLeft)
 		if err != nil {
 			return nil, "", "", err
 		}
-		source.WriteString(" JOIN " + table + " ON " + on)
+		source.WriteString(part)
 	}
 	var predicate string
 	if where.op != "" {
-		// Reserve room for the claim clock, limit and lease deadline within
-		// PostgreSQL's 65,535 bind parameters.
-		builder := conditionBuilder{from: from, bind: bind, budget: 65535 - 3}
 		predicate, err = builder.render(scope, where, 0)
 	}
 	return scope, source.String(), predicate, err
+}
+
+func (b *conditionBuilder) joinSQL(scope relationScope, join Join, allowLeft bool) (string, error) {
+	rel := join.Table
+	if allowLeft && rel.left != nil {
+		if _, err := rel.declaredKey(); err != nil {
+			return "", err
+		}
+		// Only the read compiler consumes the marker. In other paths add
+		// rejects it, including on From and inside nested existence tests.
+		join.Table.left = nil
+	}
+	table, on, err := scope.addJoin(b.from, join)
+	if err != nil {
+		return "", err
+	}
+	if rel.left == nil {
+		return " JOIN " + table + " ON " + on, nil
+	}
+	scope[rel.alias] = rel // retain optionality when checking projections
+	if rel.left.op != "" {
+		filter, err := b.render(scope, *rel.left, 0)
+		if err != nil {
+			return "", err
+		}
+		on += " AND (" + filter + ")"
+	}
+	return " LEFT JOIN " + table + " ON " + on, nil
 }
 
 type conditionBuilder struct {
@@ -359,12 +426,22 @@ func (scope relationScope) comparison(f mink.Filter, bind func(any) string) (str
 		return left + " " + string(f.Op), nil
 	}
 	op, ok := filterOpToSQL[f.Op]
+	if f.Op == IsDistinctFrom {
+		op, ok = "IS DISTINCT FROM", true
+	}
 	if !ok {
 		return "", fmt.Errorf("%w: unsupported comparison %q for %q", mink.ErrInvalidQuery, f.Op, f.Field)
 	}
 	typ := scalarType(field.Type)
 	if f.Op == mink.FilterOpLike && (typ.Kind() != reflect.String || comparisonFamily(field) != "TEXT") {
 		return "", fmt.Errorf("%w: LIKE requires a text column for %q", mink.ErrInvalidQuery, f.Field)
+	}
+	if clock, ok := f.Value.(clockValue); ok {
+		right, err := clock.sql(field, bind)
+		if err != nil {
+			return "", err
+		}
+		return left + " " + op + " " + right, nil
 	}
 	if ref, ok := f.Value.(Column); ok {
 		right, other, err := scope.lookup(string(ref), modelField)
@@ -435,6 +512,9 @@ func makeProjection[R any](scope relationScope, fields map[string]string) (proje
 			return p, fmt.Errorf("%w: cannot project %q into %s", mink.ErrInvalidQuery, ref, field.Name)
 		}
 		alias, _, _ := strings.Cut(ref, ".")
+		if scope[alias].left != nil && field.Type.Kind() != reflect.Pointer {
+			return p, fmt.Errorf("%w: left-joined field %q requires a pointer result", mink.ErrInvalidQuery, ref)
+		}
 		p.aliases = append(p.aliases, alias)
 		p.columns = append(p.columns, name)
 		p.indexes = append(p.indexes, index)

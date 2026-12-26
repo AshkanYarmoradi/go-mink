@@ -14,7 +14,8 @@ var (
 )
 
 // InsertIfAbsent inserts model unless its configured key already exists.
-// The key must have a unique constraint or index. Other constraint violations
+// Multiple explicit pk fields form one composite conflict target. The key
+// must have a unique constraint or index. Other constraint violations
 // retain their PostgreSQL errors.
 func (r *PostgresRepository[T]) InsertIfAbsent(ctx context.Context, model *T) (bool, error) {
 	return r.insertIfAbsentWithExecutor(ctx, r.db, model)
@@ -30,12 +31,25 @@ func (r *PostgresRepository[T]) insertIfAbsentWithExecutor(ctx context.Context, 
 	if model == nil || reflect.TypeFor[T]().Kind() != reflect.Struct {
 		return false, fmt.Errorf("%w: InsertIfAbsent requires a struct model", mink.ErrInvalidQuery)
 	}
-	key, err := r.mutationKey()
-	if err != nil {
+	if err := requireExecutor(exec); err != nil {
 		return false, err
 	}
+	var keys []string
+	seen := make(map[string]bool, len(r.columns))
+	for _, col := range r.tableSchema.Columns {
+		if !catalogName(col.Name) || seen[col.Name] {
+			return false, fmt.Errorf("%w: invalid or duplicate insert column %q", mink.ErrInvalidQuery, col.Name)
+		}
+		seen[col.Name] = true
+		if col.PrimaryKey {
+			keys = append(keys, col.Name)
+		}
+	}
+	if len(keys) == 0 {
+		return false, fmt.Errorf("%w: missing insert key", mink.ErrInvalidQuery)
+	}
 	// Target the key explicitly so an unrelated unique violation still fails.
-	query := r.buildInsertQuery() + " ON CONFLICT (" + quoteIdentifier(key) + ") DO NOTHING"
+	query := r.buildInsertQuery() + " ON CONFLICT (" + quotedColumns(keys) + ") DO NOTHING"
 	result, err := exec.ExecContext(ctx, query, r.extractValues(model)...)
 	if err != nil {
 		return false, fmt.Errorf("mink/postgres/readmodel: conditional insert failed: %w", err)
