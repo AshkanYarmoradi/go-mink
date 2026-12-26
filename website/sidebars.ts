@@ -42,6 +42,7 @@ const sidebars: SidebarsConfig = {
         "guide/queue-claims",
         "guide/ordered-claims",
         "guide/relational-queries",
+        "guide/relational-counts",
         "guide/aggregate-writes",
         "guide/verified-migrations",
         "guide/benchmarks",
