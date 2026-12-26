@@ -51,6 +51,10 @@ type Join struct {
 // An ordinary string in that position is always a bound value.
 type Column string
 
+// IsDistinctFrom compares nullable operands in Where. Two NULLs are equal,
+// and exactly one NULL counts as a difference.
+const IsDistinctFrom mink.FilterOp = "IS DISTINCT FROM"
+
 // Condition represents a comparison, a group or an existence test.
 type Condition struct {
 	op       string
@@ -359,12 +363,22 @@ func (scope relationScope) comparison(f mink.Filter, bind func(any) string) (str
 		return left + " " + string(f.Op), nil
 	}
 	op, ok := filterOpToSQL[f.Op]
+	if f.Op == IsDistinctFrom {
+		op, ok = "IS DISTINCT FROM", true
+	}
 	if !ok {
 		return "", fmt.Errorf("%w: unsupported comparison %q for %q", mink.ErrInvalidQuery, f.Op, f.Field)
 	}
 	typ := scalarType(field.Type)
 	if f.Op == mink.FilterOpLike && (typ.Kind() != reflect.String || comparisonFamily(field) != "TEXT") {
 		return "", fmt.Errorf("%w: LIKE requires a text column for %q", mink.ErrInvalidQuery, f.Field)
+	}
+	if clock, ok := f.Value.(clockValue); ok {
+		right, err := clock.sql(field, bind)
+		if err != nil {
+			return "", err
+		}
+		return left + " " + op + " " + right, nil
 	}
 	if ref, ok := f.Value.(Column); ok {
 		right, other, err := scope.lookup(string(ref), modelField)

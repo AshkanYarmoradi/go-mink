@@ -53,13 +53,15 @@ func (r *PostgresRepository[T]) updateReturning(ctx context.Context, exec dbExec
 
 // UpsertReturning inserts only supplied fields or patches the row matching
 // the explicit conflict key. A rejected conflict guard returns (nil, nil).
+// Update may use Column, Case or IncrementIf with "target" (the original
+// row) and "excluded" (the proposed row, including defaults).
 func (r *PostgresRepository[T]) UpsertReturning(ctx context.Context, patch mink.UpsertPatch) (*T, error) {
-	return r.upsertReturning(ctx, r.db, patch)
+	return r.upsertReturning(ctx, r.db, patch, Condition{})
 }
 
 // UpsertReturning runs the upsert in the caller's transaction.
 func (tr *TxRepository[T]) UpsertReturning(ctx context.Context, patch mink.UpsertPatch) (*T, error) {
-	return tr.repo.upsertReturning(ctx, tr.tx, patch)
+	return tr.repo.upsertReturning(ctx, tr.tx, patch, Condition{})
 }
 
 func (r *PostgresRepository[T]) validateUpsert(patch mink.UpsertPatch) (mink.UpsertPatch, error) {
@@ -82,19 +84,36 @@ func (r *PostgresRepository[T]) validateUpsert(patch mink.UpsertPatch) (mink.Ups
 	return p, r.validateComputed(p.Update)
 }
 
-func (r *PostgresRepository[T]) upsertReturning(ctx context.Context, exec dbExecutor, patch mink.UpsertPatch) (*T, error) {
-	p, err := r.validateUpsert(patch)
+func (r *PostgresRepository[T]) upsertReturning(ctx context.Context, exec dbExecutor, patch mink.UpsertPatch, where Condition) (*T, error) {
+	p, err := r.prepareConflict(patch)
 	if err != nil {
 		return nil, err
 	}
 	var args parameters
 	columns, values := insertValues(p.Insert, args.bind)
-	set := renderAssignments(p.Update, "target", args.bind)
+	target, incoming := r.As("target"), r.As("excluded")
+	target.exec, incoming.exec = exec, exec
+	scope := relationScope{"target": target, "excluded": incoming}
+	builder := conditionBuilder{from: target, bind: args.bind, budget: 65535 - len(values)}
+	set, err := r.conflictAssignments(p.Update, patch.Update, scope, &builder)
+	if err != nil {
+		return nil, err
+	}
 	query := fmt.Sprintf(`INSERT INTO %s AS "target" (%s) VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s`,
 		quoteQualifiedTable(r.config.schema, r.config.tableName), quotedColumns(columns),
 		strings.Join(values, ", "), quotedColumns(p.Conflict), strings.Join(set, ", "))
 	if p.Guard != nil {
 		query += " WHERE " + qualifiedPredicateSQL(*p.Guard, "target", args.bind)
+	}
+	if where.op != "" {
+		guard, err := builder.render(scope, where, 0)
+		if err != nil {
+			return nil, err
+		}
+		query += " WHERE " + guard
+	}
+	if len(args) > 65535 {
+		return nil, fmt.Errorf("%w: too many upsert parameters", mink.ErrInvalidQuery)
 	}
 	return r.returning(ctx, exec, query, args)
 }

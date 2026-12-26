@@ -4,10 +4,17 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"unicode/utf8"
 
 	mink "go-mink.dev"
 	"go-mink.dev/internal/readmodel"
 )
+
+// catalogName validates a physical name used as a bound catalog value or
+// quoted identifier. PostgreSQL truncates names longer than 63 bytes.
+func catalogName(name string) bool {
+	return name != "" && len(name) <= 63 && utf8.ValidString(name) && !strings.ContainsRune(name, '\x00')
+}
 
 func (r *PostgresRepository[T]) modelField(name string) (string, int, error) {
 	return modelField(r.modelType, name)

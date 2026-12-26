@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -22,7 +23,9 @@ type caseValue struct {
 	then, otherwise any
 }
 
-// Case assigns one of two literal values in UpdateJoined. SQL FALSE and
+// Case assigns one of two values in UpdateJoined or on upsert conflict.
+// UpdateJoined accepts literal values. Conflict branches also accept
+// Column references to target and excluded. SQL FALSE and
 // UNKNOWN both select otherwise. The field belongs to the target repository
 // and is unqualified. Conditions use alias-qualified names.
 func Case(field string, when Condition, then, otherwise any) mink.Assignment {
@@ -108,6 +111,16 @@ func (r *PostgresRepository[T]) joinedAssignments(key string, scope relationScop
 	// ordinary and conditional assignments. Check even the unused branch.
 	patch := slices.Clone(changes)
 	for i, change := range changes {
+		if _, ok := change.Value.(keySource); ok {
+			if change.IfNull {
+				return nil, fmt.Errorf("%w: FromKey cannot use SetIfNull", mink.ErrInvalidQuery)
+			}
+			_, idx, err := r.modelField(change.Field)
+			if err != nil {
+				return nil, err
+			}
+			patch[i].Value = reflect.Zero(r.modelType.Field(idx).Type).Interface()
+		}
 		if c, ok := change.Value.(caseValue); ok {
 			if change.IfNull {
 				return nil, fmt.Errorf("%w: Case cannot be combined with SetIfNull", mink.ErrInvalidQuery)
@@ -125,6 +138,14 @@ func (r *PostgresRepository[T]) joinedAssignments(key string, scope relationScop
 	alias := builder.from.alias
 	out := make([]string, len(set))
 	for i, a := range set {
+		if src, ok := changes[i].Value.(keySource); ok {
+			value, err := src.subquery(scope, builder, a.Field)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = quoteIdentifier(a.Field) + " = " + value
+			continue
+		}
 		c, ok := changes[i].Value.(caseValue)
 		if !ok {
 			out[i] = renderAssignment(a, alias, builder.bind)

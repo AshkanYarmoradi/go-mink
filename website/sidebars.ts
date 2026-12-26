@@ -38,6 +38,7 @@ const sidebars: SidebarsConfig = {
         "guide/cli",
         "guide/backfills",
         "guide/computed-writes",
+        "guide/conditional-upserts",
         "guide/queue-claims",
         "guide/relational-queries",
         "guide/aggregate-writes",
