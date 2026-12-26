@@ -100,6 +100,41 @@ func TestInspectSchemaNamesAndValidation(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+func TestInspectSchemaNestedDomains(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	db := getTestDBWithCleanup(t)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	schema := newTestSchema()
+	_, err = tx.ExecContext(ctx, `
+		CREATE SCHEMA `+quoteIdentifier(schema)+`;
+		SET LOCAL search_path TO `+quoteIdentifier(schema)+`, pg_catalog;
+		CREATE DOMAIN required_text AS text NOT NULL;
+		CREATE DOMAIN wrapped_text AS required_text;
+		CREATE DOMAIN nested_text AS wrapped_text;
+		CREATE DOMAIN optional_text AS text;
+		CREATE DOMAIN wrapped_optional AS optional_text;
+		CREATE TABLE items (code nested_text, note wrapped_optional,
+			label wrapped_optional NOT NULL, codes required_text[]);`)
+	require.NoError(t, err)
+	tables, err := InspectSchema(ctx, tx, schema, "items")
+	require.NoError(t, err)
+	require.Equal(t, map[string]adapters.ColumnInfo{
+		"code":  {Nullable: false},
+		"note":  {Nullable: true},
+		"label": {Nullable: false},
+		"codes": {Nullable: true},
+	}, tables["items"].Columns)
+
+	_, err = tx.ExecContext(ctx, "INSERT INTO items VALUES ('a', NULL, 'first', NULL)")
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx, "INSERT INTO items VALUES (NULL, NULL, 'second', NULL)")
+	require.Equal(t, "23502", pgErrorCode(err))
+}
+
 func TestInspectSchemaUniqueKeys(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
