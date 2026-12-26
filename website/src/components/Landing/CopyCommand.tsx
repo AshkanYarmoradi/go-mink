@@ -32,7 +32,7 @@ export default function CopyCommand() {
           ? "Copied to clipboard"
           : state === "failed"
             ? "Select and copy the command above."
-            : "Go 1.26+ · Apache 2.0"}
+            : "Go 1.27.5+ · Apache 2.0"}
       </span>
     </div>
   );

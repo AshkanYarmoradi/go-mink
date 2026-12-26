@@ -132,7 +132,7 @@ Please follow these steps to have your contribution considered by the maintainer
 
 ### Prerequisites
 
-- **Go 1.26.12+**. CI builds with the minimum version in `go.mod` and the latest Go 1.27 patch release.
+- **Go 1.27.5+**. CI uses the version in `go.mod` on Linux, macOS, and Windows.
 - **Docker** — used by `make test` to spin up PostgreSQL + Kafka for integration tests.
 - **golangci-lint** — for `make lint` ([installation guide](https://golangci-lint.run/welcome/install/)).
 

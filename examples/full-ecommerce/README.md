@@ -45,7 +45,7 @@ This comprehensive example demonstrates all major go-mink features working toget
 
 ## Prerequisites
 
-- Go 1.26+
+- Go 1.27.5+
 - PostgreSQL 16+ running locally
 - Database credentials: `postgres:postgres@localhost:5432/mink_test`
 
@@ -57,7 +57,7 @@ docker run -d --name mink-pg \
   -e POSTGRES_PASSWORD=postgres \
   -e POSTGRES_DB=mink_test \
   -p 5432:5432 \
-  postgres:18.7
+  postgres:19.0
 
 # Run the example
 cd examples/full-ecommerce

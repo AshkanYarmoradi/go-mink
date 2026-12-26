@@ -75,7 +75,7 @@ By the end, you'll have a production-ready foundation demonstrating:
 
 Before starting, ensure you have:
 
-- **Go 1.26.12+** installed ([download](https://go.dev/dl/))
+- **Go 1.27.5+** installed ([download](https://go.dev/dl/))
 - **Docker** for PostgreSQL ([download](https://www.docker.com/products/docker-desktop))
 - **Basic Go knowledge** — structs, interfaces, error handling
 - **A code editor** — VS Code with Go extension recommended
@@ -85,7 +85,7 @@ Before starting, ensure you have:
 ```bash
 # Check Go version
 go version
-# Expected: go version go1.26.12 or higher
+# Expected: go version go1.27.5 or higher
 
 # Check Docker
 docker --version
@@ -197,7 +197,7 @@ mink generate aggregate Order --events Created,Paid,Shipped,Delivered,Cancelled
 docker run -d --name minkshop-db \
   -e POSTGRES_PASSWORD=secret \
   -p 5432:5432 \
-  postgres:16
+  postgres:19.0
 
 # 6. Set connection and migrate
 export DATABASE_URL="postgres://postgres:secret@localhost:5432/postgres?sslmode=disable"   # local dev only (plaintext); production uses sslmode=verify-full
@@ -221,7 +221,7 @@ go get go-mink.dev
 docker run -d --name minkshop-db \
   -e POSTGRES_PASSWORD=secret \
   -p 5432:5432 \
-  postgres:16
+  postgres:19.0
 
 # 4. Continue to Part 1...
 ```

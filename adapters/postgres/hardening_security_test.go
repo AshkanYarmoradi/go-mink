@@ -197,11 +197,19 @@ func TestPostgresAdapter_ListStreams_PrefixEscapingIndependentOfStandardConformi
 	// the adapter issues.
 	db.SetMaxOpenConns(1)
 	ctx := context.Background()
-	_, err = db.ExecContext(ctx, "SET standard_conforming_strings = off")
-	require.NoError(t, err)
+	// PostgreSQL 19 removed support for non-standard string literals. Keep
+	// exercising legacy mode on older servers and run all prefix checks on 19+.
+	var serverVersion int
+	require.NoError(t, db.QueryRowContext(ctx, "SHOW server_version_num").Scan(&serverVersion))
+	wantSetting := "on"
+	if serverVersion < 190000 {
+		_, err = db.ExecContext(ctx, "SET standard_conforming_strings = off")
+		require.NoError(t, err)
+		wantSetting = "off"
+	}
 	var setting string
 	require.NoError(t, db.QueryRowContext(ctx, "SHOW standard_conforming_strings").Scan(&setting))
-	require.Equal(t, "off", setting)
+	require.Equal(t, wantSetting, setting)
 
 	schema := newTestSchema()
 	t.Cleanup(func() { cleanupSchema(t, db, schema) })
