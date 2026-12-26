@@ -32,7 +32,7 @@ func TestPostgresRepository_InsertIfAbsentStatement(t *testing.T) {
 	assert.EqualError(t, errors.Unwrap(err), countErr.Error())
 }
 
-func TestPostgresRepository_RejectAmbiguousMutationKey(t *testing.T) {
+func TestPostgresRepository_InsertIfAbsentCompositeKey(t *testing.T) {
 	type composite struct {
 		Tenant string `mink:"tenant,pk"`
 		ID     string `mink:"id,pk"`
@@ -40,10 +40,39 @@ func TestPostgresRepository_RejectAmbiguousMutationKey(t *testing.T) {
 	}
 	repo, err := NewPostgresRepository[composite](nil, WithAutoMigrate(false))
 	require.NoError(t, err)
-	_, err = repo.InsertIfAbsent(t.Context(), &composite{})
+	exec := &updateRecorder{result: driver.RowsAffected(1)}
+	inserted, err := repo.insertIfAbsentWithExecutor(t.Context(), exec, &composite{"east", "a", "sample"})
+	require.NoError(t, err)
+	require.True(t, inserted)
+	require.Contains(t, exec.query, `ON CONFLICT ("tenant", "id") DO NOTHING`)
+	require.Equal(t, []any{"east", "a", "sample"}, exec.args)
+	_, err = repo.InsertIfAbsent(t.Context(), &composite{}) // Missing executor.
 	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+	// Backfill still requires an unambiguous scalar cursor.
 	_, err = repo.BackfillPage(t.Context(), nil, 1)
 	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+}
+
+func TestPostgresRepository_InsertIfAbsentPhysicalNames(t *testing.T) {
+	type item struct {
+		ID   string `mink:"item-id,pk"`
+		Name string `mink:"display-name"`
+	}
+	repo, err := NewPostgresRepository[item](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	exec := &updateRecorder{result: driver.RowsAffected(1)}
+	_, err = repo.insertIfAbsentWithExecutor(t.Context(), exec, &item{"a", "sample"})
+	require.NoError(t, err)
+	require.Contains(t, exec.query, `("item-id", "display-name") VALUES ($1, $2) ON CONFLICT ("item-id") DO NOTHING`)
+	type ambiguous struct {
+		ID    string `mink:"id,pk"`
+		Other string `mink:"id"`
+	}
+	invalid, err := NewPostgresRepository[ambiguous](nil, WithAutoMigrate(false))
+	require.NoError(t, err)
+	_, err = invalid.insertIfAbsentWithExecutor(t.Context(), exec, &ambiguous{})
+	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+	require.Equal(t, 1, exec.calls)
 }
 
 func TestPostgresRepository_InsertIfAbsentContract(t *testing.T) {

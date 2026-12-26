@@ -761,11 +761,15 @@ the database error.
 |---|---|---|---|
 | Patch from stored integers and return the row | [`UpdateReturning`, `Increment`, `Maximum`](../guide/computed-writes.md) | Yes | Yes |
 | Insert or increment by composite key | [`UpsertReturning`](../guide/computed-writes.md#a-daily-counter-with-two-key-columns) | No | Yes |
+| Compare stored and incoming rows or copy from a unique source | [`UpsertWhen`, `IncrementIf`, `FromKey`](../guide/conditional-upserts.md) | No | Yes |
 | Lease eligible work and fence completion | [`Claim`, `ClaimJoined`, `CompleteClaim`](../guide/queue-claims.md) | No | Yes |
+| Patch ordered batches with optional leases and composite keys | [`ClaimRows`, `UpdateKey`](../guide/ordered-claims.md) | No | Yes |
 | Select fields across tables and remove duplicates | [`Select`, `Distinct`, `Exists`, `NotExists`](../guide/relational-queries.md) | No | Yes |
+| Read optional relations, count groups and seek by two fields | [`LeftJoin`, `Count`, `CountBy`, `SelectBefore`](../guide/relational-counts.md) | No | Yes |
 | Check related rows and update one target | [`UpdateJoined`, `Case`](../guide/relational-queries.md#decide-and-update-in-one-statement) | No | Yes |
 | Replace a balance from a filtered ledger | [`UpsertSum`](../guide/aggregate-writes.md) | No | Yes |
 | Apply, verify and journal schema changes together | [`ApplyMigrationBatch`](../guide/verified-migrations.md) | No | Yes |
+| Inspect physical columns, constraints and unique keys | [`adapters.SchemaInspector`](../guide/schema-inspection.md) | No | Yes |
 
 Use the optional interfaces or PostgreSQL-specific operations directly. There
 is no automatic fallback to a sequence of reads and writes. With PostgreSQL

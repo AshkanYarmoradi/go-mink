@@ -123,7 +123,7 @@ func (a *PostgresAdapter) ApplyMigrationBatch(ctx context.Context, batch adapter
 				return fmt.Errorf("mink/postgres: migration %q contains no SQL statements", file.Name)
 			}
 		}
-		queries := struct{ adapters.MigrationQuerier }{tx}
+		queries := migrationQueries{tx}
 		for _, file := range pending {
 			if err := executeMigrationSQL(ctx, tx, file.SQL); err != nil {
 				return fmt.Errorf("mink/postgres: apply %q: %w", file.Name, err)
