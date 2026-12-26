@@ -66,7 +66,22 @@ const inspectSchemaSQL = `
 SELECT COALESCE(pg_catalog.json_object_agg(t.relname, pg_catalog.json_build_object(
     'Columns', (
         SELECT pg_catalog.json_object_agg(a.attname, pg_catalog.json_build_object(
-            'Nullable', NOT (a.attnotnull OR ty.typnotnull)))
+            'Nullable', CASE
+                WHEN a.attnotnull OR ty.typnotnull THEN false
+                WHEN ty.typbasetype = 0 THEN true
+                ELSE NOT EXISTS (
+                    -- A domain can inherit NOT NULL without setting its own flag.
+                    WITH RECURSIVE bases AS (
+                        SELECT typbasetype, typnotnull
+                        FROM pg_catalog.pg_type WHERE oid = ty.typbasetype
+                        UNION ALL
+                        SELECT parent.typbasetype, parent.typnotnull
+                        FROM pg_catalog.pg_type parent
+                        JOIN bases b ON parent.oid = b.typbasetype
+                    )
+                    SELECT 1 FROM bases WHERE typnotnull
+                )
+            END))
         FROM pg_catalog.pg_attribute a
         JOIN pg_catalog.pg_type ty ON ty.oid = a.atttypid
         WHERE a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped

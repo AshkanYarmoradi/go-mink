@@ -80,7 +80,9 @@ as a failed verification. Wrapped driver errors remain available through
   entry. Views are excluded. Use `column, ok := table.Columns["id"]` and
   require `ok && !column.Nullable` to verify a required column. A missing
   column also has a zero-value `Nullable` flag.
-- `Columns` reports declared nullability, including a domain's `NOT NULL`.
+- `Columns` reports declared nullability, including `NOT NULL` inherited
+  through nested domains. A constraint on array elements does not make
+  the array column itself required.
   `Checks` contains named table checks and their validation state. A
   `NOT VALID` check exists with `Validated == false`.
 - `Indexes` belongs to the table being inspected. It includes primary keys
