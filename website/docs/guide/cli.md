@@ -736,7 +736,7 @@ Mink
 Running Diagnostics
 
   Checking Go Version... OK
-    go1.26.0
+    go1.27.5
   Checking Configuration... OK
     Project: minkshop, Driver: postgres
   Checking Database Connection... OK
@@ -928,7 +928,7 @@ Mink
 │ Version   │ v1.0.0                      │
 │ Commit    │ abc123def                   │
 │ Built     │ 2026-01-07                  │
-│ Go        │ go1.26.0                    │
+│ Go        │ go1.27.5                    │
 │ OS/Arch   │ darwin/arm64                │
 └───────────┴─────────────────────────────┘
 ```

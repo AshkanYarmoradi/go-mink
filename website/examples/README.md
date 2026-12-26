@@ -2,7 +2,7 @@
 
 The homepage displays function excerpts from `quickstart/`. The complete example includes imports, event definitions, store setup, cleanup, and error handling.
 
-From the repository root, with Go 1.26 or newer:
+From the repository root, with Go 1.27.5 or newer:
 
 ```sh
 go run ./website/examples/quickstart

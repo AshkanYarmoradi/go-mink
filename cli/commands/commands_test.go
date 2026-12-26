@@ -995,6 +995,28 @@ func TestCheckGoVersion(t *testing.T) {
 	assert.Contains(t, result.Message, "go1")
 }
 
+func TestDiagnoseGoVersion(t *testing.T) {
+	for _, tt := range []struct {
+		version string
+		want    CheckStatus
+	}{
+		{"go1.26.12", StatusWarning},
+		{"go1.27.4", StatusWarning},
+		{"go1.27.5", StatusOK},
+		{"go1.27.10", StatusOK},
+		{"go1.28.0", StatusOK},
+		{"devel go1.28", StatusOK},
+	} {
+		t.Run(tt.version, func(t *testing.T) {
+			result := diagnoseGoVersion(tt.version)
+			assert.Equal(t, tt.want, result.Status)
+			if tt.want == StatusWarning {
+				assert.Contains(t, result.Recommendation, "1.27.5")
+			}
+		})
+	}
+}
+
 func TestCheckSystemResources(t *testing.T) {
 	result := checkSystemResources()
 
