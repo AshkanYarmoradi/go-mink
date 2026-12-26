@@ -936,7 +936,7 @@ Create `Dockerfile`:
 
 ```dockerfile
 # Build stage
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 WORKDIR /app
 
@@ -954,7 +954,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /minkshop ./cmd/server
 
 # Runtime stage
-FROM alpine:3.19
+FROM alpine:3.25.1
 
 WORKDIR /app
 
@@ -980,6 +980,8 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 
 ENTRYPOINT ["/app/minkshop"]
 ```
+
+The database service below assumes a fresh PostgreSQL 19 volume. For an existing cluster, follow the [PostgreSQL upgrade guide](https://www.postgresql.org/docs/19/upgrading.html) before changing the image or mount path.
 
 Create `docker-compose.prod.yml`. Every hop is encrypted: the app reaches PostgreSQL with
 `sslmode=verify-full` (server certificate **and** hostname checked against your CA) and
@@ -1026,7 +1028,7 @@ services:
           cpus: '1'
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19.0-alpine
     # Serve TLS; the client's verify-full rejects anything else.
     command: >
       postgres -c ssl=on
@@ -1036,7 +1038,7 @@ services:
       POSTGRES_DB: minkshop
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql
       - ./certs/postgres.crt:/certs/postgres.crt:ro
       - ./certs/postgres.key:/certs/postgres.key:ro
     healthcheck:

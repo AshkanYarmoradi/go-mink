@@ -110,6 +110,8 @@ go-mink uses PostgreSQL as its primary event store. Let's set it up with Docker.
 
 ### Option A: Docker Compose (Recommended)
 
+This example starts with an empty volume. If you have data from an earlier PostgreSQL major version, [upgrade the database](https://www.postgresql.org/docs/19/upgrading.html) before switching images.
+
 Create `docker-compose.yml` in your project root:
 
 ```yaml
@@ -117,7 +119,7 @@ version: '3.8'
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19.0-alpine
     container_name: minkshop-db
     environment:
       POSTGRES_USER: minkshop
@@ -126,7 +128,7 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - minkshop_data:/var/lib/postgresql/data
+      - minkshop_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U minkshop -d minkshop"]
       interval: 5s
@@ -154,7 +156,7 @@ docker run -d \
   -e POSTGRES_PASSWORD=secret \
   -e POSTGRES_DB=minkshop \
   -p 5432:5432 \
-  postgres:16-alpine
+  postgres:19.0-alpine
 ```
 
 ### Verify Connection

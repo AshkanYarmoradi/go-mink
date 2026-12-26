@@ -3,10 +3,9 @@ package commands
 import (
 	"context"
 	"fmt"
+	"go/version"
 	"os"
 	"runtime"
-	"strconv"
-	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -135,30 +134,16 @@ type DiagnosticCheck struct {
 }
 
 func checkGoVersion() CheckResult {
-	version := runtime.Version()
-	if major, minor, ok := parseGoMinor(version); ok && (major < 1 || (major == 1 && minor < 26)) {
-		return newCheckResult("Go Version", StatusWarning, version).
-			withRecommendation("Upgrade to Go 1.26 or later (go-mink requires Go 1.26+)")
-	}
-	return newCheckResult("Go Version", StatusOK, version)
+	return diagnoseGoVersion(runtime.Version())
 }
 
-// parseGoMinor extracts the major and minor version from a runtime.Version()
-// string like "go1.26.1" or "go1.26". It avoids lexicographic comparison bugs
-// (e.g. "go1.9" < "go1.26" is false as strings). Returns ok=false for non-release
-// version strings (e.g. "devel ..."), which are treated as OK (not flagged).
-func parseGoMinor(version string) (major, minor int, ok bool) {
-	v := strings.TrimPrefix(version, "go")
-	parts := strings.SplitN(v, ".", 3)
-	if len(parts) < 2 {
-		return 0, 0, false
+func diagnoseGoVersion(current string) CheckResult {
+	const minimum = "1.27.5" // Keep in sync with go.mod.
+	if version.IsValid(current) && version.Compare(current, "go"+minimum) < 0 {
+		return newCheckResult("Go Version", StatusWarning, current).
+			withRecommendation("Upgrade to Go " + minimum + " or later")
 	}
-	major, err1 := strconv.Atoi(parts[0])
-	minor, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil {
-		return 0, 0, false
-	}
-	return major, minor, true
+	return newCheckResult("Go Version", StatusOK, current)
 }
 
 func checkConfiguration() CheckResult {
