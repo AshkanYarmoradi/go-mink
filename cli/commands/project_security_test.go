@@ -114,6 +114,17 @@ func TestInitPreservesExistingPlaceholder(t *testing.T) {
 	}
 }
 
+func TestInitAcceptsContainedAbsoluteDirectoryLink(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "db", "changes")
+	require.NoError(t, os.MkdirAll(target, 0o755))
+	mustSymlink(t, target, filepath.Join(root, config.DefaultConfig().Database.MigrationsDir))
+
+	require.NoError(t, executeCmd(NewInitCommand(), []string{root, "--non-interactive"}))
+	assert.FileExists(t, filepath.Join(target, ".gitkeep"))
+	assert.FileExists(t, filepath.Join(root, config.ConfigFileName))
+}
+
 func TestInitAndMigrationRejectEscapingDirectory(t *testing.T) {
 	env := setupTestEnv(t, "cli-project-*")
 	outside := t.TempDir()

@@ -19,9 +19,13 @@ func openProjectDir(root, dir string) (*os.Root, error) {
 		return nil, err
 	}
 	defer func() { _ = project.Close() }()
+	return openProjectSubdir(project, dir)
+}
+
+func openProjectSubdir(project *os.Root, dir string) (*os.Root, error) {
 	// os.Root rejects absolute links, even to a directory inside the
 	// project. Use the verified relative target for both operations.
-	rel, err := relativeInsideDir(root, dir)
+	rel, err := relativeInsideDir(project.Name(), dir)
 	if err != nil {
 		return nil, err
 	}

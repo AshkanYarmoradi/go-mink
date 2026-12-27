@@ -179,11 +179,16 @@ Examples:
 			}
 			defer func() { _ = project.Close() }()
 			for _, d := range dirs {
-				if err := project.MkdirAll(d, 0o755); err != nil {
+				if !filepath.IsLocal(d) {
+					return fmt.Errorf("invalid project directory %q", d)
+				}
+				dir, err := openProjectSubdir(project, filepath.Join(absDir, d))
+				if err != nil {
 					return fmt.Errorf("create directory %q: %w", d, err)
 				}
 				// Leave existing placeholders (including links) untouched.
-				err := createProjectFile(project, filepath.Join(d, ".gitkeep"), nil)
+				err = createProjectFile(dir, ".gitkeep", nil)
+				_ = dir.Close()
 				if err != nil && !errors.Is(err, os.ErrExist) {
 					return fmt.Errorf("create placeholder in %q: %w", d, err)
 				}
