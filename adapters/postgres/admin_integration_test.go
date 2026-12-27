@@ -60,8 +60,8 @@ func TestPostgresAdmin(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("dump", func(t *testing.T) {
-		requireAdminTool(t, "pg_dump")
-		version, err := exec.CommandContext(ctx, "pg_dump", "--version").Output()
+		dumpPath := requireAdminTool(t, "pg_dump")
+		version, err := exec.CommandContext(ctx, dumpPath, "--version").Output()
 		require.NoError(t, err)
 		var major, server int
 		_, err = fmt.Sscanf(string(version), "pg_dump (PostgreSQL) %d", &major)
@@ -79,7 +79,7 @@ func TestPostgresAdmin(t *testing.T) {
 		})
 
 		t.Run("custom archive round trip", func(t *testing.T) {
-			requireAdminTool(t, "pg_restore")
+			restorePath := requireAdminTool(t, "pg_restore")
 			var archive bytes.Buffer
 			require.NoError(t, DumpDatabase(ctx, target.String(), &archive, DumpOptions{CustomFormat: true}))
 			require.True(t, bytes.HasPrefix(archive.Bytes(), []byte("PGDMP")))
@@ -89,7 +89,7 @@ func TestPostgresAdmin(t *testing.T) {
 			env, cleanup, err := toolEnvironment(target.String())
 			require.NoError(t, err)
 			defer func() { require.NoError(t, cleanup()) }()
-			restore := exec.CommandContext(ctx, "pg_restore", "--no-password", "--exit-on-error", "--dbname", name)
+			restore := exec.CommandContext(ctx, restorePath, "--no-password", "--exit-on-error", "--dbname", name)
 			restore.Env, restore.Stdin = env, &archive
 			require.NoError(t, restore.Run())
 			var got string
@@ -99,11 +99,12 @@ func TestPostgresAdmin(t *testing.T) {
 	})
 }
 
-func requireAdminTool(t *testing.T, name string) {
+func requireAdminTool(t *testing.T, name string) string {
 	t.Helper()
-	_, err := exec.LookPath(name)
+	path, err := clientPath(name)
 	if errors.Is(err, exec.ErrNotFound) {
 		t.Skipf("%s is not installed", name)
 	}
 	require.NoError(t, err)
+	return path
 }

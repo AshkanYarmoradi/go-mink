@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"reflect"
 	"strconv"
@@ -25,13 +26,13 @@ var ErrServerNoResponse = errors.New("mink/postgres: no server response")
 // and query execution on a particular database. The default probe is three
 // seconds. A context deadline overrides that timeout.
 func ServerReady(ctx context.Context, databaseURL string) error {
-	cmd := exec.CommandContext(ctx, "pg_isready", "--quiet")
+	args := []string{"--quiet"}
 	if deadline, ok := ctx.Deadline(); ok {
 		// The tool takes whole seconds. The context enforces the finer limit.
 		seconds := max(1, (time.Until(deadline)-1)/time.Second+1)
-		cmd.Args = append(cmd.Args, "--timeout="+strconv.FormatInt(int64(seconds), 10))
+		args = append(args, "--timeout="+strconv.FormatInt(int64(seconds), 10))
 	}
-	err := runTool(ctx, cmd, databaseURL)
+	err := runTool(ctx, databaseURL, nil, "pg_isready", args...)
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || ctx.Err() != nil {
 		return err
@@ -65,20 +66,26 @@ type DumpOptions struct {
 // DumpDatabase streams pg_dump output from a separate connection to out.
 // It never closes out. Discard partial output on error. Use a pg_dump binary
 // compatible with the server and pg_restore to read a custom archive.
+// For writers other than *os.File, cancellation must also unblock any
+// outstanding Write call before DumpDatabase can return.
 func DumpDatabase(ctx context.Context, databaseURL string, out io.Writer, opts DumpOptions) error {
 	if v := reflect.ValueOf(out); out == nil || (v.Kind() == reflect.Pointer && v.IsNil()) {
 		return fmt.Errorf("%w: a dump writer is required", mink.ErrInvalidQuery)
 	}
-	cmd := exec.CommandContext(ctx, "pg_dump", "--no-password")
+	args := []string{"--no-password"}
 	if opts.SchemaOnly {
-		cmd.Args = append(cmd.Args, "--schema-only")
+		args = append(args, "--schema-only")
 	}
 	if opts.CustomFormat {
-		cmd.Args = append(cmd.Args, "--format=custom")
+		args = append(args, "--format=custom")
+	}
+	// Pass file descriptors directly to pg_dump. Otherwise os/exec waits
+	// for its copying goroutine even if a stalled pipe outlives the child.
+	if file, ok := out.(*os.File); ok {
+		return runTool(ctx, databaseURL, file, "pg_dump", args...)
 	}
 	dest := &dumpWriter{out: out}
-	cmd.Stdout = dest
-	err := runTool(ctx, cmd, databaseURL)
+	err := runTool(ctx, databaseURL, dest, "pg_dump", args...)
 	if dest.err != nil {
 		return errors.Join(fmt.Errorf("mink/postgres: write dump: %w", dest.err), err)
 	}
@@ -101,7 +108,7 @@ func (w *dumpWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func runTool(ctx context.Context, cmd *exec.Cmd, databaseURL string) error {
+func runTool(ctx context.Context, databaseURL string, out io.Writer, name string, args ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -109,11 +116,16 @@ func runTool(ctx context.Context, cmd *exec.Cmd, databaseURL string) error {
 	if err != nil {
 		return err
 	}
-	cmd.Env = env
+	path, err := clientPath(name)
+	if err != nil {
+		return errors.Join(err, cleanup())
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env, cmd.Stdout = env, out
 	// Tool diagnostics may contain sensitive connection or database details.
 	// Run discards stderr by default and preserves the process exit status.
 	if err = cmd.Run(); err != nil {
-		err = fmt.Errorf("mink/postgres: %s: %w", cmd.Args[0], errors.Join(err, ctx.Err()))
+		err = fmt.Errorf("mink/postgres: %s: %w", name, errors.Join(err, ctx.Err()))
 	}
 	return errors.Join(err, cleanup())
 }

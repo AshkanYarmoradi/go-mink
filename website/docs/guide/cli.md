@@ -376,9 +376,16 @@ mink db dump --format custom --output orders.dump
 | `db create NAME` | Runs [CREATE DATABASE](https://www.postgresql.org/docs/17/sql-createdatabase.html) on the configured maintenance database using the Go driver. The role needs permission to create databases. An existing name returns an error. | 30s |
 | `db dump` | Runs [pg_dump](https://www.postgresql.org/docs/17/app-pgdump.html) for the configured database. The default includes schema and data as plain SQL. Use `--format custom` for a `pg_restore` archive. | 30m |
 
-Use a positive `--timeout` on any command. Install the required PostgreSQL
-client tools on `PATH`. Use a `pg_dump` version at least as new as the
-server's major version. None of these commands invokes `psql`.
+Use a positive `--timeout` on any command. Install a `pg_dump` version at
+least as new as the server's major version. None of these commands invokes
+`psql`.
+
+Set `MINK_POSTGRES_BIN` to the absolute path of a trusted PostgreSQL client
+directory, such as `C:\Program Files\PostgreSQL\17\bin` on Windows. The Go
+API and CLI use only that directory when configured. Windows requires this
+setting. On Unix the default directories are `/usr/bin`, `/usr/local/bin`
+and `/opt/homebrew/bin`. The tools receive database credentials, so the
+adapter ignores the shell's search path.
 
 For `ready` and `dump`, supply a single-host `postgres://` or `postgresql://`
 URL with a database name. Supported query parameters are `sslmode`,

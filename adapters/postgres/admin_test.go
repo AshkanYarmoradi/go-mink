@@ -84,9 +84,38 @@ func TestAdminValidation(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, ServerReady(ctx, dsn), context.Canceled)
 	require.ErrorIs(t, DumpDatabase(ctx, dsn, io.Discard, DumpOptions{}), context.Canceled)
-	t.Setenv("PATH", t.TempDir())
+	t.Setenv("MINK_POSTGRES_BIN", t.TempDir())
 	require.ErrorIs(t, ServerReady(t.Context(), dsn), exec.ErrNotFound)
 	require.ErrorIs(t, DumpDatabase(t.Context(), dsn, io.Discard, DumpOptions{}), exec.ErrNotFound)
+}
+
+func TestAdminClientPath(t *testing.T) {
+	bin := t.TempDir()
+	name := "pg_dump"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	path := filepath.Join(bin, name)
+	require.NoError(t, os.WriteFile(path, []byte("fixture"), 0o700))
+	t.Setenv("PATH", bin)
+	t.Setenv("MINK_POSTGRES_BIN", "")
+	got, err := clientPath("pg_dump")
+	require.NotEqual(t, path, got)
+	if err != nil {
+		require.ErrorIs(t, err, exec.ErrNotFound)
+	}
+	t.Setenv("MINK_POSTGRES_BIN", "relative")
+	_, err = clientPath("pg_dump")
+	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+	t.Setenv("MINK_POSTGRES_BIN", bin)
+	got, err = clientPath("pg_dump")
+	require.NoError(t, err)
+	require.Equal(t, path, got)
+	if runtime.GOOS != "windows" {
+		require.NoError(t, os.Chmod(path, 0o707))
+		_, err = clientPath("pg_dump")
+		require.ErrorIs(t, err, os.ErrPermission)
+	}
 }
 
 func TestCreateDatabaseValidation(t *testing.T) {
@@ -106,7 +135,7 @@ func TestAdminToolProcesses(t *testing.T) {
 	}
 	bin, tmp := t.TempDir(), t.TempDir()
 	t.Setenv("TMPDIR", tmp)
-	t.Setenv("PATH", bin)
+	t.Setenv("MINK_POSTGRES_BIN", bin)
 	const dsn = "postgres://admin:secret@localhost/"
 	install := func(name, script string) {
 		t.Helper()
@@ -137,6 +166,43 @@ func TestAdminToolProcesses(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	require.ErrorIs(t, DumpDatabase(ctx, dsn+"db", io.Discard, DumpOptions{}), context.DeadlineExceeded)
+	files, err := os.ReadDir(tmp)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
+func TestDumpCancellationWithStalledPipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("executable shell fixture requires a POSIX host")
+	}
+	bin, tmp := t.TempDir(), t.TempDir()
+	t.Setenv("MINK_POSTGRES_BIN", bin)
+	t.Setenv("TMPDIR", tmp)
+	// Generate more than a pipe buffer without spawning any grandchildren.
+	script := "#!/bin/sh\nwhile :; do printf '%4096s' x; done\n"
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "pg_dump"), []byte(script), 0o700))
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	defer func() { _ = reader.Close(); _ = writer.Close() }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- DumpDatabase(ctx, "postgres://admin:secret@localhost/db", writer, DumpOptions{})
+	}()
+	require.NoError(t, reader.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, err = reader.Read(make([]byte, 1))
+	require.NoError(t, err)
+	// Keep the read end open but stop consuming the stream.
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(3 * time.Second):
+		_ = reader.Close()
+		t.Fatalf("cancellation waited for the reader to close, then returned %v", <-done)
+	}
 	files, err := os.ReadDir(tmp)
 	require.NoError(t, err)
 	require.Empty(t, files)
