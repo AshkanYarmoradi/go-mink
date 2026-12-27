@@ -9,6 +9,51 @@ PostgreSQL repositories support partial inserts, bounded projections and binary-
 | Session and transaction advisory locks | PostgreSQL bigint key space | Unavailable |
 | Readiness and server time | Schema-independent statements | Unavailable |
 
+## Create tables without modifying existing ones
+
+`postgres.CreateTables` validates every definition and sends an ordered
+`CREATE TABLE IF NOT EXISTS` script. PostgreSQL runs it atomically on a
+pool. On a caller-owned transaction, the caller commits or rolls back.
+Create the schema separately. Existing relations are left alone, even if
+their shape differs. Use [schema inspection](./schema-inspection.md) to
+verify requirements and [migrations](./verified-migrations.md) for upgrades.
+
+```go
+err := postgres.CreateTables(ctx, tx, postgres.TableDefinition{
+    Schema: "catalog", Name: "revisions",
+    PrimaryKey: []string{"item", "revision"},
+    Unique: [][]string{{"external_id"}},
+    Columns: []postgres.ColumnDefinition{
+        {Name: "item", Type: postgres.TextType,
+            References: &postgres.ColumnReference{Table: "items", Column: "id"}},
+        {Name: "revision", Type: postgres.BigIntType, Default: 1},
+        {Name: "external_id", Type: postgres.UUIDType},
+        {Name: "state", Type: postgres.TextType, Default: "draft",
+            OneOf: []string{"draft", "published"}},
+        {Name: "payload", Type: postgres.ByteaType, Nullable: true,
+            ByteLength: &postgres.ByteRange{Min: 1, Max: 65536}},
+        {Name: "created_at", Type: postgres.TimestampTZType,
+            Default: postgres.TransactionTime()},
+    },
+})
+if err != nil {
+    return err
+}
+```
+
+Supply exact physical identifiers. References use the table's schema.
+Columns are required by default. Byte limits are inclusive. Text defaults
+and choice lists are escaped literals because PostgreSQL DDL cannot bind
+parameters. Unsupported plans wrap `mink.ErrInvalidQuery`. Driver errors,
+including concurrent catalog conflicts, retain their causes. Applications
+can coordinate startup with a transaction advisory lock.
+
+For legacy schema spellings, `postgres.WithSchemaSpelling` folds unquoted
+ASCII letters to lowercase and preserves quoted case. Pass `repo.Schema()`
+to the definition for the corresponding physical schema. An explicitly empty
+spelling with `WithAutoMigrate(false)` uses the session's `search_path`, as
+does a definition with an empty `Schema`. Use trusted search paths.
+
 ## Insert only selected fields
 
 `InsertRows` accepts one or two proposals with the same mapped fields in the same order. Omit a field to use its database default. `mink.Set("Note", nil)` supplies SQL NULL for a nullable field. Explicit zero values remain zero. Insert values may include `postgres.TransactionTime()` or `postgres.WallTime()` for mapped `timestamptz` fields.
@@ -61,6 +106,12 @@ n, err := jobs.WithTx(tx).InsertRows(ctx, postgres.InsertPlan{
 The result counts inserted and updated rows, from zero to two. `target` is the locked conflicting row and `excluded` is the proposed row with defaults. `Guard` applies only to updates. Source and conflict expressions have separate alias scopes. Eligibility and timestamps come from the same statement. No extra row lock is taken on the source. If later operations require it to remain unchanged, lock it separately inside the same transaction.
 
 `Column.Add` uses elapsed time, including negative durations. NULL propagates. Offsets must be whole microseconds with magnitude at most 2⁵³ microseconds. The two-row source projection supports bound literals mapped to text, UUID, timestamptz, numeric, boolean and bytea. Complex expressions and arbitrary SQL fragments are outside this API.
+
+For compatibility with PostgreSQL fractional-second scheduling, use
+`postgres.Column("p.Started").AddSeconds(delay)` instead of `Add`. This passes
+`delay.Seconds()` to `make_interval`, preserving PostgreSQL rounding even for
+sub-microsecond input. Both forms use elapsed time across daylight saving
+changes. A 24-hour delay always spans 24 hours.
 
 ## Consume a binary key once
 

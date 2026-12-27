@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"time"
 
 	mink "go-mink.dev"
 )
@@ -60,6 +61,18 @@ func (r *PostgresRepository[T]) insertRow(row []mink.Assignment, keys []string, 
 	return values, insert, conflict, nil
 }
 
+type secondsOffset struct {
+	column  Column
+	seconds float64
+}
+
+// AddSeconds projects a timestamptz source column shifted by d.Seconds()
+// in InsertPlan. PostgreSQL make_interval applies its own rounding of
+// fractional seconds. Use Add when an exact microsecond offset is required.
+func (c Column) AddSeconds(d time.Duration) secondsOffset {
+	return secondsOffset{column: c, seconds: d.Seconds()}
+}
+
 func insertExpression(value any, dst reflect.StructField, scope relationScope, bind func(any) string) (string, error) {
 	var ref Column
 	switch v := value.(type) {
@@ -68,6 +81,8 @@ func insertExpression(value any, dst reflect.StructField, scope relationScope, b
 	case Column:
 		ref = v
 	case timestampOffset:
+		ref = v.column
+	case secondsOffset:
 		ref = v.column
 	default:
 		return "", nil
@@ -81,6 +96,12 @@ func insertExpression(value any, dst reflect.StructField, scope relationScope, b
 	}
 	if offset, ok := value.(timestampOffset); ok {
 		return TransactionTime().Add(offset.offset).offsetSQL(expr, src, bind)
+	}
+	if offset, ok := value.(secondsOffset); ok {
+		if scalarType(src.Type) != reflect.TypeFor[time.Time]() || comparisonFamily(src) != "TIMESTAMPTZ" {
+			return "", fmt.Errorf("%w: interval needs a timestamptz field", mink.ErrInvalidQuery)
+		}
+		return "(" + expr + " + pg_catalog.make_interval(secs => " + bind(offset.seconds) + "::pg_catalog.float8))", nil
 	}
 	return expr, nil
 }
