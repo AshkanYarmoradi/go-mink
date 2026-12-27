@@ -31,6 +31,31 @@ func TestFeedRewriteWithPinnedTransaction(t *testing.T) {
 	require.Equal(t, events[1].ID, rest[0].ID)
 }
 
+func TestFilteredFeedExtendsPastPriorFence(t *testing.T) {
+	a := setupIntegrationTest(t)
+	ctx := t.Context()
+	pin := readTestTx(t, ctx, a.db)
+	_, err := pin.ExecContext(ctx, "SELECT pg_current_xact_id()")
+	require.NoError(t, err)
+	batch, err := a.Append(ctx, "order-a", []adapters.EventRecord{
+		{Type: "Other", Data: []byte("{}")},
+		{Type: "First", Data: []byte("{}")},
+		{Type: "Second", Data: []byte("{}")},
+	}, adapters.NoStream)
+	require.NoError(t, err)
+	// Establish a pending fence at the first match, then let it settle.
+	onlyFirst := adapters.FeedFilter{EventTypes: []string{"First"}}
+	page, err := a.LoadFromPositionFiltered(ctx, 0, 10, onlyFirst)
+	require.NoError(t, err)
+	require.Equal(t, batch[1:2], page)
+	require.NoError(t, pin.Rollback())
+
+	both := adapters.FeedFilter{EventTypes: []string{"First", "Second"}}
+	page, err = a.LoadFromPositionFiltered(ctx, 0, 10, both)
+	require.NoError(t, err)
+	require.Equal(t, batch[1:], page)
+}
+
 func TestFeedReverseXIDAndPositionOrder(t *testing.T) {
 	a := setupIntegrationTest(t)
 	ctx := t.Context()
@@ -85,4 +110,38 @@ func TestAppendUnrelatedUniqueConstraint(t *testing.T) {
 	require.Equal(t, "one_type", driverErr.ConstraintName)
 	_, err = a.GetStreamInfo(ctx, "b")
 	require.ErrorIs(t, err, adapters.ErrStreamNotFound)
+}
+
+// Simulate overlapping traffic so the table is never free of writers.
+// A SELECT-only transaction on the primary must still cross a permanent gap.
+func TestFeedSettlesRolledBackGapDuringNewWrites(t *testing.T) {
+	a := setupIntegrationTest(t)
+	ctx := t.Context()
+	readerPool := getTestDBWithCleanup(t)
+	readerPool.SetMaxOpenConns(1)
+	_, err := readerPool.ExecContext(ctx, "SET default_transaction_read_only = on")
+	require.NoError(t, err)
+	reader, err := NewAdapterWithBorrowedDB(readerPool, WithSchema(a.schema))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reader.Close()) })
+	insert := "INSERT INTO " + a.schemaQ + ".events (stream_id,version,event_type,data) VALUES ($1,1,'E','{}')"
+	low := readTestTx(t, ctx, a.db)
+	_, err = low.ExecContext(ctx, insert, "low")
+	require.NoError(t, err)
+	batch, err := a.Append(ctx, "order-x", []adapters.EventRecord{{Type: "Created", Data: []byte("{}")}}, 0)
+	require.NoError(t, err)
+	page, err := reader.LoadFromPosition(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Empty(t, page)
+	later := readTestTx(t, ctx, a.db)
+	_, err = later.ExecContext(ctx, insert, "later")
+	require.NoError(t, err)
+	require.NoError(t, low.Rollback())
+	page, err = reader.LoadFromPosition(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, batch[0].ID, page[0].ID)
+	after, err := reader.LoadFromPosition(ctx, page[0].GlobalPosition, 10)
+	require.NoError(t, err)
+	require.Empty(t, after)
 }

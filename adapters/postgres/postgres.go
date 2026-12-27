@@ -117,6 +117,7 @@ type PostgresAdapter struct {
 	schema            string
 	schemaQ           string // Pre-validated and quoted schema identifier
 	closed            atomic.Bool
+	feed              atomic.Pointer[feedFence]
 	borrowed          bool
 	healthInterval    *time.Duration
 	healthCheckCancel context.CancelFunc
@@ -352,10 +353,13 @@ func (a *PostgresAdapter) appendInTx(ctx context.Context, tx *sql.Tx, streamID s
 	var streamExists bool
 	schemaQ := a.schemaQ
 
+	// Take a transaction ID before any position allocation. New streams
+	// also obtain one from the streams INSERT below. See settledHead.
+	var writerID string
 	err := tx.QueryRowContext(ctx, `
-		SELECT version FROM `+schemaQ+`.streams
+		SELECT version, pg_current_xact_id()::text FROM `+schemaQ+`.streams
 		WHERE stream_id = $1
-		FOR UPDATE`, streamID).Scan(&currentVersion)
+		FOR UPDATE`, streamID).Scan(&currentVersion, &writerID)
 
 	if errors.Is(err, sql.ErrNoRows) {
 		streamExists = false
