@@ -59,6 +59,9 @@ func (r *PostgresRepository[T]) insertRows(ctx context.Context, exec dbExecutor,
 	if err != nil {
 		return 0, err
 	}
+	if err := requireExecutor(exec); err != nil {
+		return 0, err
+	}
 	result, err := exec.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("mink/postgres/readmodel: insert rows: %w", err)
