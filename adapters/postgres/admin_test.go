@@ -91,7 +91,8 @@ func TestAdminValidation(t *testing.T) {
 
 func TestAdminClientPath(t *testing.T) {
 	bin := t.TempDir()
-	name := "pg_dump"
+	const fixture = "mink-test-client"
+	name := fixture
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
@@ -99,21 +100,18 @@ func TestAdminClientPath(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("fixture"), 0o700))
 	t.Setenv("PATH", bin)
 	t.Setenv("MINK_POSTGRES_BIN", "")
-	got, err := clientPath("pg_dump")
-	require.NotEqual(t, path, got)
-	if err != nil {
-		require.ErrorIs(t, err, exec.ErrNotFound)
-	}
+	_, err := clientPath(fixture)
+	require.ErrorIs(t, err, exec.ErrNotFound)
 	t.Setenv("MINK_POSTGRES_BIN", "relative")
-	_, err = clientPath("pg_dump")
+	_, err = clientPath(fixture)
 	require.ErrorIs(t, err, mink.ErrInvalidQuery)
 	t.Setenv("MINK_POSTGRES_BIN", bin)
-	got, err = clientPath("pg_dump")
+	got, err := clientPath(fixture)
 	require.NoError(t, err)
 	require.Equal(t, path, got)
 	if runtime.GOOS != "windows" {
 		require.NoError(t, os.Chmod(path, 0o707))
-		_, err = clientPath("pg_dump")
+		_, err = clientPath(fixture)
 		require.ErrorIs(t, err, os.ErrPermission)
 	}
 }

@@ -37,6 +37,18 @@ jobs:
       - name: Download dependencies
         run: go mod download
 
+      - name: Verify database administration with matching PostgreSQL clients
+        shell: bash
+        run: |
+          go test -race -c -o "$RUNNER_TEMP/admin.test" ./adapters/postgres
+          docker compose -f docker-compose.test.yml cp "$RUNNER_TEMP/admin.test" postgres:/tmp/admin.test
+          docker compose -f docker-compose.test.yml exec -T \
+            -e TEST_DATABASE_URL="$TEST_DATABASE_URL" -e MINK_POSTGRES_BIN=/usr/bin \
+            postgres /tmp/admin.test -test.count=1 -test.v -test.run '^TestPostgresAdmin$' \
+            | tee "$RUNNER_TEMP/admin.log"
+          grep -q -- '--- PASS: TestPostgresAdmin ' "$RUNNER_TEMP/admin.log"
+          if grep -q -- '--- SKIP:' "$RUNNER_TEMP/admin.log"; then exit 1; fi
+
       - name: Run tests with coverage
         run: |
           # Run all tests but exclude examples and test utilities from coverage calculation

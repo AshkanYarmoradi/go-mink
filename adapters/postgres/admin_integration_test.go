@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"testing"
 	"time"
@@ -102,8 +103,8 @@ func TestPostgresAdmin(t *testing.T) {
 func requireAdminTool(t *testing.T, name string) string {
 	t.Helper()
 	path, err := clientPath(name)
-	if errors.Is(err, exec.ErrNotFound) {
-		t.Skipf("%s is not installed", name)
+	if os.Getenv("MINK_POSTGRES_BIN") == "" && (errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrPermission)) {
+		t.Skipf("no trusted %s installation available: %v", name, err)
 	}
 	require.NoError(t, err)
 	return path
