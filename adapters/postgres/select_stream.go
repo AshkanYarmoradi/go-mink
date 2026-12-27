@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+
+	mink "go-mink.dev"
 )
 
 // ProjectionRows iterates a typed projection one row at a time. Use Next
@@ -21,6 +23,26 @@ func StreamSelect[R any](ctx context.Context, q SelectQuery) (*ProjectionRows[R]
 	if err != nil {
 		return nil, err
 	}
+	return queryProjection[R](ctx, q.From.exec, p, query, args)
+}
+
+// StreamSelectPage streams an explicitly bounded, ordered page. Unlike
+// StreamSelect, q.Limit zero returns no rows. Both limit and offset must be
+// nonnegative. OrderBy must be present. Include a unique tie-breaker and use
+// a stable snapshot when paging across concurrent changes. Iterator lifetime
+// and transaction ownership are the same as for StreamSelect.
+func StreamSelectPage[R any](ctx context.Context, q SelectQuery, offset int) (*ProjectionRows[R], error) {
+	if len(q.OrderBy) == 0 || offset < 0 || q.Limit < 0 {
+		return nil, fmt.Errorf("%w: an ordered page requires nonnegative bounds and an order", mink.ErrInvalidQuery)
+	}
+	limit := q.Limit
+	q.Limit = 0
+	p, query, values, err := buildSelect[R](q)
+	if err != nil {
+		return nil, err
+	}
+	args := parameters(values)
+	query += " LIMIT " + args.bind(limit) + " OFFSET " + args.bind(offset)
 	return queryProjection[R](ctx, q.From.exec, p, query, args)
 }
 

@@ -162,3 +162,57 @@ func TestStreamSelectGroupedInvoices(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamSelectPageBounds(t *testing.T) {
+	type row struct{ ID string }
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	q := SelectQuery{Fields: map[string]string{"ID": "r.ID"}, Limit: 3}
+	_, err := StreamSelectPage[row](ctx, q, 0)
+	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+	q.OrderBy = []mink.OrderBy{{Field: "r.ID"}}
+	_, err = StreamSelectPage[row](ctx, q, -1)
+	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+	q.Limit = -1
+	_, err = StreamSelectPage[row](ctx, q, 0)
+	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+	db := getTestDBWithCleanup(t)
+	db.SetMaxOpenConns(1)
+	schema := createReadModelTestSchema(t, db)
+	tx := readTestTx(t, ctx, db)
+	table := quoteIdentifier(schema) + ".page"
+	_, err = tx.ExecContext(ctx, "CREATE TABLE "+table+"(id text); INSERT INTO "+table+" VALUES ('d'),('a'),('b'),(NULL),('c')")
+	require.NoError(t, err)
+	q.From = configuredModel[row](t, db, schema, "page").WithTx(tx).As("r")
+	scan := func(limit, offset int) ([]string, int) {
+		t.Helper()
+		q.Limit = limit
+		rows, err := StreamSelectPage[row](ctx, q, offset)
+		require.NoError(t, err)
+		defer func() { _ = rows.Close() }()
+		var ids []string
+		bad := 0
+		for rows.Next() {
+			item, err := rows.Scan()
+			if err != nil {
+				bad++
+				continue
+			}
+			ids = append(ids, item.ID)
+		}
+		require.NoError(t, rows.Err())
+		return ids, bad
+	}
+	ids, bad := scan(3, 2)
+	require.Equal(t, []string{"c", "d"}, ids)
+	require.Equal(t, 1, bad)
+	ids, bad = scan(0, 0)
+	require.Empty(t, ids)
+	require.Zero(t, bad)
+	q.Where = Where("r.ID", mink.FilterOpNe, "c")
+	ids, bad = scan(2, 1)
+	require.Equal(t, []string{"b", "d"}, ids)
+	require.Zero(t, bad)
+	require.NoError(t, tx.Rollback())
+	require.Zero(t, db.Stats().InUse)
+}
