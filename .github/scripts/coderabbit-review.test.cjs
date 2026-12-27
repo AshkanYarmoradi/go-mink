@@ -22,7 +22,7 @@ const review = {
 function check({runs = [run], reviews = [review], mergeBase = base} = {}) {
   function api(path, ...flags) {
     if (path.startsWith('/commits/' + head + '/check-runs?')) {
-      return JSON.stringify({check_runs: runs});
+      return JSON.stringify({check_runs: typeof runs === 'function' ? runs() : runs});
     }
     if (path === '/pulls/351/reviews?per_page=100') {
       assert.deepEqual(flags, ['--paginate', '--slurp']);
@@ -36,6 +36,15 @@ function check({runs = [run], reviews = [review], mergeBase = base} = {}) {
 }
 
 test('accepts a full review on a later page', () => check());
+for (const state of ['APPROVED', 'CHANGES_REQUESTED']) {
+  test('counts a completed ' + state + ' review independently of approval policy', () =>
+    check({reviews: [{...review, state}]}));
+}
+test('waits for a delayed check and then for review completion', async () => {
+  const polls = [[], [{...run, status: 'in_progress', conclusion: null}], [run]];
+  await check({runs: () => polls.shift()});
+  assert.equal(polls.length, 0);
+});
 test('accepts a successful retry after a quota reset', () =>
   check({runs: [{...run, id: 1, conclusion: 'neutral'}, run]}));
 test('requires a submitted review even if the check succeeded', () =>
