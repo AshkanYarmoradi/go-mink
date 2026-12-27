@@ -408,8 +408,8 @@ type IdempotencyStore interface {
 	// Store records that a command was processed.
 	Store(ctx context.Context, record *IdempotencyRecord) error
 
-	// StoreIfAbsent atomically stores the record only if its key is not already
-	// present, returning true if stored and false if the key already existed.
+	// StoreIfAbsent atomically inserts the record or replaces an expired
+	// record. It returns false when a live record already holds the key.
 	// This is the primitive used to reserve a key before processing so concurrent
 	// duplicate commands cannot both execute.
 	StoreIfAbsent(ctx context.Context, record *IdempotencyRecord) (bool, error)
@@ -423,6 +423,20 @@ type IdempotencyStore interface {
 
 	// Cleanup removes expired records.
 	Cleanup(ctx context.Context, olderThan time.Duration) (int64, error)
+}
+
+// IdempotencyProcessingMarker identifies an in-flight command. The middleware
+// stores a fresh ownership token as a JSON string in the reservation's Response.
+const IdempotencyProcessingMarker = "mink:processing"
+
+// IdempotencyReservationStore optionally fences idempotency writes against
+// concurrent retries. StoreIfAbsent must persist the reservation's Response.
+type IdempotencyReservationStore interface {
+	// FinalizeReservation atomically replaces a live reservation with a result
+	// for the same key, or deletes the reservation when result is nil. It
+	// returns false without modifying storage if the key, processing marker
+	// or token no longer matches, or the reservation has expired.
+	FinalizeReservation(ctx context.Context, reservation, result *IdempotencyRecord) (bool, error)
 }
 
 // IdempotencyRecord stores information about a processed command.
@@ -457,7 +471,7 @@ type IdempotencyRecord struct {
 
 // IsExpired returns true if the record has expired.
 func (r *IdempotencyRecord) IsExpired() bool {
-	return time.Now().After(r.ExpiresAt)
+	return !time.Now().Before(r.ExpiresAt)
 }
 
 // StreamSummary contains summary information about a stream for listing.
@@ -881,8 +895,8 @@ type SagaStore interface {
 // SubjectSagaPurger is an OPTIONAL SagaStore extension supporting GDPR erasure of a
 // data subject's saga state. Sagas copy correlation/business data out of events into
 // their own plaintext state, which crypto-shredding the events does NOT reach. A store
-// must delete the subject's sagas explicitly. Stores MAY implement it;
-// mink.NewSagaSubjectEraser detects support and skips (rather than fails) when absent.
+// must delete the subject's sagas explicitly. This legacy operation requires
+// subject-keyed correlations. The built-in eraser uses SubjectSagaFootprintPurger.
 type SubjectSagaPurger interface {
 	// DeleteSagasBySubject removes saga states whose CorrelationID equals subjectID and
 	// returns the count removed.
@@ -894,8 +908,8 @@ type SubjectSagaPurger interface {
 // (crypto-shredding reaches it), but a route Transform that emits a decrypted/reshaped
 // payload leaves an independent plaintext copy — and dead-lettered rows persist. This
 // deletes the subject's rows keyed on the producing aggregate's id (AggregateID).
-// Stores MAY implement it;
-// mink.NewOutboxSubjectEraser detects support and skips (rather than fails) when absent.
+// This legacy operation requires subject-keyed rows. The built-in eraser
+// uses SubjectOutboxFootprintPurger.
 type SubjectOutboxPurger interface {
 	// DeleteOutboxBySubject removes outbox messages whose AggregateID equals subjectID
 	// and returns the count removed.
@@ -905,8 +919,8 @@ type SubjectOutboxPurger interface {
 // SubjectIdempotencyPurger is an OPTIONAL IdempotencyStore extension supporting GDPR
 // erasure of a data subject's idempotency records. Records are keyed by a command hash
 // and are TTL-bounded, but the optional Response payload can hold PII. This deletes the
-// subject's records by AggregateID. Stores MAY implement it; mink.NewIdempotencySubjectEraser
-// detects support and skips (rather than fails) when absent.
+// subject's records by AggregateID. This legacy operation requires subject-keyed
+// rows. The built-in eraser uses SubjectIdempotencyFootprintPurger.
 type SubjectIdempotencyPurger interface {
 	// DeleteIdempotencyBySubject removes idempotency records whose AggregateID equals
 	// subjectID and returns the count removed.
@@ -915,36 +929,11 @@ type SubjectIdempotencyPurger interface {
 
 // Footprint-aware subject purgers and counters.
 //
-// The id-equality purgers above (SubjectSagaPurger, SubjectOutboxPurger,
-// SubjectIdempotencyPurger, SubjectAuditPurger) match a single column against the
-// bare subject id. That is correct only when an application keys its rows by the
-// subject id itself. The library-produced rows are NOT keyed that way: the outbox's
-// AggregateID column holds the producing STREAM id (e.g. "User-u1", never "u1"), the
-// idempotency and audit AggregateID columns hold the aggregate/stream id the command
-// targeted, and a saga's CorrelationID is whatever the saga's correlation function
-// derived. A purge keyed on the bare subject id therefore silently misses every one
-// of those rows.
-//
-// The footprint-aware interfaces below take an id set derived from the subject's
-// RESOLVED footprint — the streams a SubjectResolver found for the subject — so the
-// purge reaches the rows the library actually wrote. The id set mink.DataEraser
-// (through the built-in mink.New*SubjectEraser erasers) passes to every method below
-// is exactly:
-//   - the subject id itself, so rows an application keyed by the bare subject id are
-//     still reached;
-//   - every EXCLUSIVE footprint stream id — a stream whose subject-tagged events all
-//     belong to this subject. A stream the subject SHARES with other subjects (one
-//     that also carries another subject's tags) is skipped: its rows are neither
-//     purged nor counted, because they may belong to someone else;
-//   - the aggregate id derived from each exclusive stream (the text after the FIRST
-//     '-' of a "Type-id" stream id, e.g. "User-u1" → "u1") ONLY when the eraser is
-//     configured with mink.WithDerivedAggregateIDs; by default no derived ids are
-//     passed, because an aggregate id is not necessarily unique across aggregate
-//     types.
-//
-// For the saga purger/counter the same id set is passed as the candidate correlation
-// ids. The matching counters receive the identical set during verification, so
-// mink.DataEraser.Verify proves nothing attributable to that set remains.
+// Built-in erasers select resources by exclusive stream IDs from the subject's
+// resolved footprint. With mink.WithDerivedAggregateIDs they can also use the
+// raw aggregate IDs after the first dash for audit, saga and idempotency stores.
+// This requires globally unique IDs. A subject ID is used separately as an
+// audit actor. It never grants ownership of a resource with a matching ID.
 //
 // Common contract for every method taking an id slice:
 //   - an empty (or all-empty-string) slice returns (0, nil) WITHOUT touching the
@@ -958,11 +947,7 @@ type SubjectIdempotencyPurger interface {
 
 // SubjectOutboxFootprintPurger is an OPTIONAL OutboxStore extension that deletes
 // outbox messages whose AggregateID is any of aggregateIDs. The outbox's AggregateID
-// column holds the producing STREAM id (the stream the event was appended to), so the
-// mink eraser passes the footprint id set described above (the subject id plus the
-// subject's EXCLUSIVE footprint streams; derived aggregate ids only with
-// mink.WithDerivedAggregateIDs) here — the bare subject id alone, as used by
-// SubjectOutboxPurger, never matches a library-produced row.
+// column holds the producing stream ID, so the eraser passes exclusive stream IDs only.
 type SubjectOutboxFootprintPurger interface {
 	// DeleteOutboxByAggregateIDs removes outbox messages whose AggregateID equals any
 	// of aggregateIDs (exact match, de-duplicated) and returns the count removed. An
@@ -971,12 +956,8 @@ type SubjectOutboxFootprintPurger interface {
 }
 
 // SubjectAuditFootprintPurger is an OPTIONAL AuditStore extension that deletes audit
-// entries whose AggregateID is any of aggregateIDs. The audit AggregateID is the
-// aggregate/stream id the audited command targeted (a STREAM id such as "User-u1"),
-// so the mink eraser passes the footprint id set described above (subject id plus
-// EXCLUSIVE footprint streams; derived aggregate ids only with
-// mink.WithDerivedAggregateIDs) here; it uses SubjectAuditPurger separately for rows
-// whose Actor is the subject itself.
+// entries whose AggregateID is any of aggregateIDs. The eraser separately
+// uses SubjectAuditActorPurger for actions performed by the subject.
 type SubjectAuditFootprintPurger interface {
 	// DeleteAuditByAggregateIDs removes audit entries whose AggregateID equals any of
 	// aggregateIDs (exact match, de-duplicated) and returns the count removed. An
@@ -985,11 +966,7 @@ type SubjectAuditFootprintPurger interface {
 }
 
 // SubjectIdempotencyFootprintPurger is an OPTIONAL IdempotencyStore extension that
-// deletes idempotency records whose AggregateID is any of aggregateIDs. The record's
-// AggregateID is the aggregate/stream id the command affected (a STREAM id), so the
-// mink eraser passes the footprint id set described above (subject id plus EXCLUSIVE
-// footprint streams; derived aggregate ids only with mink.WithDerivedAggregateIDs)
-// here.
+// deletes idempotency records whose AggregateID is any of aggregateIDs.
 type SubjectIdempotencyFootprintPurger interface {
 	// DeleteIdempotencyByAggregateIDs removes idempotency records whose AggregateID
 	// equals any of aggregateIDs (exact match, de-duplicated) and returns the count
@@ -1000,9 +977,7 @@ type SubjectIdempotencyFootprintPurger interface {
 // SubjectSagaFootprintPurger is an OPTIONAL SagaStore extension that deletes saga
 // states whose CorrelationID is any of correlationIDs. A saga's correlation id is
 // derived by the saga's correlation function — frequently the subject's stream or
-// aggregate id rather than the bare subject id — so the mink eraser passes the
-// footprint id set described above as the candidate correlation ids: the subject id,
-// the subject's EXCLUSIVE footprint streams and, only with
+// aggregate id. The mink eraser passes exclusive footprint streams and, only with
 // mink.WithDerivedAggregateIDs, their derived aggregate ids. Shared streams are never
 // passed.
 type SubjectSagaFootprintPurger interface {
