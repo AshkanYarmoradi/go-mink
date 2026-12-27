@@ -17,7 +17,7 @@ type clockValue struct {
 
 // TransactionTime returns a timestamptz expression fixed at transaction start.
 // It can be used in Where, InsertPlan rows and ClaimRows, UpdateKey and
-// UpdateJoined assignments.
+// UpdateJoined assignments, and repository predicate updates.
 func TransactionTime() clockValue { return clockValue{} }
 
 // WallTime reads the PostgreSQL wall clock at evaluation time. Separate
