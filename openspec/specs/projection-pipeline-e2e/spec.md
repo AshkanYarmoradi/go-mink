@@ -1,7 +1,8 @@
 # projection-pipeline-e2e Specification
 
 ## Purpose
-TBD - created by archiving change end-to-end-test-coverage. Update Purpose after archive.
+Follow a command through persistence and explicitly configured delivery to its resulting read model.
+
 ## Requirements
 ### Requirement: Command-to-read-model pipeline is verified end-to-end on PostgreSQL
 There SHALL be an end-to-end test that dispatches a command through the `CommandBus` (with the real middleware pipeline — validation, idempotency, correlation) to a handler that persists events to a PostgreSQL store, drives the `ProjectionEngine` (async and live) off a real PostgreSQL subscription, and asserts the read model is updated and the projection checkpoint advances. This closes the gap where the live/async engine has PG coverage only for *rebuild*.

@@ -30,22 +30,6 @@ func (tr *TxRepository[T]) UpdateIf(ctx context.Context, id string, guards []min
 	return tr.repo.updateIfWithExecutor(ctx, tr.tx, id, guards, changes)
 }
 
-func (r *PostgresRepository[T]) mutationKey() (string, error) {
-	if len(r.columns) == 0 {
-		return "", fmt.Errorf("%w: a read-model write requires a key column", mink.ErrInvalidQuery)
-	}
-	// PostgreSQL truncates long identifiers, which could alias another field.
-	for i, column := range r.columns {
-		if i != r.idIndex && r.tableSchema.Columns[i].PrimaryKey {
-			return "", fmt.Errorf("%w: a read-model write requires a single key", mink.ErrInvalidQuery)
-		}
-		if len(column) > 63 {
-			return "", fmt.Errorf("%w: column %q exceeds 63 bytes", mink.ErrInvalidQuery, column)
-		}
-	}
-	return r.columns[r.idIndex], nil
-}
-
 func (r *PostgresRepository[T]) updateIfWithExecutor(ctx context.Context, exec dbExecutor, id string, guards []mink.Filter, changes []mink.Assignment) (bool, error) {
 	guard, err := mink.UpdateIfPredicate(guards)
 	if err != nil {
@@ -87,7 +71,7 @@ func (tr *TxRepository[T]) UpdateMany(ctx context.Context, guard mink.Predicate,
 
 // ValidateUpdate checks a predicate and its assignments without executing SQL.
 func (r *PostgresRepository[T]) ValidateUpdate(guard mink.Predicate, changes ...mink.Assignment) error {
-	key, err := r.mutationKey()
+	key, err := r.singleKey()
 	if err != nil {
 		return err
 	}
@@ -104,7 +88,7 @@ func (tr *TxRepository[T]) ValidateUpdate(guard mink.Predicate, changes ...mink.
 }
 
 func (r *PostgresRepository[T]) buildUpdate(id *string, guard mink.Predicate, changes []mink.Assignment) (string, []any, error) {
-	key, err := r.mutationKey()
+	key, err := r.singleKey()
 	if err != nil {
 		return "", nil, err
 	}

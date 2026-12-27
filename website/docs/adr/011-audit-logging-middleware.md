@@ -29,9 +29,10 @@ mirroring the existing idempotency middleware and store pattern.
 
 Provide a first-class **audit logging middleware** plus an `AuditStore`:
 
-- `AuditMiddleware(AuditConfig)` writes one immutable `AuditEntry` per dispatched
-  command, capturing **both successes and failures**, with execution duration and
-  the actor/tenant/correlation/causation context.
+- `AuditMiddleware(AuditConfig)` attempts to write an entry after downstream
+  handling returns. It records successes and failures for commands reaching
+  that wrapper unless excluded. Recovery must run inside the audit wrapper
+  for a downstream panic to become a recordable failure.
 - `AuditStore` is an **append + query** interface (`Append`, `Find`, `Count`,
   `Cleanup`, `Initialize`, `Close`) with in-memory and PostgreSQL implementations,
   re-exported from the root `mink` package like idempotency.
@@ -41,18 +42,18 @@ Provide a first-class **audit logging middleware** plus an `AuditStore`:
 - Writes are **synchronous** and **fail-open by default** (a store outage never
   breaks command processing); `FailClosed` surfaces the write failure for flows
   where an un-recorded command is itself a violation.
-- **Zero overhead when unused** — the middleware is opt-in via `bus.Use(...)`.
+- Audit writes are separate from handler commits. Failure to record an entry cannot undo a completed command.
 
 ## Consequences
 
 ### Positive
-- Compliance-ready audit trail with no changes to aggregates or handlers.
+- Queryable command outcomes without changing aggregate behavior.
 - Queryable by actor, tenant, command type, aggregate, time range, and outcome.
 - Consistent with the idempotency feature (same store/middleware shape), so it is
   easy to learn, test (in-memory store), and operate (PostgreSQL store).
 
 ### Negative
-- Storage growth — every command writes a row; retention must be managed
+- Storage growth from recorded commands requires a retention policy
   (`Cleanup`) and indexes cost write throughput.
 - I/O on the hot path — a synchronous append adds latency per command.
 

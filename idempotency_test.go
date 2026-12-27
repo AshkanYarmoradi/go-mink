@@ -499,7 +499,7 @@ func TestIdempotencyMiddleware(t *testing.T) {
 		assert.Len(t, store.records, 0)
 	})
 
-	t.Run("does not store error result when StoreErrors true but no cmdErr", func(t *testing.T) {
+	t.Run("stores embedded error result when StoreErrors true", func(t *testing.T) {
 		store := newMockIdempotencyStore()
 		config := DefaultIdempotencyConfig(store)
 		config.StoreErrors = true
@@ -513,8 +513,8 @@ func TestIdempotencyMiddleware(t *testing.T) {
 		cmd := idempotencyTestCommand{Value: "test"}
 		_, _ = mw(handler)(context.Background(), cmd)
 
-		// Should NOT store because !result.IsSuccess() && cmdErr == nil
-		assert.Len(t, store.records, 0)
+		require.Len(t, store.records, 1)
+		assert.Equal(t, "result error", store.records[GetIdempotencyKey(cmd)].Error)
 	})
 
 	t.Run("uses custom key generator", func(t *testing.T) {

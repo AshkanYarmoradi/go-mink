@@ -1,7 +1,8 @@
 # event-store Specification
 
 ## Purpose
-TBD - created by archiving change fix-review-correctness-bugs. Update Purpose after archive.
+Preserve stored history across calls even when the caller reuses the event payload or metadata.
+
 ## Requirements
 ### Requirement: In-memory append does not alias caller buffers
 The in-memory adapter SHALL deep-copy an event's `Data` bytes and `Metadata.Custom` map

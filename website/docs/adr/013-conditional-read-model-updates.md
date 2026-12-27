@@ -56,13 +56,28 @@ operand explicitly or reject it before executing a write. Run
 capabilities use separate interfaces so an adapter can advertise only the
 guarantees it implements.
 
+## Implementation and adapter checks
+
+The bundled memory repository and both PostgreSQL repository forms
+implement conditional updates. The four reusable suites above exercise
+patches and insert-if-absent. They do not prove general query parity,
+lease contention, composite upserts or transaction behavior. Add
+independent-session tests for each guarantee the new backend advertises.
+
+For a new engine, verify the difference between a guard match and a
+changed value. A same-value write that matched the guard must still
+succeed. MySQL reports changed rows by default, so an implementation
+needs a reliable matched-row count. [MySQL 8.4 UPDATE](https://dev.mysql.com/doc/refman/8.4/en/update.html)
+
+MongoDB can apply a guarded write atomically to one document. An adapter
+offering `BulkUpdater` must also prove rollback across the complete
+matching set. A plain multi-document update cannot provide that
+guarantee. [MongoDB atomicity and transactions](https://www.mongodb.com/docs/manual/core/write-operations-atomicity/)
+
 ## Follow-on work
 
-- **Additional storage engines.** Run the same write contract before advertising
-  another engine. Evaluate MySQL/InnoDB for multi-worker workloads and SQLite
-  for embedded use with a single writer. Event-store adapters also need tests
-  for expected-version appends, ordered replay, checkpoints and rollback.
-- **Read queries.** Consider grouped predicates, streaming, stable cursor pagination,
-  typed aggregates and event-history filters separately as callers need them.
-  Catalogs, backups and application-specific migrations and business rules
-  stay with their existing owners.
+The PostgreSQL package now provides [relational queries](../guide/relational-queries.md),
+[streaming reads](../guide/transactional-reads.md) and
+[aggregate writes](../guide/aggregate-writes.md). Those operations remain
+separate from the conditional update interface. Generalize them only with
+a second implementation and shared tests for the same semantics.

@@ -33,37 +33,39 @@ Events in Event Store
 
 | Type | Consistency | Performance | Use Case |
 |------|------------|-------------|----------|
-| **Inline** | Strong | Lower throughput | Counters, caches |
+| **Inline** | Explicit synchronous call | Adds caller latency | Counters, caches |
 | **Async** | Eventual | High throughput | Read databases |
-| **Live** | Real-time | Non-blocking | Notifications |
+| **Live** | Transient | Best effort | Notifications |
 
 ---
 
 ## Inline Projections
 
-Run synchronously during event append:
+The caller invokes `engine.ProcessInlineProjections(ctx, storedEvents)` explicitly. An append does not invoke projections or share a transaction with this call. Handle projection errors separately. This illustrative in-memory counter assumes each event is supplied once.
 
 ```go
 type OrderCountProjection struct {
     mink.ProjectionBase
-    count int64
+    count atomic.Int64 // sync/atomic
 }
 
 func (p *OrderCountProjection) Apply(ctx context.Context, event mink.StoredEvent) error {
     if event.Type == "OrderCreated" {
-        p.count++
+        p.count.Add(1)
     }
     return nil
 }
 
-engine.RegisterInline(NewOrderCountProjection())
+func NewOrderCountProjection() *OrderCountProjection {
+    return &OrderCountProjection{ProjectionBase: mink.NewProjectionBase("OrderCount", "OrderCreated")}
+}
 ```
 
 ---
 
 ## Async Projections
 
-Run in background workers with batching:
+Background workers read stored events in batches. This example assumes plain JSON, PostgreSQL and a unique `order_id`.
 
 ```go
 type OrderListProjection struct {
@@ -75,23 +77,31 @@ func (p *OrderListProjection) Apply(ctx context.Context, event mink.StoredEvent)
     switch event.Type {
     case "OrderCreated":
         var data OrderCreated
-        json.Unmarshal(event.Data, &data)
-        p.db.Exec(`INSERT INTO order_list ...`, data.OrderID, data.CustomerID)
+        if err := json.Unmarshal(event.Data, &data); err != nil {
+            return err
+        }
+        _, err := p.db.ExecContext(ctx, `INSERT INTO order_list (order_id, customer_id)
+            VALUES ($1, $2) ON CONFLICT (order_id) DO NOTHING`, data.OrderID, data.CustomerID)
+        return err
     }
     return nil
 }
 
-engine.RegisterAsync(projection, mink.AsyncOptions{
-    BatchSize:    100,
-    PollInterval: 100 * time.Millisecond,
-})
+func (p *OrderListProjection) ApplyBatch(ctx context.Context, events []mink.StoredEvent) error {
+    for _, event := range events {
+        if err := p.Apply(ctx, event); err != nil {
+            return err
+        }
+    }
+    return nil
+}
 ```
 
 ---
 
 ## Live Projections
 
-Real-time for transient use cases:
+Call `engine.NotifyLiveProjections(ctx, storedEvents)` for transient updates. This example drops a notification if the subscriber is busy.
 
 ```go
 type OrderNotificationProjection struct {
@@ -100,7 +110,10 @@ type OrderNotificationProjection struct {
 }
 
 func (p *OrderNotificationProjection) OnEvent(ctx context.Context, event mink.StoredEvent) {
-    p.broadcast <- OrderUpdate{OrderID: extractID(event.StreamID)}
+    select {
+    case p.broadcast <- OrderUpdate{OrderID: extractID(event.StreamID)}:
+    default:
+    }
 }
 
 func (p *OrderNotificationProjection) IsTransient() bool {
@@ -117,11 +130,26 @@ engine := mink.NewProjectionEngine(store,
     mink.WithCheckpointStore(checkpointStore),
 )
 
-engine.RegisterInline(counterProjection)
-engine.RegisterAsync(readModelProjection, asyncOptions)
-engine.RegisterLive(notificationProjection)
+orders := &OrderListProjection{
+    ProjectionBase: mink.NewProjectionBase("OrderList", "OrderCreated"),
+    db: db,
+}
+if err := engine.RegisterInline(NewOrderCountProjection()); err != nil {
+    return err
+}
+if err := engine.RegisterAsync(orders, mink.AsyncOptions{
+    BatchSize:    100,
+    PollInterval: 100 * time.Millisecond,
+}); err != nil {
+    return err
+}
+if err := engine.RegisterLive(notificationProjection); err != nil {
+    return err
+}
 
-engine.Start(ctx)
+if err := engine.Start(ctx); err != nil {
+    return err
+}
 defer engine.Stop(ctx)
 ```
 
@@ -153,9 +181,17 @@ default:
 ### 3. Monitor Lag
 
 ```go
-status := engine.GetStatus("OrderList")
-if status.Lag > 10000 {
-    alerting.Warn("Projection lag: %d", status.Lag)
+status, err := engine.GetStatus("OrderList")
+if err != nil {
+    return err
+}
+head, err := store.GetLastPosition(ctx)
+if err != nil {
+    return err
+}
+// Positions can have gaps. This distance is not an event count.
+if head > status.LastPosition && head-status.LastPosition > 10000 {
+    alerting.Warn("Projection position gap: %d", head-status.LastPosition)
 }
 ```
 

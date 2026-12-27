@@ -27,6 +27,8 @@ No database required — it uses the in-memory adapter.
 - Axes **AND-compose**; a multi-valued axis (e.g. several `EventTypes`) is an OR set.
 - An **empty** `FeedFilter` is identical to `LoadEventsFromPosition`.
 
-Results keep the ordering, `limit`, exclusivity, and gapless safe-watermark
-guarantees of the unfiltered read. Only the in-memory and PostgreSQL adapters
-implement it; another adapter returns `ErrFilteredFeedNotSupported`.
+Results use ascending positions, an exclusive cursor and a limit after filtering.
+A PostgreSQL page may stop before a gap while earlier writers finish.
+Resume from the last delivered position. For a complete governance scan
+use the inventory API. See [the adapter guide](../../website/docs/core/event-store.md).
+A backend without `adapters.FilteredFeedAdapter` returns `ErrFilteredFeedNotSupported`.

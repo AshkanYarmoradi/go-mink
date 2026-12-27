@@ -138,7 +138,7 @@ func TestSagaManager_SharedCorrelationID_UnscopedStore_ReturnsTypeMismatch(t *te
 	assert.Greater(t, a.Version, aVersion)
 }
 
-func TestSagaManager_SharedCorrelationID_UnscopedStore_EventLoopLogsAndContinues(t *testing.T) {
+func TestSagaManager_SharedCorrelationID_UnscopedStore_ReportsMismatch(t *testing.T) {
 	ctx := context.Background()
 	store := &unscopedSagaStore{SagaStore: memory.NewSagaStore()}
 	logger := &sagaTestLogger{}
@@ -146,9 +146,8 @@ func TestSagaManager_SharedCorrelationID_UnscopedStore_EventLoopLogsAndContinues
 	m.logger = logger
 
 	require.NoError(t, m.ProcessEvent(ctx, retryEvent("e1", "order-1", "EvA", 1)))
-	// The event loop swallows per-saga-type errors (it must keep processing), but the
-	// mismatch is logged — it is never a silent skip and never a silent overwrite.
-	require.NoError(t, m.ProcessEvent(ctx, retryEvent("e2", "order-1", "EvB", 2)))
+	// Report the lookup failure so the caller can retry without losing the event.
+	require.ErrorIs(t, m.ProcessEvent(ctx, retryEvent("e2", "order-1", "EvB", 2)), ErrSagaTypeMismatch)
 
 	logger.mu.Lock()
 	defer logger.mu.Unlock()

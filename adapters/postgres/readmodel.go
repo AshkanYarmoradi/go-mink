@@ -98,7 +98,7 @@ type PostgresRepository[T any] struct {
 	config      readModelConfig
 	tableSchema *TableSchema
 	columns     []string
-	idIndex     int
+	idIndex     int // -1 unless exactly one mapped key can address a row
 	// scanKinds and columnField are parallel to columns and precomputed once at
 	// construction (see buildScanPlan), so the per-row scan path does no field
 	// enumeration or column-name mapping — only indexed lookups.
@@ -162,6 +162,9 @@ func scalarKindForType(t reflect.Type) scalarScanKind {
 
 // NewPostgresRepository creates a new PostgreSQL-backed repository for read models.
 // The type T should be a struct with mink tags for column mapping.
+// Operations addressed by ID require one pk field, or, when no pk is
+// tagged, the configured ID field (default ID). The database must enforce
+// uniqueness. Use explicit conflict targets for composite keys.
 //
 // Supported struct tags:
 //   - `mink:"column_name"` - Column name (default: snake_case of field name)
@@ -257,13 +260,18 @@ func NewPostgresRepositoryContext[T any](ctx context.Context, db *sql.DB, opts .
 	}
 	repo.tableSchema = schema
 
-	// Build column list
+	// Scalar operations must never infer an ID from column order.
 	repo.columns = make([]string, len(schema.Columns))
+	var keyCount int
 	for i, col := range schema.Columns {
 		repo.columns[i] = col.Name
 		if col.PrimaryKey {
+			keyCount++
 			repo.idIndex = i
 		}
+	}
+	if keyCount != 1 {
+		repo.idIndex = -1
 	}
 
 	// Precompute the per-column read plan (field mapping + NULL-coalescing
@@ -341,17 +349,27 @@ func (r *PostgresRepository[T]) buildTableSchema() (*TableSchema, error) {
 	}
 
 	// Apply fallback PK logic AFTER processing all fields
-	if !hasPK {
-		if idFieldIdx >= 0 {
-			// Use the ID field as PK
-			schema.Columns[idFieldIdx].PrimaryKey = true
-		} else if len(schema.Columns) > 0 {
-			// Use first column as PK
-			schema.Columns[0].PrimaryKey = true
-		}
+	if !hasPK && idFieldIdx >= 0 {
+		schema.Columns[idFieldIdx].PrimaryKey = true
 	}
 
 	return schema, nil
+}
+
+// singleKey rejects partial keys before any query, including the initial
+// read in Update. A model without a key may still be used for projections
+// and explicit conflict targets on an externally managed table.
+func (r *PostgresRepository[T]) singleKey() (string, error) {
+	if r.idIndex < 0 {
+		return "", fmt.Errorf("%w: expected one read-model key, declare pk or configure WithIDField", mink.ErrInvalidQuery)
+	}
+	for i, column := range r.columns {
+		// Duplicate names leave one entry unmapped in the scan plan.
+		if !catalogName(column) || r.columnField[i] < 0 {
+			return "", fmt.Errorf("%w: invalid or duplicate column %q", mink.ErrInvalidQuery, column)
+		}
+	}
+	return r.columns[r.idIndex], nil
 }
 
 // parseFieldTag parses struct field tags and returns column configuration.
@@ -397,66 +415,51 @@ func parseFieldTag(field reflect.StructField) (ColumnType, bool) {
 	return col, false
 }
 
-// Migrate creates or updates the table schema.
+// Migrate creates a table or adds missing non-key columns and indexes.
+// A required column on a populated table needs a declared default or an
+// explicit backfill. Existing columns and constraints are not rewritten.
 func (r *PostgresRepository[T]) Migrate(ctx context.Context) error {
-	// Create schema if not exists
+	// Use the very same definitions for fresh tables and added columns.
+	columns := make([]string, len(r.tableSchema.Columns), len(r.tableSchema.Columns)+1)
+	var keys []string
+	for i, col := range r.tableSchema.Columns {
+		if err := validateSQLLiteral(col.SQLType, "type"); err != nil {
+			return err
+		}
+		def := quoteIdentifier(col.Name) + " " + col.SQLType
+		if col.PrimaryKey {
+			keys = append(keys, col.Name)
+		} else if !col.Nullable {
+			def += " NOT NULL"
+		}
+		if col.Unique && !col.PrimaryKey {
+			def += " UNIQUE"
+		}
+		if col.Default != "" {
+			if err := validateSQLLiteral(col.Default, "default"); err != nil {
+				return err
+			}
+			def += " DEFAULT " + col.Default
+		}
+		columns[i] = def
+	}
+	if len(keys) == 0 {
+		return fmt.Errorf("%w: migration requires a primary key, declare pk or configure WithIDField", mink.ErrInvalidQuery)
+	}
+	columns = append(columns, "PRIMARY KEY ("+quotedColumns(keys)+")")
+
 	schemaQ := quoteIdentifier(r.config.schema)
 	_, err := r.db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+schemaQ)
 	if err != nil {
 		return fmt.Errorf("failed to create schema: %w", err)
 	}
 
-	// Build CREATE TABLE statement
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-
-	var columns []string
-	var pkColumn string
-	for _, col := range r.tableSchema.Columns {
-		// Validate SQL type if custom
-		if col.SQLType != "" {
-			if err := validateSQLLiteral(col.SQLType, "type"); err != nil {
-				return err
-			}
-		}
-
-		colDef := fmt.Sprintf("%s %s", quoteIdentifier(col.Name), col.SQLType)
-
-		if col.PrimaryKey {
-			pkColumn = col.Name
-			colDef += " PRIMARY KEY"
-		} else if !col.Nullable {
-			colDef += " NOT NULL"
-		}
-
-		if col.Unique && !col.PrimaryKey {
-			colDef += " UNIQUE"
-		}
-
-		if col.Default != "" {
-			// Validate default value to prevent SQL injection in DDL
-			if err := validateSQLLiteral(col.Default, "default"); err != nil {
-				return err
-			}
-			colDef += " DEFAULT " + col.Default
-		}
-
-		columns = append(columns, colDef)
-	}
-
-	createSQL := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (%s)`,
-		tableQ,
-		strings.Join(columns, ", "),
-	)
-
-	_, err = r.db.ExecContext(ctx, createSQL)
-	if err != nil {
+	createSQL := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (%s)`, tableQ, strings.Join(columns, ", "))
+	if _, err := r.db.ExecContext(ctx, createSQL); err != nil {
 		return fmt.Errorf("failed to create table: %w", err)
 	}
-
-	// Handle schema evolution - add missing columns BEFORE creating indexes
-	// This ensures all indexed columns exist
-	err = r.migrateColumns(ctx, pkColumn)
-	if err != nil {
+	if err := r.migrateColumns(ctx, columns); err != nil {
 		return fmt.Errorf("failed to migrate columns: %w", err)
 	}
 
@@ -499,7 +502,7 @@ func (r *PostgresRepository[T]) Migrate(ctx context.Context) error {
 }
 
 // migrateColumns adds any missing columns to an existing table.
-func (r *PostgresRepository[T]) migrateColumns(ctx context.Context, pkColumn string) error {
+func (r *PostgresRepository[T]) migrateColumns(ctx context.Context, definitions []string) error {
 	// Get existing columns
 	existingCols := make(map[string]bool)
 	rows, err := r.db.QueryContext(ctx, `
@@ -524,47 +527,23 @@ func (r *PostgresRepository[T]) migrateColumns(ctx context.Context, pkColumn str
 		return err
 	}
 
-	// Add missing columns
-	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	for _, col := range r.tableSchema.Columns {
+	// Group additions so a missing backfill cannot leave a partial upgrade.
+	var additions []string
+	for i, col := range r.tableSchema.Columns {
 		if existingCols[col.Name] {
 			continue
 		}
 		if col.PrimaryKey {
-			// Can't add PK column to existing table easily
-			continue
+			return fmt.Errorf("%w: missing primary key column %q requires an explicit migration", mink.ErrInvalidQuery, col.Name)
 		}
-
-		// Validate SQL type if custom
-		if col.SQLType != "" {
-			if err := validateSQLLiteral(col.SQLType, "type"); err != nil {
-				return err
-			}
-		}
-
-		colDef := fmt.Sprintf("%s %s", quoteIdentifier(col.Name), col.SQLType)
-		if col.Default != "" {
-			// Validate default value to prevent SQL injection
-			if err := validateSQLLiteral(col.Default, "default"); err != nil {
-				return err
-			}
-			colDef += " DEFAULT " + col.Default
-		}
-		if !col.Nullable && col.Default == "" {
-			// For NOT NULL without default, use appropriate default
-			colDef += " DEFAULT " + defaultForType(col.SQLType)
-		}
-
-		alterSQL := fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s`,
-			tableQ, colDef)
-
-		_, err := r.db.ExecContext(ctx, alterSQL)
-		if err != nil {
-			return fmt.Errorf("failed to add column %s: %w", col.Name, err)
-		}
+		additions = append(additions, "ADD COLUMN IF NOT EXISTS "+definitions[i])
 	}
-
-	return nil
+	if len(additions) == 0 {
+		return nil
+	}
+	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
+	_, err = r.db.ExecContext(ctx, "ALTER TABLE "+tableQ+" "+strings.Join(additions, ", "))
+	return err
 }
 
 // Get retrieves a read model by ID.
@@ -1364,33 +1343,16 @@ func isAlphanumeric(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-// defaultForType returns a default value for a SQL type.
-func defaultForType(sqlType string) string {
-	switch strings.ToUpper(sqlType) {
-	case "TEXT", "VARCHAR":
-		return "''"
-	case "INTEGER", "BIGINT", "SMALLINT", "REAL", "DOUBLE PRECISION":
-		return "0"
-	case "BOOLEAN":
-		return "false"
-	case "TIMESTAMPTZ", "TIMESTAMP":
-		return "NOW()"
-	case "JSONB", "JSON":
-		return "'{}'"
-	case "BYTEA":
-		return "'\\x'::bytea"
-	default:
-		return "''"
-	}
-}
-
 // Internal helper methods for database operations.
 // These methods accept a dbExecutor interface to support both *sql.DB and *sql.Tx.
 
 // getWithExecutor retrieves a read model by ID using the provided executor.
 func (r *PostgresRepository[T]) getWithExecutor(ctx context.Context, exec dbExecutor, id string) (*T, error) {
+	pkCol, err := r.singleKey()
+	if err != nil {
+		return nil, err
+	}
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	pkCol := r.columns[r.idIndex]
 
 	selectCols := make([]string, len(r.columns))
 	for i, col := range r.columns {
@@ -1512,8 +1474,11 @@ func (r *PostgresRepository[T]) updateWithExecutor(ctx context.Context, exec dbE
 
 // upsertWithExecutor creates or updates a read model using the provided executor.
 func (r *PostgresRepository[T]) upsertWithExecutor(ctx context.Context, exec dbExecutor, model *T) error {
+	pkCol, err := r.singleKey()
+	if err != nil {
+		return err
+	}
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	pkCol := r.columns[r.idIndex]
 
 	cols := make([]string, len(r.columns))
 	placeholders := make([]string, len(r.columns))
@@ -1537,7 +1502,7 @@ func (r *PostgresRepository[T]) upsertWithExecutor(ctx context.Context, exec dbE
 		strings.Join(updateClauses, ", "),
 	)
 
-	_, err := exec.ExecContext(ctx, query, values...)
+	_, err = exec.ExecContext(ctx, query, values...)
 	if err != nil {
 		return fmt.Errorf("mink/postgres/readmodel: upsert failed: %w", err)
 	}
@@ -1547,8 +1512,11 @@ func (r *PostgresRepository[T]) upsertWithExecutor(ctx context.Context, exec dbE
 
 // deleteWithExecutor removes a read model by ID using the provided executor.
 func (r *PostgresRepository[T]) deleteWithExecutor(ctx context.Context, exec dbExecutor, id string) error {
+	pkCol, err := r.singleKey()
+	if err != nil {
+		return err
+	}
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	pkCol := r.columns[r.idIndex]
 
 	query := fmt.Sprintf(`DELETE FROM %s WHERE %s = $1`,
 		tableQ,
@@ -1574,8 +1542,11 @@ func (r *PostgresRepository[T]) getManyWithExecutor(ctx context.Context, exec db
 		return []*T{}, nil
 	}
 
+	pkCol, err := r.singleKey()
+	if err != nil {
+		return nil, err
+	}
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	pkCol := r.columns[r.idIndex]
 
 	selectCols := make([]string, len(r.columns))
 	for i, col := range r.columns {
@@ -1688,8 +1659,11 @@ func (r *PostgresRepository[T]) clearWithExecutor(ctx context.Context, exec dbEx
 
 // existsWithExecutor checks if a read model with the given ID exists using the provided executor.
 func (r *PostgresRepository[T]) existsWithExecutor(ctx context.Context, exec dbExecutor, id string) (bool, error) {
+	pkCol, err := r.singleKey()
+	if err != nil {
+		return false, err
+	}
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	pkCol := r.columns[r.idIndex]
 
 	var exists bool
 	query := fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM %s WHERE %s = $1)`,
@@ -1697,7 +1671,7 @@ func (r *PostgresRepository[T]) existsWithExecutor(ctx context.Context, exec dbE
 		quoteIdentifier(pkCol),
 	)
 
-	err := exec.QueryRowContext(ctx, query, id).Scan(&exists)
+	err = exec.QueryRowContext(ctx, query, id).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("mink/postgres/readmodel: exists check failed: %w", err)
 	}

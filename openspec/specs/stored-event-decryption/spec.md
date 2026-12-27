@@ -1,7 +1,8 @@
 # stored-event-decryption Specification
 
 ## Purpose
-TBD - created by archiving change transparent-projection-decryption. Update Purpose after archive.
+Allow callers processing serialized records to use the event store's configured field decryption.
+
 ## Requirements
 ### Requirement: Exported StoredEvent decryption primitive
 The event store SHALL expose `DecryptStoredEvent(ctx context.Context, stored

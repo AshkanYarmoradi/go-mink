@@ -5,7 +5,7 @@ sidebar_position: 9
 
 # Testing
 
-<span class="badge badge--success">v1.0.0</span>
+
 
 ---
 
@@ -45,7 +45,10 @@ Mink includes a comprehensive suite of testing utilities:
 | `testing/assertions` | Event assertions and diffing |
 | `testing/projections` | Projection testing helpers |
 | `testing/sagas` | Saga testing fixtures |
-| `testing/containers` | PostgreSQL test containers |
+| `testing/adaptertest` | Shared stream behavior, error and concurrency contract |
+| `testing/readmodeltest` | Cross-backend read-model mutation suites |
+| `testing/benchmarks` | Comparable operation and scale workloads |
+| `testing/containers` | Connect to running PostgreSQL and Kafka services |
 | `testing/testutil` | Mock adapters and helpers |
 
 ---
@@ -291,9 +294,11 @@ The `testing/projections` package provides fixtures for testing projections.
 import "go-mink.dev/testing/projections"
 
 func TestOrderSummaryProjection(t *testing.T) {
-    projection := &OrderSummaryProjection{repo: mink.NewInMemoryRepository[OrderSummary](nil)}
+    repo := mink.NewInMemoryRepository(func(row *OrderSummary) string { return row.ID })
+    projection := &OrderSummaryProjection{repo: repo}
 
     projections.TestProjection[OrderSummary](t, projection).
+        WithRepository(repo).
         GivenEvents(
             mink.StoredEvent{
                 StreamID: "order-123",
@@ -319,9 +324,11 @@ func TestOrderSummaryProjection(t *testing.T) {
 
 ```go
 func TestProjectionWithDomainEvents(t *testing.T) {
-    projection := &OrderSummaryProjection{repo: mink.NewInMemoryRepository[OrderSummary](nil)}
+    repo := mink.NewInMemoryRepository(func(row *OrderSummary) string { return row.ID })
+    projection := &OrderSummaryProjection{repo: repo}
 
     projections.TestProjection[OrderSummary](t, projection).
+        WithRepository(repo).
         GivenDomainEvents("order-123",
             OrderCreated{OrderID: "order-123", CustomerID: "cust-456"},
             ItemAdded{OrderID: "order-123", SKU: "SKU-1", Quantity: 2, Price: 29.99},
@@ -334,15 +341,17 @@ func TestProjectionWithDomainEvents(t *testing.T) {
 
 ```go
 func TestReadModelAssertions(t *testing.T) {
-    projection := &OrderSummaryProjection{repo: mink.NewInMemoryRepository[OrderSummary](nil)}
+    repo := mink.NewInMemoryRepository(func(row *OrderSummary) string { return row.ID })
+    projection := &OrderSummaryProjection{repo: repo}
 
     fixture := projections.TestProjection[OrderSummary](t, projection).
+        WithRepository(repo).
         GivenDomainEvents("order-123",
             OrderCreated{OrderID: "order-123", CustomerID: "cust-456"},
         )
 
     // Assert existence
-    model := fixture.ThenReadModelExists("order-123")
+    fixture.ThenReadModelExists("order-123")
 
     // Assert non-existence
     fixture.ThenReadModelNotExists("order-456")
@@ -362,23 +371,21 @@ func TestReadModelAssertions(t *testing.T) {
 
 ```go
 func TestProjectionEngine(t *testing.T) {
-    fixture := projections.TestEngine(t).
-        RegisterInline(&OrderSummaryProjection{}).
-        Start()
+    projection := &testutil.MockProjection{ProjectionName: "OrderSummary"}
+    fixture := projections.TestEngine(t).RegisterInline(projection).Start()
     defer fixture.Stop()
 
-    fixture.
-        AppendEvents("order-123",
-            OrderCreated{OrderID: "order-123", CustomerID: "cust-456"},
-        ).
-        WaitForProjection("OrderSummary", 5*time.Second)
-
-    status, _ := fixture.Engine().GetStatus("OrderSummary")
-    assert.Equal(t, mink.ProjectionStateRunning, status.State)
+    fixture.AppendEvents("order-123", OrderCreated{OrderID: "order-123"})
+    events, err := fixture.Store().LoadEventsFromPosition(t.Context(), 0, 10)
+    require.NoError(t, err)
+    require.NoError(t, fixture.Engine().ProcessInlineProjections(t.Context(), events))
+    require.Len(t, projection.Applied, 1)
 }
 ```
 
----
+`AppendEvents` only persists. Invoke inline delivery explicitly and check the
+resulting state. A worker reporting zero lag alone does not demonstrate that
+the expected handler ran.
 
 ## Saga Testing
 
@@ -474,36 +481,15 @@ func TestSagaCompensation(t *testing.T) {
 
 ## Test Containers
 
-The `testing/containers` package provides PostgreSQL test containers for integration tests.
+The `testing/containers` package connects to services you provision.
+`StartPostgres` checks a local PostgreSQL instance and skips on a readiness
+timeout. `StartKafka` uses `TEST_KAFKA_BROKERS`. Neither starts Docker.
 
 ### Starting PostgreSQL
 
-```go
-import "go-mink.dev/testing/containers"
-
-func TestWithPostgres(t *testing.T) {
-    if testing.Short() {
-        t.Skip("Skipping integration test")
-    }
-
-    container := containers.StartPostgres(t,
-        containers.WithPostgresImage("postgres:19.0"),
-        containers.WithPostgresDatabase("test_db"),
-        containers.WithPostgresUser("test_user"),
-        containers.WithPostgresPassword("test_pass"),
-    )
-
-    // Get connection
-    db := container.MustDB(context.Background())
-    defer db.Close()
-
-    // Use with mink adapter
-    adapter := postgres.NewAdapter(db)
-    store := mink.New(adapter)
-
-    // Run tests...
-}
-```
+Start the disposable services with `make infra-up`. For a test with an
+isolated schema use `containers.NewIntegrationTest(t)`. For direct control,
+create and drop a schema with the same container handle.
 
 ### Test Isolation with Schemas
 
@@ -524,7 +510,7 @@ func TestWithIsolatedSchema(t *testing.T) {
     })
 
     // Point the adapter at the schema and initialize mink's tables in it
-    adapter, err := postgres.NewAdapterWithDB(db, postgres.WithSchema(schema))
+    adapter, err := postgres.NewAdapterWithBorrowedDB(db, postgres.WithSchema(schema))
     require.NoError(t, err)
     require.NoError(t, adapter.Initialize(ctx))
 
@@ -567,36 +553,23 @@ no ownership check, confers no ownership, and will drop `public` if asked.
 ```go
 func TestFullIntegration(t *testing.T) {
     it := containers.NewIntegrationTest(t)
-
-    // Store events
-    err := it.Store().Append(ctx, "order-123", []interface{}{
-        OrderCreated{OrderID: "order-123", CustomerID: "cust-456"},
-    })
+    adapter, err := postgres.NewAdapterWithBorrowedDB(it.DB(), postgres.WithSchema(it.Schema()))
     require.NoError(t, err)
-
-    // Load and verify
-    events, err := it.Store().Load(ctx, "order-123", 0)
-    require.NoError(t, err)
-    assert.Len(t, events, 1)
+    require.NoError(t, adapter.Initialize(it.Context()))
+    adaptertest.AssertEventStore(t, adapter)
 }
 ```
+
+The fixture drops its schema before closing its database handle. Avoid
+closing that shared handle early. Use `go-mink.dev/testing/adaptertest` for
+the [event store contract](/docs/guide/implementing-an-adapter).
 
 ### Full Stack Testing
 
-```go
-func TestFullStack(t *testing.T) {
-    fixture := containers.NewFullStackTest(t)
-
-    // Access components
-    store := fixture.Store()
-    bus := fixture.CommandBus()
-    engine := fixture.ProjectionEngine()
-
-    // Run full integration test...
-}
-```
-
----
+`NewFullStackTest` embeds the integration fixture. It does not construct an
+event store, command bus or projection engine. Compose them in application
+code and use `adapter.Initialize` for the runtime schema. Alternatively, `SetupMinkSchema` initializes the adapter tables and idempotency
+store in the isolated fixture schema.
 
 ## Mock Adapters
 
@@ -615,7 +588,7 @@ func TestWithMockAdapter(t *testing.T) {
     adapter.AppendErr = mink.ErrConcurrencyConflict
 
     // Test error handling
-    err := store.Append(ctx, "order-123", events)
+    err := store.Append(t.Context(), "order-123", []any{OrderCreated{OrderID: "order-123"}})
     assert.ErrorIs(t, err, mink.ErrConcurrencyConflict)
 }
 ```
@@ -624,20 +597,15 @@ func TestWithMockAdapter(t *testing.T) {
 
 ```go
 func TestWithMockProjection(t *testing.T) {
-    projection := testutil.NewMockProjection("TestProjection",
-        testutil.WithHandledEvents("OrderCreated", "ItemAdded"),
-    )
-
-    // Apply events
-    err := projection.Apply(ctx, storedEvent)
+    projection := &testutil.MockProjection{
+        ProjectionName: "TestProjection",
+        EventTypes: []string{"OrderCreated", "ItemAdded"},
+    }
+    err := projection.Apply(t.Context(), mink.StoredEvent{Type: "OrderCreated"})
     require.NoError(t, err)
-
-    // Check applied events
-    assert.Len(t, projection.AppliedEvents, 1)
+    assert.Len(t, projection.Applied, 1)
 }
 ```
-
----
 
 ## Running Tests
 
@@ -651,14 +619,11 @@ go test -short ./...
 ### All Tests with Infrastructure
 
 ```bash
-# Start PostgreSQL
-docker-compose -f docker-compose.test.yml up -d
-
-# Run all tests
-go test ./...
-
-# Or use make
+# Provision PostgreSQL and Kafka and supply the test environment.
 make test
+
+# For a specific adapter, point TEST_DATABASE_URL to a disposable database.
+go test -count=1 -v -run '^TestEventStoreContract$' ./adapters/postgres
 ```
 
 ### Tests with Coverage
@@ -672,11 +637,12 @@ go tool cover -html=coverage.out
 
 ### Environment Variables
 
-The test containers respect these environment variables:
+The PostgreSQL helper uses the following local settings. `TEST_DATABASE_URL`
+is a separate full connection string used by adapter and end-to-end tests.
+Configure both paths to refer to the intended disposable environment.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `POSTGRES_IMAGE` | `postgres:19.0` | Docker image |
 | `POSTGRES_DB` | `mink_test` | Database name |
 | `POSTGRES_USER` | `postgres` | Username |
 | `POSTGRES_PASSWORD` | `postgres` | Password |
@@ -686,31 +652,21 @@ The test containers respect these environment variables:
 
 ## CLI Testing
 
-The CLI tool (`cli/commands`) has comprehensive test coverage with **84.9% code coverage**.
-
 ### CLI Test Categories
 
-| Category | Count | Description |
-|----------|-------|-------------|
-| Unit Tests | ~200 | Core logic, helpers, validation, error paths |
-| Integration Tests | 67 | PostgreSQL operations via real database |
-| E2E Tests | 4 | Complete 20-step workflows |
+Run short tests for command parsing, output, config and path handling.
+The database-backed tests require a disposable instance and a configured
+`TEST_DATABASE_URL`. On platforms that prohibit symlinks, verify link cases
+on a separate runner with that capability.
 
 ### Running CLI Tests
 
 ```bash
-# Start PostgreSQL
-docker-compose -f docker-compose.test.yml up -d
-
-# Run all CLI tests
-cd cli/commands
-go test -tags=integration -cover -timeout 180s
-
-# Run E2E tests only
-go test -tags=integration -run "TestE2E" -v
-
-# Run unit tests only (no database required)
-go test -short ./...
+# From the repository root, with TEST_DATABASE_URL set for integration cases
+make infra-up
+go test -count=1 -cover -timeout 180s ./cli/commands
+go test -count=1 -run 'TestE2E' -v ./cli/commands
+go test -short ./cli/...
 ```
 
 ### CLI E2E Test Workflows
@@ -748,14 +704,8 @@ Additional E2E tests:
 
 ### CLI Test Coverage by Package
 
-| Package | Coverage | Notes |
-|---------|----------|-------|
-| `cli/commands` | 84.9% | Unit + Integration + E2E |
-| `cli/config` | 95.5% | Configuration handling |
-| `cli/styles` | 100% | Terminal styling |
-| `cli/ui` | 96.7% | UI components |
-
----
+Run `go test -count=1 -cover ./cli/...` with the intended environment.
+Review skipped tests before comparing coverage across runs.
 
 ## Best Practices
 
@@ -764,9 +714,10 @@ Additional E2E tests:
 ```go
 // Good: Test aggregate behavior in isolation
 func TestOrderLogic(t *testing.T) {
-    bdd.Given(t, NewOrder("123")).
-        When(func() error { return order.AddItem(...) }).
-        Then(...)
+    order := NewOrder("123")
+    bdd.Given(t, order).
+        When(func() error { return order.Create("c1") }).
+        Then(OrderCreated{OrderID: "123", CustomerID: "c1"})
 }
 ```
 

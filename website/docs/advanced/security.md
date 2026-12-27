@@ -72,22 +72,11 @@ provider := kms.New(
 )
 defer provider.Close()
 
-// Uses kms.GenerateDataKey with AES_256 spec.
-// Master key ids are forwarded as KeyId and stamped into $encryption_key_id:
-// stamp key ARNs (or bare key ids), NOT aliases — an alias is a mutable pointer
-// that can be re-targeted after the event was written. The revocation methods
-// resolve whatever id they are given to the canonical KeyMetadata.KeyId via
-// DescribeKey AT CALL TIME (ScheduleKeyDeletion / CancelKeyDeletion reject aliases
-// outright): RevokeKey("alias/x") shreds whatever the alias points at then, a
-// re-pointed alias changes what IsRevoked answers, and a MISSING alias is
-// reported as an unknown state (kms.ErrAliasNotFound), never as Revoked. With a client that also implements
-// KMSRevocationClient and KMSDeletionCanceller (*kms.Client does), the provider
-// implements encryption.Revocable, StatefulRevocable (a CMK pending deletion is
-// SoftRevoked, only a completed deletion is Revoked) and RecoverableRevocable
-// (SoftRevokeKey / UnrevokeKey). UnrevokeKey is state-driven and retryable —
-// CancelKeyDeletion + EnableKey for a pending key, EnableKey alone for a key a
-// half-finished restore left disabled — and returns *kms.KeyPermanentlyDeletedError
-// (Is kms.ErrKeyPermanentlyDeleted and encryption.ErrKeyRevoked) once deleted.
+// Prefer immutable full key ARNs. The provider records the key identity
+// returned by GenerateDataKey. A mutable alias is unsafe for retirement.
+// Revocation and cancellation require the corresponding optional SDK methods.
+// A missing alias returns ErrAliasNotFound. A missing key requires independent
+// confirmation via kms.KMSDeletionConfirmer for permanent deletion.
 ```
 
 **HashiCorp Vault Transit Provider** (production):
@@ -267,9 +256,11 @@ fmt.Printf("Encrypted fields: %v\n", mink.GetEncryptedFields(raw[0].Metadata))
 // [email phone]
 ```
 
-### Zero Overhead
+### When encryption is disabled
 
-When `FieldEncryptionConfig` is not set (i.e., `mink.New(adapter)` without `WithFieldEncryption`), all encryption code paths are bypassed via nil-check. There is zero performance impact on applications that don't use encryption.
+An unconfigured store makes no field-encryption provider calls. Append
+still sanitizes reserved metadata. A store without the required decryption
+configuration cannot recover plaintext from previously encrypted events.
 
 ---
 
@@ -289,7 +280,12 @@ see **[GDPR & Data Governance](/docs/security)**.
 
 ### Crypto-Shredding
 
-Make personal data unrecoverable by revoking encryption keys. Since PII fields are encrypted with per-tenant keys, revoking a tenant's key makes all their encrypted data unreadable -- even though the events remain in the store. The erasure is final only once the provider has destroyed the key material: immediately for `local`, but only after the pending-deletion window for AWS KMS (see *Portable revocation* below). Fields that are not in `WithEncryptedFields` are untouched.
+Key retirement affects every record encrypted under that key. The example
+below uses a development provider and a dedicated tenant key. Quiesce writes
+and check the full key inventory before any production retirement. Use the
+[shared-key guard](/docs/security#blast-radius-guard-per-tenant-keys)
+when erasing one subject. Plaintext fields and derived copies require their
+own treatment.
 
 ```go
 import (
@@ -314,7 +310,7 @@ encConfig := mink.NewFieldEncryptionConfig(
     // Graceful degradation when key is revoked
     mink.WithDecryptionErrorHandler(func(err error, eventType string, metadata mink.Metadata) error {
         if errors.Is(err, encryption.ErrKeyRevoked) {
-            fmt.Printf("Key revoked for tenant %s -- data shredded\n", metadata.TenantID)
+            // The key is unavailable. Permanent destruction is a separate check.
             return nil // Return encrypted data as-is
         }
         return err
@@ -323,33 +319,32 @@ encConfig := mink.NewFieldEncryptionConfig(
 
 store := mink.New(adapter, mink.WithFieldEncryption(encConfig))
 
-// 2. Normal operation -- data is encrypted/decrypted transparently
-customer := NewCustomer("cust-1")
-customer.Create("Alice", "alice@example.com", "+1-555-0100")
-store.SaveAggregate(ctx, customer)
+// 2. Supply tenant metadata to Append so the resolver selects tenant-B.
+// SaveAggregate does not infer a tenant from the command context.
+md := mink.Metadata{}.WithTenantID("B")
+if err := store.Append(ctx, "Customer-1", []any{created},
+    mink.ExpectVersion(mink.NoStream), mink.WithAppendMetadata(md)); err != nil {
+    return err
+}
 
-loaded := NewCustomer("cust-1")
-store.LoadAggregate(ctx, loaded) // email/phone decrypted automatically
-
-// 3. GDPR deletion request -- revoke tenant B's key
-provider.RevokeKey("tenant-B")
-
-// Tenant B's encrypted fields are now unrecoverable (with AWS KMS: once the pending-deletion window elapses)
-// Tenant A's data is still fully accessible
-// Events remain in the store (audit trail preserved)
-// Non-encrypted fields (name, country) are still readable
+// 3. This development example retires the entire tenant's key.
+if err := encryption.Revoke(provider, "tenant-B"); err != nil {
+    return err
+}
 ```
 
 **Portable revocation.** Revocation is an *optional* provider capability
 (`encryption.Revocable`). Call it via `encryption.Revoke(provider, keyID)` /
 `encryption.IsRevoked(...)` rather than type-asserting — a provider that does not support
 it returns `encryption.ErrRevocationUnsupported`. The built-in providers implement it
-(local zeroes the key; **AWS KMS** schedules deletion — immediately unusable, but
+as follows. The local provider zeroes its copy. **AWS KMS** schedules deletion, making the key immediately unusable, but
 `CancelKeyDeletion` can restore it until the 7–30 day pending window elapses, so the
-provider's `RevocationState` reports `SoftRevoked` (still recoverable) until AWS completes
-the deletion and no erasure is certified inside the window; **Vault Transit** deletes the
-key), with KMS/Vault gaining it
-through an optional client sub-interface so your injected client never changes.
+provider reports `SoftRevoked` while deletion is pending. **Vault Transit**
+deletes the key. KMS and Vault use optional client interfaces for these
+operations. A missing KMS key is ambiguous. To certify destruction, the
+injected client must implement `kms.KMSDeletionConfirmer` using an independent
+record for the original account and region. Historical aliases cannot prove
+which key sealed a record.
 `encryption.RecoverableRevocable` adds a **grace window** (`SoftRevoke`/`Unrevoke`) so an
 accidental erasure can be undone before it becomes permanent, and
 `encryption.GetRevocationState` reports `NotRevoked` / `SoftRevoked` / `Revoked`. See the
@@ -378,7 +373,7 @@ result, err := exporter.Export(ctx, mink.ExportRequest{
     Streams:   []string{"Customer-user-123", "Order-ord-456"},
 })
 
-// Strategy 2: Scan-based -- filter all events (requires SubscriptionAdapter)
+// Strategy 2: Scan an event inventory or the legacy complete subscription feed.
 result, err := exporter.Export(ctx, mink.ExportRequest{
     SubjectID: "tenant-A-data",
     Filter:    mink.FilterByTenantID("A"),
@@ -480,14 +475,24 @@ eraser := mink.NewDataEraser(store,
     mink.WithSharedKeyGuard(),                                     // refuse to nuke a shared per-tenant key
     mink.WithCertificateSink(writeToAuditStore),
 )
-res, _ := eraser.Erase(ctx, mink.ErasureRequest{SubjectID: "user-123"})
-// res.KeysRevoked / res.KeysFailed / res.CleartextEvents / res.Notes / res.Failed()
-report, _ := eraser.Verify(ctx, "user-123") // is any recoverable PII left — in events AND
-// in the registered sibling stores (report.ResidualStores / report.UncheckedStores)?
+res, err := eraser.Erase(ctx, mink.ErasureRequest{SubjectID: "user-123"})
+if err != nil {
+    // Strict accountability can return a partial result with the error.
+    return err
+}
+if res.Failed() {
+    return errors.New("erasure incomplete")
+}
+report, err := eraser.Verify(ctx, "user-123")
+if err != nil {
+    return err
+}
+// Review report.ResidualStores, report.UncheckedStores and remaining evidence.
 ```
 
-`Erase` is idempotent; partial failures are reported in `res.Errors` / `res.Failed()`,
-never fatal. The built-in sibling-store erasers purge by the subject's resolved footprint
+Check the returned error and result before issuing an erasure certificate.
+A failed marker or certificate write can follow a successful key revocation.
+The built-in sibling-store erasers purge by the subject's resolved footprint
 (`mink.SubjectFootprintIDs` selects streams **exclusive** to the subject). Audit actor
 matches run separately. The erasers report shared streams as `SharedStreamsSkipped`.
 Audit, saga and idempotency erasers need `mink.WithDerivedAggregateIDs()` to verify a
@@ -523,14 +528,21 @@ mgr := mink.NewRetentionManager(store, []mink.RetentionPolicy{
     {Name: "old-customers", Category: "Customer", MaxAge: 365 * 24 * time.Hour, Action: mink.ActionShred},
 })
 
-report, _ := mgr.DryRun(ctx) // preview: report.KeysToRevoke, report.SharedKeysSkipped, report.UnencryptedMatches
-report, _ = mgr.Apply(ctx)   // report.Matched, report.KeysRevoked, report.Skipped, report.Errors
+preview, err := mgr.DryRun(ctx)
+if err != nil {
+    return err
+}
+if preview.Failed() {
+    return errors.New("retention preview incomplete")
+}
+// Evaluate preview.KeysToRevoke and preview.SharedKeysSkipped before calling Apply.
 ```
 
 `Apply` is a **single sweep** — schedule it yourself (cron/gocron); for a large store, add
 `WithRetentionCheckpoint(checkpointStore, name)` so the sweep resumes from a persisted
-frontier instead of re-scanning the whole log each run (cost then tracks the retention
-window, not total history), plus `WithRetentionMaxScan(n)` to bound a single run. Both are
+frontier. Use `WithRetentionMaxScan(n)` to bound the primary sweep.
+Guarded key retirement can still require a full inventory scan to check
+other events protected by each candidate key. Both are
 opt-in — unset, `Apply` scans from position 0 as before. A `RedactFields` /
 `Anonymize` policy with no `Apply` hook is surfaced loudly via `mgr.Validate()` /
 `report.Failed()`, never silently skipped.
@@ -618,56 +630,44 @@ compat, _ := registry.CheckCompatibility("OrderCreated", 1, 2)
 
 ## Time-Travel Queries
 
-Query state at any point in time.
+Applications implement historical replay. `LoadAggregate` rebuilds
+through the available stream. To inspect an earlier version, create an empty
+aggregate and replay a bounded prefix. This example requires the supplied
+stream ID to match the aggregate and the event types to be registered.
 
 ```go
-// Load aggregate at specific point in time
-func (s *EventStore) LoadAggregateAt(ctx context.Context, agg Aggregate,
-    timestamp time.Time) error {
-
-    events, err := s.LoadStreamUntil(ctx, agg.AggregateID(), timestamp)
+func replayThrough(ctx context.Context, store *mink.EventStore, streamID string,
+    target int64, agg mink.Aggregate) error {
+    if target < 1 {
+        return errors.New("expected a positive stream version")
+    }
+    // LoadRaw returns versions strictly greater than the cursor.
+    events, err := store.LoadRaw(ctx, streamID, 0)
     if err != nil {
         return err
     }
-
-    for _, event := range events {
+    for _, stored := range events {
+        if stored.Version > target {
+            break
+        }
+        event, err := store.ProcessStoredEvent(ctx, stored)
+        if err != nil {
+            return err
+        }
         if err := agg.ApplyEvent(event.Data); err != nil {
             return err
         }
+        if stored.Version == target {
+            return nil
+        }
     }
-
-    return nil
-}
-
-// Load at specific version
-func (s *EventStore) LoadAggregateVersion(ctx context.Context, agg Aggregate,
-    version int64) error {
-
-    events, err := s.LoadStreamRange(ctx, agg.AggregateID(), 1, int(version))
-    if err != nil {
-        return err
-    }
-
-    for _, event := range events {
-        agg.ApplyEvent(event.Data)
-    }
-
-    return nil
-}
-
-// Usage example: Debug a production issue
-func debugOrderState(orderID string, beforeRefund time.Time) {
-    order := NewOrder(orderID)
-
-    // Load state just before the refund was processed
-    store.LoadAggregateAt(ctx, order, beforeRefund.Add(-1*time.Second))
-
-    fmt.Printf("Order state before refund:\n")
-    fmt.Printf("  Status: %s\n", order.Status)
-    fmt.Printf("  Total: %.2f\n", order.Total)
-    fmt.Printf("  Items: %d\n", len(order.Items))
+    return errors.New("requested version unavailable")
 }
 ```
+
+This loads the stream before filtering. The aggregate is for inspection.
+It does not establish a safe new write version. For a time-based cutoff,
+choose how to handle equal or nonmonotonic timestamps in the application.
 
 ---
 

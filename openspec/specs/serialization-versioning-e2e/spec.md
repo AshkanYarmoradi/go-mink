@@ -1,7 +1,8 @@
 # serialization-versioning-e2e Specification
 
 ## Purpose
-TBD - created by archiving change end-to-end-test-coverage. Update Purpose after archive.
+Verify that historical representations are upgraded on read without mutating event history.
+
 ## Requirements
 ### Requirement: Event upcasting on load is verified end-to-end on PostgreSQL (good-to-have)
 There SHALL be an end-to-end test that stores v1 events in PostgreSQL, registers an `UpcasterChain`, and asserts `Load`/`LoadAggregate` returns upcasted (latest-schema) events while `Append` stamps the latest `$schema_version` in `Metadata.Custom` — with no DB-schema change and no rewrite of the stored historical rows.

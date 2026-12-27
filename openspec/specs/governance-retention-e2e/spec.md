@@ -1,7 +1,8 @@
 # governance-retention-e2e Specification
 
 ## Purpose
-TBD - created by archiving change end-to-end-test-coverage. Update Purpose after archive.
+Check policy selection and retention effects end to end using a real database.
+
 ## Requirements
 ### Requirement: Retention sweep is verified end-to-end on PostgreSQL (good-to-have)
 There SHALL be an end-to-end test that runs `RetentionManager` over a real PostgreSQL event log with policies exercising each action (Shred, RedactFields, Anonymize) plus a dry-run, asserting the report enumerates the affected events and that the configured action is applied to the read side while the append-only `events` rows are never rewritten or deleted.

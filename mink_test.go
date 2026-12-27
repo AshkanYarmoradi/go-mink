@@ -1,6 +1,7 @@
 package mink
 
 import (
+	"runtime/debug"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -8,9 +9,40 @@ import (
 )
 
 func TestVersion(t *testing.T) {
-	v := Version()
+	info, _ := debug.ReadBuildInfo()
+	if version != "" {
+		assert.Equal(t, version, Version())
+	} else {
+		assert.Equal(t, moduleVersion(info), Version())
+	}
+}
 
-	assert.Equal(t, "1.0.0", v)
+func TestModuleVersion(t *testing.T) {
+	app := debug.Module{Path: "example.com/service", Version: "v6.2.8"}
+	dependency := func(replacement *debug.Module) *debug.BuildInfo {
+		return &debug.BuildInfo{Main: app, Deps: []*debug.Module{
+			{Path: "example.com/unrelated", Version: "v1.0.0"},
+			{Path: "go-mink.dev", Version: "v1.2.3", Replace: replacement},
+		}}
+	}
+	for _, tc := range []struct {
+		name string
+		info *debug.BuildInfo
+		want string
+	}{
+		{"unavailable", nil, "dev"},
+		{"unrelated main", &debug.BuildInfo{Main: app}, "dev"},
+		{"checkout", &debug.BuildInfo{Main: debug.Module{Path: "go-mink.dev", Version: "(devel)"}}, "dev"},
+		{"installed CLI", &debug.BuildInfo{Main: debug.Module{Path: "go-mink.dev", Version: "v1.3.0-rc.2"}}, "v1.3.0-rc.2"},
+		{"dependency", dependency(nil), "v1.2.3"},
+		{"local replacement", dependency(&debug.Module{Path: "../local"}), "dev"},
+		{"version replacement", dependency(&debug.Module{Path: "go-mink.dev", Version: "v1.2.5"}), "v1.2.5"},
+		{"fork", dependency(&debug.Module{Path: "example.com/fork", Version: "v1.2.7"}), "example.com/fork@v1.2.7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, moduleVersion(tc.info))
+		})
+	}
 }
 
 func TestBuildStreamID(t *testing.T) {

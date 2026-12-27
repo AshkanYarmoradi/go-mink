@@ -1,7 +1,8 @@
 # auto-event-registration Specification
 
 ## Purpose
-TBD - created by archiving change replay-type-safety. Update Purpose after archive.
+Allow same-process replay of newly appended event types when the application opts in. Cold readers still need to register historical types.
+
 ## Requirements
 ### Requirement: Opt-in auto-registration on append
 The `EventStore` SHALL accept a `WithAutoRegisterOnAppend()` option. When set, `Append` and `SaveAggregate` SHALL register each event's concrete type (in-process) before serialization, so a save-then-load round-trip within the same process resolves to concrete types without a separate `RegisterEvents` call. When unset, append/save behavior SHALL be unchanged. The option SHALL have zero overhead when not configured.

@@ -4,35 +4,25 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"go-mink.dev"
 	"go-mink.dev/cli/commands"
 )
 
-// TestVersionVariables tests that version variables are properly declared.
-func TestVersionVariables(t *testing.T) {
-	// These are the default values before ldflags override
-	assert.Equal(t, "dev", version)
-	assert.Equal(t, "none", commit)
-	assert.Equal(t, "unknown", buildDate)
-}
+func TestConfigureBuildInfo(t *testing.T) {
+	origVersion, origCommit, origDate := version, commit, buildDate
+	prevVersion, prevCommit, prevDate := commands.Version, commands.Commit, commands.BuildDate
+	t.Cleanup(func() {
+		version, commit, buildDate = origVersion, origCommit, origDate
+		commands.Version, commands.Commit, commands.BuildDate = prevVersion, prevCommit, prevDate
+	})
+	version = ""
+	configureBuildInfo()
+	assert.Equal(t, mink.Version(), commands.Version)
+	assert.NotEmpty(t, commands.Version)
 
-// TestVersionAssignment tests that version info can be assigned to commands package.
-func TestVersionAssignment(t *testing.T) {
-	// Store original values
-	origVersion := commands.Version
-	origCommit := commands.Commit
-	origBuildDate := commands.BuildDate
-
-	// Test assignment (as done in main)
-	commands.Version = version
-	commands.Commit = commit
-	commands.BuildDate = buildDate
-
-	assert.Equal(t, "dev", commands.Version)
-	assert.Equal(t, "none", commands.Commit)
-	assert.Equal(t, "unknown", commands.BuildDate)
-
-	// Restore original values
-	commands.Version = origVersion
-	commands.Commit = origCommit
-	commands.BuildDate = origBuildDate
+	version, commit, buildDate = "v1.8.4-rc.3", "abc", "2026-03-19"
+	configureBuildInfo()
+	assert.Equal(t, version, commands.Version)
+	assert.Equal(t, commit, commands.Commit)
+	assert.Equal(t, buildDate, commands.BuildDate)
 }

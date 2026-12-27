@@ -1834,11 +1834,9 @@ func TestSagaManager_ProcessEvent_ConcurrencyConflictExhausted(t *testing.T) {
 		GlobalPosition: 1,
 	}
 
-	// Note: ProcessEvent (public API) logs errors but continues processing other saga types,
-	// so it returns nil even when a specific saga fails. This is by design to allow
-	// processing multiple saga types for the same event.
+	// A conflict that exhausted retries must remain visible to the caller.
 	err := manager.ProcessEvent(ctx, event)
-	assert.NoError(t, err, "ProcessEvent logs errors but continues, returns nil")
+	assert.ErrorIs(t, err, ErrConcurrencyConflict)
 
 	// Verify all retries were attempted: with retryAttempts=2 and loop using attempt < retryAttempts,
 	// we get 2 attempts (0, 1)
@@ -1918,10 +1916,9 @@ func TestSagaManager_ProcessEvent_ConcurrencyConflictContextCancelled(t *testing
 		GlobalPosition: 1,
 	}
 
-	// Note: ProcessEvent (public API) logs errors but continues processing,
-	// returning nil. The context cancellation is handled during retry delays.
+	// Cancellation during a retry delay must remain visible to the caller.
 	err := manager.ProcessEvent(ctx, event)
-	assert.NoError(t, err, "ProcessEvent logs errors but returns nil")
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 
 	// Verify that processing stopped early due to context cancellation.
 	// With 50ms timeout and 100ms base retry delay (exponential backoff),

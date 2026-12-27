@@ -247,7 +247,7 @@ The current balance (120) is never stored directly--it's calculated by replaying
 
 ### "Won't replaying events be slow?"
 
-For most use cases, no. Modern systems can replay thousands of events in milliseconds. For very long-lived entities, you can use **snapshots**--periodic saves of the current state that allow you to start replay from a recent point rather than the beginning.
+Measure replay time with representative streams. For very long-lived entities, an application can save and restore **snapshots** and replay only later events. [Part 8](/docs/blog-series/production) describes how to do that explicitly.
 
 ### "What about storage costs?"
 

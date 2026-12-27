@@ -7,6 +7,7 @@ import (
 
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -251,8 +252,27 @@ func TestTable_Render(t *testing.T) {
 	assert.Contains(t, rendered, "└")
 	assert.Contains(t, rendered, "┘")
 
-	// Should contain some data - the table may wrap text
-	assert.NotEmpty(t, rendered)
+	assert.Contains(t, rendered, "Status")
+	assert.Contains(t, rendered, "example")
+}
+
+func TestTableKeepsBuildLabelsIntact(t *testing.T) {
+	const tag = "v1.13.28-rc.12"
+	table := NewTable("", "")
+	table.AddRow("Version", tag)
+	table.AddRow("Commit", "abcdef")
+	table.AddRow("OS/Arch", "windows/amd64")
+	table.AddRow("Build", "東京")
+
+	rendered := table.Render()
+	assert.Contains(t, rendered, "Version")
+	assert.Contains(t, rendered, tag)
+	assert.Contains(t, rendered, "windows/amd64")
+	lines := strings.Split(rendered, "\n")
+	assert.Len(t, lines, 8)
+	for _, line := range lines {
+		assert.Equal(t, lipgloss.Width(lines[0]), lipgloss.Width(line), "unaligned row %q", line)
+	}
 }
 
 func TestTable_RenderEmpty(t *testing.T) {

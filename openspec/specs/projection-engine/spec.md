@@ -1,7 +1,8 @@
 # projection-engine Specification
 
 ## Purpose
-TBD - created by archiving change fix-review-correctness-bugs. Update Purpose after archive.
+Make failures in checkpoint loading and event delivery visible so operators can recover projections deliberately.
+
 ## Requirements
 ### Requirement: Checkpoint-load failure does not silently replay from zero
 An async projection worker SHALL treat a non-nil error from checkpoint retrieval at

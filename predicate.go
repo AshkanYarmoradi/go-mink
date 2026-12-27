@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"math"
 	"reflect"
 	"slices"
 	"time"
@@ -193,20 +192,11 @@ func orderedUpdateValue(value any) bool {
 func compareUpdateValues(current, expected any) int {
 	a := reflect.Indirect(reflect.ValueOf(current))
 	b := reflect.Indirect(reflect.ValueOf(expected))
-	switch {
-	case a.CanInt():
-		return cmp.Compare(a.Int(), b.Int())
-	case a.CanUint():
-		return cmp.Compare(a.Uint(), b.Uint())
-	case a.CanFloat():
-		// PostgreSQL orders NaN above all non-NaN values.
-		if math.IsNaN(a.Float()) || math.IsNaN(b.Float()) {
-			return -cmp.Compare(a.Float(), b.Float())
-		}
-		return cmp.Compare(a.Float(), b.Float())
-	case a.Kind() == reflect.String:
-		return cmp.Compare(a.String(), b.String())
-	default:
-		return a.Interface().(time.Time).Compare(b.Interface().(time.Time))
+	if order, ok := compareNumbers(a, b); ok {
+		return order
 	}
+	if a.Kind() == reflect.String {
+		return cmp.Compare(a.String(), b.String())
+	}
+	return a.Interface().(time.Time).Compare(b.Interface().(time.Time))
 }

@@ -187,7 +187,7 @@ func checkDatabaseConnection() CheckResult {
 	}
 	defer env.Close()
 
-	info, err := env.Adapter.GetDiagnosticInfo(ctx)
+	info, err := env.diagnostics.GetDiagnosticInfo(ctx)
 	if err != nil {
 		return newCheckResult(name, StatusError, err.Error()).withRecommendation("Check database server status")
 	}
@@ -214,7 +214,7 @@ func checkEventStoreSchema() CheckResult {
 	}
 	defer env.Close()
 
-	result, err := env.Adapter.CheckSchema(ctx, env.Config.EventStore.TableName)
+	result, err := env.diagnostics.CheckSchema(ctx, env.Config.EventStore.TableName)
 	if err != nil {
 		return newCheckResult(name, StatusError, err.Error()).withRecommendation("Check database permissions")
 	}
@@ -241,7 +241,7 @@ func checkProjections() CheckResult {
 	}
 	defer env.Close()
 
-	health, err := env.Adapter.GetProjectionHealth(ctx)
+	health, err := env.diagnostics.GetProjectionHealth(ctx)
 	if err != nil {
 		return newCheckResult(name, StatusError, err.Error())
 	}

@@ -397,7 +397,9 @@ func (m *SagaManager) RegisterSimple(sagaType string, factory SagaFactory, start
 }
 
 // Start begins processing events and routing them to sagas.
-// This method blocks until the context is cancelled.
+// Start blocks until cancellation, subscription closure or an operational
+// failure. On failure it returns the cause without advancing Position past the
+// event. Call Start again after resolving the error to retry that event.
 func (m *SagaManager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	if m.running {
@@ -412,30 +414,37 @@ func (m *SagaManager) Start(ctx context.Context) error {
 		m.mu.Unlock()
 		return errors.New("mink: command bus is required")
 	}
+	if m.eventStore == nil {
+		m.mu.Unlock()
+		return ErrSubscriptionNotSupported
+	}
 
-	ctx, m.cancel = context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	m.cancel = cancel
+	position := m.position
 	m.running = true
 	m.doneCh = make(chan struct{})
 	doneCh := m.doneCh
 	m.mu.Unlock()
 
 	defer func() {
+		cancel() // release the subscription on errors as well as graceful stops
 		m.mu.Lock()
 		m.running = false
 		m.mu.Unlock()
 		close(doneCh) // signal Stop() that the loop has exited
 	}()
 
-	m.logger.Info("Saga manager started", "position", m.position)
+	m.logger.Info("Saga manager started", "position", position)
 
 	// Subscribe to all events from the last processed position
 	adapter := m.eventStore.Adapter()
-	subscriber, ok := adapter.(adapters.SubscriptionAdapter)
+	subscriber, ok := adapters.Resolve[adapters.SubscriptionAdapter](adapter)
 	if !ok {
 		return ErrSubscriptionNotSupported
 	}
 
-	eventCh, err := subscriber.SubscribeAll(ctx, m.position)
+	eventCh, err := subscriber.SubscribeAll(ctx, position)
 	if err != nil {
 		return fmt.Errorf("mink: failed to subscribe: %w", err)
 	}
@@ -474,7 +483,7 @@ func (m *SagaManager) Start(ctx context.Context) error {
 
 			if err := m.processEvent(ctx, m.adaptEvent(event)); err != nil {
 				m.logger.Error("Failed to process event", "error", err, "eventType", event.Type)
-				// Continue processing - don't stop on individual event failures
+				return fmt.Errorf("mink: process saga event at position %d: %w", event.GlobalPosition, err)
 			}
 
 			// If the manager is shutting down (ctx cancelled, possibly mid-dispatch — see
@@ -487,7 +496,8 @@ func (m *SagaManager) Start(ctx context.Context) error {
 			}
 
 			m.mu.Lock()
-			m.position = event.GlobalPosition + 1
+			// SubscribeAll takes an exclusive cursor, including across gaps.
+			m.position = event.GlobalPosition
 			m.mu.Unlock()
 		}
 	}
@@ -523,13 +533,13 @@ func (m *SagaManager) sweepTimeouts(ctx context.Context) {
 			if state.UpdatedAt.After(cutoff) {
 				continue // still fresh
 			}
-			m.timeoutSaga(ctx, sagaType, state)
+			m.timeoutSaga(ctx, sagaType, state, cutoff)
 		}
 	}
 }
 
 // timeoutSaga compensates a single timed-out saga under its per-saga lock.
-func (m *SagaManager) timeoutSaga(ctx context.Context, sagaType string, state *SagaState) {
+func (m *SagaManager) timeoutSaga(ctx context.Context, sagaType string, state *SagaState, cutoff time.Time) {
 	m.mu.RLock()
 	factory, ok := m.registry[sagaType]
 	m.mu.RUnlock()
@@ -543,7 +553,11 @@ func (m *SagaManager) timeoutSaga(ctx context.Context, sagaType string, state *S
 
 	// Reload under the lock to avoid acting on stale state.
 	fresh, err := m.store.Load(ctx, state.ID)
-	if err != nil || fresh == nil || fresh.Status.IsTerminal() {
+	if err != nil {
+		m.logger.Error("Failed to reload timed-out saga", "sagaID", state.ID, "error", err)
+		return
+	}
+	if fresh == nil || fresh.Type != sagaType || fresh.Status != SagaStatusRunning || fresh.UpdatedAt.After(cutoff) {
 		return
 	}
 
@@ -553,8 +567,17 @@ func (m *SagaManager) timeoutSaga(ctx context.Context, sagaType string, state *S
 		return
 	}
 
+	// Reserve compensation with an optimistic write before calling application
+	// code. A second manager may have refreshed or claimed this saga since Load.
+	fresh.Status = SagaStatusCompensating
+	fresh.UpdatedAt = time.Now()
+	if err := m.store.Save(ctx, fresh); err != nil {
+		m.logger.Error("Failed to claim timed-out saga", "sagaID", fresh.ID, "error", err)
+		return
+	}
+	saga.SetVersion(fresh.Version)
 	m.logger.Warn("Saga timed out, compensating",
-		"sagaID", saga.SagaID(), "sagaType", sagaType, "age", time.Since(fresh.UpdatedAt))
+		"sagaID", saga.SagaID(), "sagaType", sagaType, "age", time.Since(state.UpdatedAt))
 	if err := m.handleSagaFailure(ctx, saga, ErrSagaTimedOut); err != nil {
 		m.logger.Error("Failed to compensate timed-out saga", "sagaID", saga.SagaID(), "error", err)
 	}
@@ -597,14 +620,17 @@ func (m *SagaManager) IsRunning() bool {
 	return m.running
 }
 
-// Position returns the current event position.
+// Position returns the last successfully handled global position. This cursor
+// belongs to this manager and must be persisted by the caller across processes.
 func (m *SagaManager) Position() uint64 {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.position
 }
 
-// SetPosition sets the starting position for event processing.
+// SetPosition configures Start to read strictly after pos. Pass zero for a
+// complete replay. When importing a nonzero next-position cursor saved by
+// versions through v1.1.39, subtract one first.
 func (m *SagaManager) SetPosition(pos uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -677,8 +703,7 @@ func (m *SagaManager) processEvent(ctx context.Context, event StoredEvent) error
 	decrypted, err := m.decryptEvent(ctx, event)
 	if err != nil {
 		// Hard, unhandled decryption failure: report it rather than handing sagas
-		// ciphertext they cannot parse. The caller logs and continues, as it does for
-		// any other per-event failure.
+		// ciphertext they cannot parse.
 		m.logger.Error("Failed to decrypt event for saga delivery",
 			"eventType", event.Type,
 			"globalPosition", event.GlobalPosition,
@@ -687,17 +712,18 @@ func (m *SagaManager) processEvent(ctx context.Context, event StoredEvent) error
 	}
 	event = decrypted
 
+	var failures []error
 	for _, sagaType := range sagaTypes {
 		if err := m.processSagaEvent(ctx, sagaType, event, capture); err != nil {
 			m.logger.Error("Failed to process saga event",
 				"sagaType", sagaType,
 				"eventType", event.Type,
 				"error", err)
-			// Continue processing other saga types
+			failures = append(failures, fmt.Errorf("saga %q: %w", sagaType, err))
 		}
 	}
 
-	return nil
+	return errors.Join(failures...)
 }
 
 // processSagaEvent processes an event for a specific saga type.
@@ -721,9 +747,11 @@ func (m *SagaManager) processSagaEvent(ctx context.Context, sagaType string, eve
 	// Determine the saga ID from the correlation.
 	// NOTE: resolveSagaID performs a store lookup to find existing saga state.
 	// This lookup is done BEFORE acquiring the per-saga lock to determine which
-	// lock to acquire. The returned state is NOT used for processing - we always
-	// reload fresh state after acquiring the lock to avoid race conditions.
-	sagaID, correlationID, _, isStarting := m.resolveSagaID(ctx, sagaType, event, correlations)
+	// lock to acquire. Always reload state after acquiring the lock.
+	sagaID, correlationID, isStarting, err := m.resolveSagaID(ctx, sagaType, event, correlations)
+	if err != nil {
+		return fmt.Errorf("mink: resolve saga: %w", err)
+	}
 	if sagaID == "" && !isStarting {
 		// No existing saga found and event doesn't start one
 		return nil
@@ -795,10 +823,8 @@ func (m *SagaManager) processSagaEvent(ctx context.Context, sagaType string, eve
 }
 
 // resolveSagaID determines the saga ID for an event based on correlations.
-// It returns the saga ID and loaded state if an existing saga is found, or empty values if not.
-// It also returns whether this event could start a new saga.
-// The returned state can be passed to attemptProcessSagaEvent to avoid duplicate store queries.
-func (m *SagaManager) resolveSagaID(ctx context.Context, sagaType string, event StoredEvent, correlations []SagaCorrelation) (sagaID, correlationID string, state *SagaState, isStarting bool) {
+// A failed lookup must never be treated as evidence that no saga needs delivery.
+func (m *SagaManager) resolveSagaID(ctx context.Context, sagaType string, event StoredEvent, correlations []SagaCorrelation) (sagaID, correlationID string, isStarting bool, err error) {
 	for _, correlation := range correlations {
 		corrID := correlation.CorrelationIDFunc(event)
 		if corrID == "" {
@@ -808,23 +834,19 @@ func (m *SagaManager) resolveSagaID(ctx context.Context, sagaType string, event 
 		// Try to find existing saga (of THIS saga type).
 		loadedState, err := m.findSagaByCorrelation(ctx, sagaType, corrID)
 		if err == nil {
-			return loadedState.ID, corrID, loadedState, false
+			return loadedState.ID, corrID, false, nil
 		}
-		if errors.Is(err, ErrSagaTypeMismatch) {
-			// Another saga type owns this correlation id in a store that cannot scope
-			// lookups by type. Force an attempt (whether or not this is a starting
-			// event) so attemptProcessSagaEvent re-runs the lookup under the lock and
-			// reports the typed error — never hydrate the wrong saga, never skip silently.
-			return "", corrID, nil, true
+		if !errors.Is(err, ErrSagaNotFound) {
+			return "", corrID, false, err
 		}
 
 		// Check if this event can start a new saga
 		if isStartingEvent(correlation.StartingEvents, event.Type) {
-			return "", corrID, nil, true
+			return "", corrID, true, nil
 		}
 	}
 
-	return "", "", nil, false
+	return "", "", false, nil
 }
 
 // findSagaByCorrelation finds the saga of the given type correlated to
@@ -987,6 +1009,12 @@ func (m *SagaManager) attemptProcessSagaEvent(
 			"eventType", event.Type,
 			"eventID", event.ID)
 		return nil
+	}
+
+	// A timeout sweep may have claimed this saga on another replica. Never
+	// switch it back to Running while its compensation is being dispatched.
+	if saga.Status() == SagaStatusCompensating {
+		return fmt.Errorf("mink: saga %q is compensating: %w", saga.SagaID(), ErrConcurrencyConflict)
 	}
 
 	// Check if this event was already processed (idempotency check for retries)
@@ -1178,7 +1206,7 @@ func (m *SagaManager) loadTriggerEventRaw(ctx context.Context, loc StoredEvent) 
 	}
 
 	if loc.Version > 0 {
-		if sq, ok := m.eventStore.adapter.(adapters.StreamQueryAdapter); ok {
+		if sq, ok := adapters.Resolve[adapters.StreamQueryAdapter](m.eventStore.adapter); ok {
 			events, err := sq.GetStreamEvents(ctx, loc.StreamID, fromVersion, 1)
 			if err != nil {
 				return nil, err
@@ -1516,7 +1544,9 @@ func isStartingEvent(startingEvents []string, eventType string) bool {
 	return false
 }
 
-// ProcessEvent manually processes a single event (for testing or manual replay).
+// ProcessEvent routes an event to all matching saga types without moving the
+// subscription cursor. It reports unresolved errors across all handlers. An
+// application failure settled through persisted compensation is handled.
 func (m *SagaManager) ProcessEvent(ctx context.Context, event StoredEvent) error {
 	return m.processEvent(ctx, event)
 }

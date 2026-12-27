@@ -220,11 +220,8 @@ func newBuildOutboxEnv(t *testing.T, route OutboxRoute, opts ...OutboxOption) *E
 	return NewEventStoreWithOutbox(store, outboxStore, []OutboxRoute{route}, opts...)
 }
 
-// testStoredEvent creates a single StoredEvent for buildOutboxMessages tests.
-func testStoredEvent(eventType string) []adapters.StoredEvent {
-	return []adapters.StoredEvent{
-		{ID: "evt-1", StreamID: "Order-1", Type: eventType, Data: []byte(`{}`)},
-	}
+func testOutboxRecords() []adapters.EventRecord {
+	return []adapters.EventRecord{{Type: "OrderCreated", Data: []byte(`{}`)}}
 }
 
 // =============================================================================
@@ -429,7 +426,8 @@ func TestBuildOutboxMessages_WithTransform(t *testing.T) {
 		},
 	})
 
-	msgs := es.buildOutboxMessages(testStoredEvent("OrderCreated"))
+	msgs, err := es.buildOutboxMessages("Order-1", testOutboxRecords())
+	require.NoError(t, err)
 	require.Len(t, msgs, 1)
 	assert.Equal(t, []byte(`{"transformed":true}`), msgs[0].Payload)
 }
@@ -444,7 +442,8 @@ func TestBuildOutboxMessages_TransformError(t *testing.T) {
 		},
 	}, WithOutboxLogger(logger))
 
-	msgs := es.buildOutboxMessages(testStoredEvent("OrderCreated"))
+	msgs, err := es.buildOutboxMessages("Order-1", testOutboxRecords())
+	require.ErrorContains(t, err, "transform error")
 	assert.Empty(t, msgs)
 	assert.NotEmpty(t, logger.errors)
 }
@@ -458,7 +457,8 @@ func TestBuildOutboxMessages_WithFilter(t *testing.T) {
 		},
 	})
 
-	msgs := es.buildOutboxMessages(testStoredEvent("OrderCreated"))
+	msgs, err := es.buildOutboxMessages("Order-1", testOutboxRecords())
+	require.NoError(t, err)
 	assert.Len(t, msgs, 1)
 }
 
@@ -471,7 +471,8 @@ func TestBuildOutboxMessages_FilterRejects(t *testing.T) {
 		},
 	})
 
-	msgs := es.buildOutboxMessages(testStoredEvent("OrderCreated"))
+	msgs, err := es.buildOutboxMessages("Order-1", testOutboxRecords())
+	require.NoError(t, err)
 	assert.Empty(t, msgs)
 }
 
@@ -562,20 +563,119 @@ func TestBuildOutboxMessages_HeadersPopulated(t *testing.T) {
 		Destination: "webhook:https://example.com",
 	}, WithOutboxMaxAttempts(3))
 
-	storedEvents := []adapters.StoredEvent{
-		{
-			ID: "evt-1", StreamID: "Order-1", Type: "OrderCreated", Data: []byte(`{}`),
-			Metadata: adapters.Metadata{CorrelationID: "corr-123", CausationID: "cause-456"},
-		},
-	}
+	records := testOutboxRecords()
+	records[0].Metadata = adapters.Metadata{CorrelationID: "corr-123", CausationID: "cause-456"}
 
-	msgs := es.buildOutboxMessages(storedEvents)
+	msgs, err := es.buildOutboxMessages("Order-1", records)
+	require.NoError(t, err)
 	require.Len(t, msgs, 1)
-	assert.Equal(t, "evt-1", msgs[0].Headers["event-id"])
+	assert.NotContains(t, msgs[0].Headers, "event-id", "IDs have not been allocated before append")
 	assert.Equal(t, "Order-1", msgs[0].Headers["stream-id"])
 	assert.Equal(t, "OrderCreated", msgs[0].Headers["event-type"])
 	assert.Equal(t, "corr-123", msgs[0].Headers["correlation-id"])
 	assert.Equal(t, "cause-456", msgs[0].Headers["causation-id"])
 	assert.Equal(t, 3, msgs[0].MaxAttempts)
 	assert.Equal(t, adapters.OutboxPending, msgs[0].Status)
+}
+
+func TestOutboxUsesEventStorePipeline(t *testing.T) {
+	ctx := t.Context()
+	t.Run("incompatible serializer", func(t *testing.T) {
+		store := New(compatJSONAdapter{}, WithSerializer(compatBinarySerializer{}))
+		routed := NewEventStoreWithOutbox(store, memory.NewOutboxStore(), []OutboxRoute{{Destination: "test"}})
+		err := routed.Append(ctx, "Order-1", []any{outboxTestOrderCreated{OrderID: "1"}})
+		require.ErrorIs(t, err, ErrBinarySerializerUnsupported)
+		agg := newOutboxTestOrderAggregate("1")
+		agg.CreateOrder("1")
+		require.ErrorIs(t, routed.SaveAggregate(ctx, agg), ErrBinarySerializerUnsupported)
+		require.Len(t, agg.UncommittedEvents(), 1)
+	})
+	t.Run("auto registration and successive saves", func(t *testing.T) {
+		store := New(memory.NewAdapter(), WithAutoRegisterOnAppend(), WithStrictReplay())
+		outbox := memory.NewOutboxStore()
+		routed := NewEventStoreWithOutbox(store, outbox, []OutboxRoute{{Destination: "test"}})
+		agg := newOutboxTestOrderAggregate("1")
+		for i := int64(1); i <= 2; i++ {
+			agg.CreateOrder("1")
+			require.NoError(t, routed.SaveAggregate(ctx, agg))
+			require.Equal(t, i, agg.Version())
+			require.Equal(t, i, agg.OriginalVersion())
+			require.Empty(t, agg.UncommittedEvents())
+		}
+		replayed := newOutboxTestOrderAggregate("1")
+		require.NoError(t, store.LoadAggregate(ctx, replayed))
+		require.Equal(t, "1", replayed.orderID)
+		require.Equal(t, 2, outbox.Count())
+	})
+	t.Run("rejected mutations", func(t *testing.T) {
+		store := New(&plainEventStoreAdapter{memory.NewAdapter()})
+		routed := NewEventStoreWithOutbox(store, nil, []OutboxRoute{{Destination: "test"}})
+		events := []any{outboxTestOrderCreated{OrderID: "1"}}
+		require.ErrorIs(t, routed.Append(ctx, "Order-1", events, ExpectVersion(-3)), ErrInvalidVersion)
+		require.ErrorIs(t, routed.Append(ctx, "Order-1", events), adapters.ErrNilOutboxStore)
+		routed = NewEventStoreWithOutbox(store, (*memory.OutboxStore)(nil), []OutboxRoute{{Destination: "test"}})
+		require.ErrorIs(t, routed.Append(ctx, "Order-1", events), adapters.ErrNilOutboxStore)
+		agg := newOutboxTestOrderAggregate("1")
+		agg.CreateOrder("1")
+		require.ErrorIs(t, routed.SaveAggregate(ctx, agg), adapters.ErrNilOutboxStore)
+		require.Len(t, agg.UncommittedEvents(), 1)
+		require.Zero(t, agg.Version())
+		pos, err := store.GetLastPosition(ctx)
+		require.NoError(t, err)
+		require.Zero(t, pos)
+	})
+	t.Run("fallback schedule failure reflects committed aggregate", func(t *testing.T) {
+		store := New(&plainEventStoreAdapter{memory.NewAdapter()})
+		failed := errors.New("schedule failure")
+		outbox := &failingOutboxStore{OutboxStore: memory.NewOutboxStore(), scheduleErr: failed}
+		routed := NewEventStoreWithOutbox(store, outbox, []OutboxRoute{{Destination: "test"}})
+		agg := newOutboxTestOrderAggregate("1")
+		agg.CreateOrder("1")
+		require.ErrorIs(t, routed.SaveAggregate(ctx, agg), failed)
+		require.Equal(t, int64(1), agg.Version())
+		require.Equal(t, int64(1), agg.OriginalVersion())
+		require.Empty(t, agg.UncommittedEvents())
+		require.NoError(t, routed.SaveAggregate(ctx, agg))
+		records, err := store.LoadRaw(ctx, "Order-1", 0)
+		require.NoError(t, err)
+		require.Len(t, records, 1)
+	})
+}
+
+func TestOutboxRoutingBeforeWrite(t *testing.T) {
+	ctx := t.Context()
+	for _, adapter := range []adapters.EventStoreAdapter{memory.NewAdapter(), &plainEventStoreAdapter{memory.NewAdapter()}} {
+		t.Run(fmt.Sprintf("%T", adapter), func(t *testing.T) {
+			store := New(adapter)
+			outbox := memory.NewOutboxStore()
+			failed := errors.New("route failed")
+			reject := OutboxRoute{Destination: "reject", Transform: func(_ any, _ StoredEvent) ([]byte, error) { return nil, failed }}
+			routed := NewEventStoreWithOutbox(store, outbox, []OutboxRoute{{Destination: "test"}, reject})
+			agg := newOutboxTestOrderAggregate("1")
+			agg.CreateOrder("1")
+			require.ErrorIs(t, routed.SaveAggregate(ctx, agg), failed)
+			require.ErrorIs(t, routed.Append(ctx, "Order-1", agg.UncommittedEvents()), failed)
+			require.Len(t, agg.UncommittedEvents(), 1)
+			require.Zero(t, agg.Version())
+			pos, err := store.GetLastPosition(ctx)
+			require.NoError(t, err)
+			require.Zero(t, pos)
+			require.Zero(t, outbox.Count())
+			reject.Filter = func(_ any, stored StoredEvent) bool {
+				stored.Data[0] = '!'
+				stored.Metadata.Custom["key"] = "modified"
+				return false
+			}
+			routed = NewEventStoreWithOutbox(store, outbox, []OutboxRoute{reject, {Destination: "test"}})
+			md := Metadata{Custom: map[string]string{"key": "original"}}
+			require.NoError(t, routed.Append(ctx, "Order-1", agg.UncommittedEvents(), WithAppendMetadata(md)))
+			records, err := store.LoadRaw(ctx, "Order-1", 0)
+			require.NoError(t, err)
+			require.Len(t, records, 1)
+			require.JSONEq(t, `{"orderId":"1"}`, string(records[0].Data))
+			require.Equal(t, "original", records[0].Metadata.Custom["key"])
+			require.Equal(t, "original", md.Custom["key"])
+			require.Equal(t, 1, outbox.Count())
+		})
+	}
 }

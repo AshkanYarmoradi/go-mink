@@ -68,7 +68,7 @@ func (r *PostgresRepository[T]) updateJoined(ctx context.Context, exec dbExecuto
 }
 
 func (r *PostgresRepository[T]) buildJoinedUpdate(exec dbExecutor, id any, q JoinedUpdate, changes []mink.Assignment) (string, []any, error) {
-	key, err := r.mutationKey()
+	key, err := r.singleKey()
 	if err != nil {
 		return "", nil, err
 	}

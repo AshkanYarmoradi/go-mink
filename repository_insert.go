@@ -15,7 +15,7 @@ type ConditionalInserter[T any] interface {
 
 var _ ConditionalInserter[any] = (*InMemoryRepository[any])(nil)
 
-// InsertIfAbsent stores a shallow copy of model if its ID is not yet present.
+// InsertIfAbsent stores a snapshot of model if its ID is not yet present.
 func (r *InMemoryRepository[T]) InsertIfAbsent(ctx context.Context, model *T) (bool, error) {
 	if model == nil || r.getID == nil {
 		return false, fmt.Errorf("%w: InsertIfAbsent requires a model and an ID extractor", ErrInvalidQuery)

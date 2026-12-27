@@ -1,7 +1,8 @@
 # subject-erasure Specification
 
 ## Purpose
-TBD - created by archiving change gdpr-erasure-hardening. Update Purpose after archive.
+Let companion stores participate in subject erasure and report residual records within a verified scope.
+
 ## Requirements
 ### Requirement: SubjectErasable seam for non-event stores
 The `mink` package SHALL define an optional `SubjectErasable` interface —

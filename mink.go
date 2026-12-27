@@ -1,207 +1,121 @@
-// Package mink provides event sourcing and CQRS primitives for Go applications.
-//
-// go-mink is an Event Sourcing library for Go that makes it easy to build
-// applications using event sourcing patterns. It provides a simple API for
-// storing events, loading aggregates, and projecting read models.
+// Package mink provides event sourcing and CQRS primitives for Go.
 //
 // # Quick Start
 //
-// Create an event store with the in-memory adapter for development:
+// Applications choose a storage adapter and register event types before replay.
+// The in-memory adapter is process-local. For durable storage, use
+// [go-mink.dev/adapters/postgres.NewAdapter] with a connection string and
+// check [EventStore.Initialize] before accepting traffic.
 //
-//	import (
-//	    "go-mink.dev"
-//	    "go-mink.dev/adapters/memory"
-//	)
-//
+//	type Opened struct{ ID string }
 //	store := mink.New(memory.NewAdapter())
-//
-// For production, use the PostgreSQL adapter:
-//
-//	import (
-//	    "go-mink.dev"
-//	    "go-mink.dev/adapters/postgres"
-//	)
-//
-//	adapter, err := postgres.NewAdapter(ctx, connStr)
-//	if err != nil {
-//	    log.Fatal(err)
+//	defer store.Close()
+//	store.RegisterEvents(Opened{})
+//	if err := store.Initialize(ctx); err != nil {
+//		return err
 //	}
-//	store := mink.New(adapter)
+//	return store.Append(ctx, "Account-1", []any{Opened{ID: "1"}},
+//		mink.ExpectVersion(mink.NoStream))
 //
 // # Defining Events
 //
-// Events are simple structs that represent something that happened in your domain:
-//
-//	type OrderCreated struct {
-//	    OrderID    string `json:"orderId"`
-//	    CustomerID string `json:"customerId"`
-//	}
-//
-//	type ItemAdded struct {
-//	    OrderID  string  `json:"orderId"`
-//	    SKU      string  `json:"sku"`
-//	    Quantity int     `json:"quantity"`
-//	    Price    float64 `json:"price"`
-//	}
-//
-// Register events with the store so they can be serialized and deserialized:
-//
-//	store.RegisterEvents(OrderCreated{}, ItemAdded{})
+// Use data types representing domain facts. [EventStore.RegisterEvents] gives
+// the default JSON serializer a mapping from stored names to concrete values.
+// Historical types must be available to a fresh reader before replay.
 //
 // # Defining Aggregates
 //
-// Aggregates are domain objects that encapsulate business logic and generate events:
-//
-//	type Order struct {
-//	    mink.AggregateBase
-//	    CustomerID string
-//	    Items      []OrderItem
-//	    Status     string
-//	}
-//
-//	func NewOrder(id string) *Order {
-//	    return &Order{
-//	        AggregateBase: mink.NewAggregateBase(id, "Order"),
-//	    }
-//	}
-//
-//	func (o *Order) Create(customerID string) {
-//	    o.Apply(OrderCreated{OrderID: o.AggregateID(), CustomerID: customerID})
-//	    o.CustomerID = customerID
-//	    o.Status = "Created"
-//	}
-//
-//	func (o *Order) ApplyEvent(event interface{}) error {
-//	    switch e := event.(type) {
-//	    case OrderCreated:
-//	        o.CustomerID = e.CustomerID
-//	        o.Status = "Created"
-//	    case ItemAdded:
-//	        o.Items = append(o.Items, OrderItem{SKU: e.SKU, Quantity: e.Quantity, Price: e.Price})
-//	    }
-//	    // NOTE: Version is managed automatically by LoadAggregate and SaveAggregate.
-//	    // You do NOT need to call IncrementVersion() here.
-//	    return nil
-//	}
+// Implement [Aggregate] and optionally embed [AggregateBase]. Record new
+// events with [AggregateBase.Apply]. Use ApplyEvent to reconstruct state
+// without emitting new events during replay.
 //
 // # Saving and Loading Aggregates
 //
-// Save aggregates to persist their uncommitted events:
-//
-//	order := NewOrder("order-123")
-//	order.Create("customer-456")
-//	order.AddItem("SKU-001", 2, 29.99)
-//
-//	err := store.SaveAggregate(ctx, order)
-//
-// Load aggregates to rebuild state from events:
-//
-//	loaded := NewOrder("order-123")
-//	err := store.LoadAggregate(ctx, loaded)
-//	// loaded.Status == "Created"
-//	// loaded.Items contains the added item
-//	// loaded.Version() returns the number of events in the stream
+// [EventStore.LoadAggregate] replays a stream. [EventStore.SaveAggregate]
+// persists pending events with optimistic concurrency. Handle conflicts by
+// reloading state and deciding whether the operation is still appropriate.
 //
 // # Low-Level Event Operations
 //
-// Append events directly to a stream:
-//
-//	events := []interface{}{
-//	    OrderCreated{OrderID: "123", CustomerID: "456"},
-//	    ItemAdded{OrderID: "123", SKU: "SKU-001", Quantity: 2, Price: 29.99},
-//	}
-//	err := store.Append(ctx, "Order-123", events)
-//
-// Load events from a stream:
-//
-//	events, err := store.Load(ctx, "Order-123")
+// [EventStore.Load] returns decoded events. [EventStore.LoadRaw] returns
+// stored records after an exclusive stream version. [EventStore.ProcessStoredEvent]
+// applies the configured read pipeline to a stored record.
 //
 // # Optimistic Concurrency
 //
-// Use expected versions to prevent concurrent modifications:
-//
-//	// Create new stream (must not exist)
-//	err := store.Append(ctx, "Order-123", events, mink.ExpectVersion(mink.NoStream))
-//
-//	// Append to existing stream at specific version
-//	err := store.Append(ctx, "Order-123", events, mink.ExpectVersion(1))
-//
-// Version constants:
-//   - AnyVersion (-1): Skip version check
-//   - NoStream (0): Stream must not exist
-//   - StreamExists (-2): Stream must exist
+// Use [ExpectVersion] with [NoStream] for creation, [StreamExists] for an
+// existing stream, or a positive current version for compare-and-append.
+// [AnyVersion] skips the version condition.
 //
 // # Metadata
 //
-// Add metadata to events for tracing and multi-tenancy:
+// [WithAppendMetadata] supplies correlation, causation, user, tenant and
+// custom values. Applications are responsible for authorization and isolation.
 //
-//	metadata := mink.Metadata{}.
-//	    WithUserID("user-123").
-//	    WithCorrelationID("corr-456").
-//	    WithTenantID("tenant-789")
+// # Commands and CQRS
 //
-//	err := store.Append(ctx, "Order-123", events, mink.WithAppendMetadata(metadata))
-//
-// # Commands and CQRS (v0.2.0)
-//
-// Define commands to encapsulate user intentions:
-//
-//	type CreateOrder struct {
-//	    mink.CommandBase
-//	    CustomerID string `json:"customerId"`
-//	}
-//
-//	func (c CreateOrder) CommandType() string { return "CreateOrder" }
-//	func (c CreateOrder) Validate() error {
-//	    if c.CustomerID == "" {
-//	        return mink.NewValidationError("CustomerID", "required")
-//	    }
-//	    return nil
-//	}
-//
-// Create a command bus with middleware:
-//
-//	bus := mink.NewCommandBus()
-//	bus.Use(mink.ValidationMiddleware())
-//	bus.Use(mink.RecoveryMiddleware()) // or RecoveryMiddlewareWithOptions(mink.WithPanicCommandCapture(), ...) for raw details
-//	bus.Use(mink.LoggingMiddleware(logger, nil))
-//
-// Register command handlers:
-//
-//	bus.Register("CreateOrder", func(ctx context.Context, cmd mink.Command) (mink.CommandResult, error) {
-//	    c := cmd.(CreateOrder)
-//	    order := NewOrder(uuid.New().String())
-//	    order.Create(c.CustomerID)
-//	    if err := store.SaveAggregate(ctx, order); err != nil {
-//	        return mink.NewErrorResult(err), err
-//	    }
-//	    return mink.NewSuccessResult(order.AggregateID(), order.Version()), nil
-//	})
-//
-// Dispatch commands:
-//
-//	result, err := bus.Dispatch(ctx, CreateOrder{CustomerID: "cust-123"})
+// [CommandBus] dispatches commands through configured middleware. Applications
+// wire [ProjectionEngine] separately. Inline and live delivery require explicit
+// calls. Async processing requires feed and checkpoint capabilities.
 //
 // # Idempotency
 //
-// Prevent duplicate command processing with idempotency:
-//
-//	idempotencyStore := memory.NewIdempotencyStore()
-//	config := mink.DefaultIdempotencyConfig(idempotencyStore)
-//	bus.Use(mink.IdempotencyMiddleware(config))
-//
-// Make commands idempotent by implementing IdempotentCommand:
-//
-//	func (c CreateOrder) IdempotencyKey() string { return c.RequestID }
+// [IdempotencyMiddleware] can reuse a stored outcome for a scoped key. A
+// reservation does not combine an application's effects and result persistence
+// in one transaction. See [EffectiveIdempotencyKey] before migrating old keys.
 package mink
 
-// Version is the library version. It can be overridden at build time with
-// -ldflags "-X go-mink.dev.version=v1.2.3".
-var version = "1.0.0"
+import (
+	"runtime/debug"
+	"sync"
+)
 
-// Version returns the library version string.
+// version can be set with -ldflags "-X go-mink.dev.version=v1.2.3".
+var version string
+
+var embeddedVersion = sync.OnceValue(func() string {
+	info, _ := debug.ReadBuildInfo()
+	return moduleVersion(info)
+})
+
+// Version returns the explicit linker label or the go-mink module version
+// embedded in the binary. Local replacements and unversioned builds report dev.
 func Version() string {
-	return version
+	if version != "" {
+		return version
+	}
+	return embeddedVersion()
+}
+
+func moduleVersion(info *debug.BuildInfo) string {
+	const path = "go-mink.dev"
+	if info == nil {
+		return "dev"
+	}
+	mod := &info.Main
+	if mod.Path != path {
+		// In an application, the main module's version belongs to the caller.
+		mod = nil
+		for _, dep := range info.Deps {
+			if dep.Path == path {
+				mod = dep
+				break
+			}
+		}
+		if mod == nil {
+			return "dev"
+		}
+	}
+	if mod.Replace != nil {
+		mod = mod.Replace
+	}
+	if mod.Version == "" || mod.Version == "(devel)" {
+		return "dev"
+	}
+	if mod.Path != path {
+		return mod.Path + "@" + mod.Version
+	}
+	return mod.Version
 }
 
 // BuildStreamID creates a stream ID from an aggregate type and ID.

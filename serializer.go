@@ -36,12 +36,10 @@ type EventTypeRegistrar interface {
 // The shipped serializer/msgpack and serializer/protobuf serializers implement
 // it returning true; the default JSONSerializer returns false.
 //
-// It is consulted by New, together with adapters.JSONDataAdapter, so that
-// pairing a binary serializer with a JSON/JSONB-backed event store (such as the
-// PostgreSQL adapter) fails fast at construction with an actionable error
-// rather than deep in the driver on the first Append. A serializer that does
-// not implement this interface is assumed to produce JSON-compatible text (the
-// historical default), so existing custom serializers are unaffected.
+// New checks this alongside adapters.JSONDataAdapter. The standard Append
+// and SaveAggregate paths return ErrBinarySerializerUnsupported before a
+// write when a binary serializer is paired with JSON-only storage.
+// Serializers without this method are assumed to be JSON-compatible.
 type BinaryFormatReporter interface {
 	// BinaryFormat reports whether Serialize produces binary (non-JSON-text) output.
 	BinaryFormat() bool

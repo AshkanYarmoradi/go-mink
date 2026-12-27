@@ -47,6 +47,64 @@ func (m *mockPublisher) getPublished() []*adapters.OutboxMessage {
 	return result
 }
 
+type pausedPublisher struct {
+	started chan struct{}
+	resume  chan error
+}
+
+func (*pausedPublisher) Destination() string { return "test" }
+
+func (p *pausedPublisher) Publish(ctx context.Context, msgs []*adapters.OutboxMessage) error {
+	close(p.started)
+	select {
+	case err := <-p.resume:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestOutboxProcessorStaleWorkerCannotFinalize(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		oldErr error
+		newErr error
+		want   OutboxStatus
+	}{
+		{"late failure", errors.New("late failure"), nil, OutboxCompleted},
+		{"late success", nil, errors.New("current failure"), OutboxDeadLetter},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			store := memory.NewOutboxStore()
+			require.NoError(t, store.Schedule(ctx, []*OutboxMessage{{Destination: "test", MaxAttempts: 2}}))
+			pub := &pausedPublisher{started: make(chan struct{}), resume: make(chan error, 1)}
+			a := NewOutboxProcessor(store, WithPublisher(pub))
+			done := make(chan error, 1)
+			go func() { done <- a.processBatch(ctx) }()
+			select {
+			case <-pub.started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.Eventually(t, func() bool {
+				n, err := store.ReclaimStale(ctx, 0)
+				return err == nil && n == 1
+			}, time.Second, time.Millisecond)
+			next := newMockPublisher("test")
+			next.publishErr = tc.newErr
+			b := NewOutboxProcessor(store, WithPublisher(next))
+			require.NoError(t, b.processBatch(ctx))
+			b.runMaintenance(ctx)
+			require.Equal(t, 1, store.CountByStatus()[tc.want])
+			pub.resume <- tc.oldErr
+			require.ErrorIs(t, <-done, ErrOutboxClaimLost)
+			require.Equal(t, 1, store.CountByStatus()[tc.want])
+		})
+	}
+}
+
 func TestOutboxProcessor_StartStop(t *testing.T) {
 	store := memory.NewOutboxStore()
 	processor := NewOutboxProcessor(store,
@@ -656,7 +714,7 @@ func TestOutboxProcessor_ProcessBatch_MarkCompletedError(t *testing.T) {
 
 // failingMarkStore wraps memory.OutboxStore with failing mark methods.
 type failingMarkStore struct {
-	*memory.OutboxStore
+	OutboxStore
 	markCompletedErr error
 	markFailedErr    error
 }
@@ -702,7 +760,7 @@ func TestOutboxProcessor_ProcessBatch_MarkFailedError(t *testing.T) {
 	)
 
 	err = processor.processBatch(ctx)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, store.markFailedErr)
 
 	assert.NotEmpty(t, logger.errors)
 	assert.Contains(t, logger.errors[0], "Failed to mark message as failed")

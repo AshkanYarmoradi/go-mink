@@ -28,7 +28,7 @@ func (r *PostgresRepository[T]) backfillPage(ctx context.Context, exec dbExecuto
 	if limit <= 0 || reflect.TypeFor[T]().Kind() != reflect.Struct {
 		return nil, fmt.Errorf("%w: backfill requires a positive limit and a struct model", mink.ErrInvalidQuery)
 	}
-	key, err := r.mutationKey()
+	key, err := r.singleKey()
 	if err != nil {
 		return nil, err
 	}

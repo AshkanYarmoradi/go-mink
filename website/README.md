@@ -22,6 +22,20 @@ complete examples displayed on the homepage. The snippets are function excerpts;
 the accompanying source includes event types, imports, setup, and error handling.
 PostgreSQL setup is compiled, but running it requires `DATABASE_URL` and the `-postgres` flag.
 
+## Maintaining technical references
+
+Use [the architecture map](docs/getting-started/architecture.md) to locate
+implementations. Check method signatures, transaction owners, error paths and
+the real adapter tests before changing a support claim. Cross-check
+[the adapter matrix](docs/core/adapters.md) and
+[the contributor guide](docs/guide/implementing-an-adapter.md).
+Decision records preserve rationale. The [implementation review](docs/advanced/architecture-review.md)
+is tied to a specific release.
+
+The snippet check covers the homepage. Compile complete tutorial examples
+separately. Use the document ID shown by Docusaurus in `sidebars.ts` and check
+the generated links, including old redirects, after changing a heading or route.
+
 ## Design and content
 
 - `src/components/Landing/`: event explorer, install command, and code tabs.

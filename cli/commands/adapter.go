@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -16,7 +17,8 @@ import (
 	"go-mink.dev/cli/config"
 )
 
-// CLIAdapter combines all adapter interfaces needed by CLI commands.
+// CLIAdapter preserves the original full set of CLI operations for callers
+// of CreateAdapter. Individual commands request only their own capabilities.
 type CLIAdapter interface {
 	adapters.EventStoreAdapter
 	adapters.StreamQueryAdapter
@@ -56,6 +58,12 @@ func NewAdapterFactory(cfg *config.Config) (*AdapterFactory, error) {
 // CreateAdapter creates the appropriate adapter based on the driver configuration.
 // For PostgreSQL, it validates the connection with a short timeout to fail fast on invalid URLs.
 func (f *AdapterFactory) CreateAdapter(ctx context.Context) (CLIAdapter, error) {
+	adapter, _, err := openCapability[CLIAdapter](f.open(ctx))
+	return adapter, err
+}
+
+// open returns the backend without assuming a CLI feature set.
+func (f *AdapterFactory) open(ctx context.Context) (adapters.EventStoreAdapter, error) {
 	ctx = ensureContext(ctx)
 
 	switch f.config.Database.Driver {
@@ -108,42 +116,57 @@ func ensureContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-// createAdapterCleanup returns a cleanup function for closing adapters.
-func createAdapterCleanup(adapter CLIAdapter) func() {
-	return func() {
-		if closer, ok := adapter.(interface{ Close() error }); ok {
-			_ = closer.Close()
-		}
+// openCapability closes an incompatible backend before the caller can use it.
+// Only the owner of the outer adapter closes it, even for wrapped operations.
+func openCapability[T any](backend adapters.EventStoreAdapter, err error) (T, func(), error) {
+	var zero T
+	if err != nil {
+		return zero, nil, err
 	}
+	closeBackend := createAdapterCleanup(backend)
+	value, ok := adapters.Resolve[T](backend)
+	if !ok {
+		closeBackend()
+		return zero, nil, fmt.Errorf("database driver %T does not support %s", backend, reflect.TypeFor[T]())
+	}
+	return value, closeBackend, nil
 }
 
-// getAdapterWithConfig loads config and creates an adapter with cleanup function.
-// This is the primary function - getAdapter is a convenience wrapper.
-func getAdapterWithConfig(ctx context.Context) (CLIAdapter, *config.Config, func(), error) {
-	ctx = ensureContext(ctx)
+func createAdapterCleanup(adapter adapters.EventStoreAdapter) func() {
+	return func() { _ = adapter.Close() }
+}
 
-	cfg, _, err := loadConfig()
-	if err != nil {
-		return nil, nil, nil, configSearchError(err)
-	}
-
+func configuredCapability[T any](ctx context.Context, cfg *config.Config) (T, func(), error) {
 	factory, err := NewAdapterFactory(cfg)
 	if err != nil {
-		return nil, nil, nil, err
+		var zero T
+		return zero, nil, err
 	}
-
-	adapter, err := factory.CreateAdapter(ctx)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	return adapter, cfg, createAdapterCleanup(adapter), nil
+	return openCapability[T](factory.open(ctx))
 }
 
-// getAdapter is a convenience wrapper that returns adapter without config.
+func capabilityWithConfig[T any](ctx context.Context) (T, *config.Config, func(), error) {
+	cfg, _, err := loadConfig()
+	if err != nil {
+		var zero T
+		return zero, nil, nil, configSearchError(err)
+	}
+	value, cleanup, err := configuredCapability[T](ctx, cfg)
+	return value, cfg, cleanup, err
+}
+
+func getCapability[T any](ctx context.Context) (T, func(), error) {
+	value, _, cleanup, err := capabilityWithConfig[T](ctx)
+	return value, cleanup, err
+}
+
+func getAdapterWithConfig(ctx context.Context) (CLIAdapter, *config.Config, func(), error) {
+	return capabilityWithConfig[CLIAdapter](ctx)
+}
+
 func getAdapter(ctx context.Context) (CLIAdapter, func(), error) {
-	adapter, _, cleanup, err := getAdapterWithConfig(ctx)
-	return adapter, cleanup, err
+	value, _, cleanup, err := getAdapterWithConfig(ctx)
+	return value, cleanup, err
 }
 
 // configSearchError converts a config.FindConfig failure into the error a command
@@ -210,12 +233,21 @@ func loadConfigOrDefaultWithRoot() (*config.Config, string, string, error) {
 // This consolidates the repeated pattern of loading config, checking for memory driver,
 // and creating the adapter used across migrate up/down/status commands.
 type MigrationEnv struct {
+	// Adapter is retained for full-featured backends.
 	Adapter       CLIAdapter
+	migrations    adapters.MigrationAdapter
 	Config        *config.Config
 	Cwd           string
 	MigrationsDir string
 	atomic        adapters.AtomicMigrationAdapter
 	cleanup       func()
+}
+
+func (e *MigrationEnv) migrationAdapter() adapters.MigrationAdapter {
+	if e.Adapter != nil {
+		return e.Adapter
+	}
+	return e.migrations
 }
 
 // Close cleans up the MigrationEnv resources.
@@ -237,13 +269,14 @@ func SetupMigrationEnv(ctx context.Context) (*MigrationEnv, bool, error) {
 		return nil, true, nil
 	}
 
-	adapter, cleanup, err := getAdapter(ctx)
+	adapter, cleanup, err := configuredCapability[adapters.MigrationAdapter](ctx, cfg)
 	if err != nil {
 		return nil, false, err
 	}
 
+	full, _ := adapter.(CLIAdapter)
 	return &MigrationEnv{
-		Adapter:       adapter,
+		Adapter: full, migrations: adapter,
 		Config:        cfg,
 		Cwd:           cwd,
 		MigrationsDir: filepath.Join(cwd, cfg.Database.MigrationsDir),
@@ -268,9 +301,11 @@ const (
 // DiagnosticEnv holds the environment for diagnostic checks that need database access.
 // This consolidates the repeated pattern of checking config, memory driver, and DB URL.
 type DiagnosticEnv struct {
-	Adapter CLIAdapter
-	Config  *config.Config
-	cleanup func()
+	// Adapter is retained for full-featured backends.
+	Adapter     CLIAdapter
+	diagnostics adapters.DiagnosticAdapter
+	Config      *config.Config
+	cleanup     func()
 }
 
 // Close cleans up the DiagnosticEnv resources.
@@ -310,13 +345,14 @@ func SetupDiagnosticEnv(ctx context.Context) (*DiagnosticEnv, DiagnosticSkipReas
 		return nil, DiagnosticSkipNoDBURL, nil
 	}
 
-	adapter, cleanup, err := getAdapter(ctx)
+	adapter, cleanup, err := configuredCapability[adapters.DiagnosticAdapter](ctx, cfg)
 	if err != nil {
 		return nil, DiagnosticNotSkipped, err
 	}
 
+	full, _ := adapter.(CLIAdapter)
 	return &DiagnosticEnv{
-		Adapter: adapter,
+		Adapter: full, diagnostics: adapter,
 		Config:  cfg,
 		cleanup: cleanup,
 	}, DiagnosticNotSkipped, nil

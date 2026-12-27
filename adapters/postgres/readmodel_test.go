@@ -925,7 +925,7 @@ func TestPostgresRepository_SimpleModel(t *testing.T) {
 
 	schema := createReadModelTestSchema(t, db)
 
-	// Test without db tags - should use snake_case and first field as PK
+	// Without tags, use snake_case and the default ID field.
 	repo, err := NewPostgresRepository[SimpleModel](db,
 		WithReadModelSchema(schema),
 		WithTableName("simple_models"),
@@ -1099,35 +1099,6 @@ func TestGoTypeToSQL(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := goTypeToSQL(reflect.TypeOf(tt.goType))
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-func TestDefaultForType(t *testing.T) {
-	tests := []struct {
-		sqlType  string
-		expected string
-	}{
-		{"TEXT", "''"},
-		{"VARCHAR", "''"},
-		{"INTEGER", "0"},
-		{"BIGINT", "0"},
-		{"SMALLINT", "0"},
-		{"REAL", "0"},
-		{"DOUBLE PRECISION", "0"},
-		{"BOOLEAN", "false"},
-		{"TIMESTAMPTZ", "NOW()"},
-		{"TIMESTAMP", "NOW()"},
-		{"JSONB", "'{}'"},
-		{"JSON", "'{}'"},
-		{"BYTEA", "'\\x'::bytea"},
-		{"UNKNOWN_TYPE", "''"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.sqlType, func(t *testing.T) {
-			result := defaultForType(tt.sqlType)
 			assert.Equal(t, tt.expected, result)
 		})
 	}

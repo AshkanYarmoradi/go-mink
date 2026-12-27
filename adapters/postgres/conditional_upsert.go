@@ -118,7 +118,9 @@ func (r *PostgresRepository[T]) conflictValue(field string, v any, scope relatio
 	if _, ok := v.(mink.IntegerExpression); ok {
 		return "", fmt.Errorf("%w: use IncrementIf for conditional increments", mink.ErrInvalidQuery)
 	}
-	literal, err := mink.PrepareAssignments[T](r.columns[r.idIndex], []mink.Assignment{mink.Set(field, v)})
+	// prepareConflict already protected the full key and validated the target.
+	// Normalize this literal without assuming the model has a scalar ID.
+	literal, _, err := mink.PrepareInsert[T]([]mink.Assignment{mink.Set(field, v)}, nil)
 	if err != nil {
 		return "", err
 	}

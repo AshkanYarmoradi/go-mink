@@ -74,8 +74,8 @@ func TestPostgresAdapter_LoadFromPosition_SafeWatermark(t *testing.T) {
 		_, err = adapter.Append(ctx, "hi2", []adapters.EventRecord{{Type: "E", Data: []byte(`{}`)}}, mink.NoStream)
 		require.NoError(t, err)
 
-		got, err := adapter.LoadFromPosition(ctx, before, 100)
-		require.NoError(t, err)
-		require.NotEmpty(t, got, "delivery must not stall on a rolled-back permanent gap")
+		got := awaitPageAfterRollback(t, adapter, before)
+		require.Len(t, got, 1)
+		require.Equal(t, "hi2", got[0].StreamID)
 	})
 }

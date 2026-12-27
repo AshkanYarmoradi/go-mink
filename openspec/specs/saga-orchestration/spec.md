@@ -1,7 +1,8 @@
 # saga-orchestration Specification
 
 ## Purpose
-TBD - created by archiving change fix-review-correctness-bugs. Update Purpose after archive.
+Coordinate retries, persisted workflow state and failure handling across event-driven steps.
+
 ## Requirements
 ### Requirement: Saga retry attempts are at least one
 `WithSagaRetryAttempts(n)` SHALL clamp the configured attempts to a minimum of 1, so a

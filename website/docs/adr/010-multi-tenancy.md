@@ -58,11 +58,11 @@ func FilterByTenantID(tenantID string) ExportFilter
 func WithTenantKeyResolver(resolver func(tenantID string) string) EncryptionOption
 ```
 
-Inside the library the tenant id feeds exactly these places:
+These components consume a tenant ID in different ways.
 
 | Component | What it does with the tenant |
 |-----------|------------------------------|
-| `IdempotencyMiddleware` | `DefaultIdempotencyScope` prefixes every idempotency key with `TenantIDFromContext(ctx)` (`tenant\|key`), so two principals presenting the same client-supplied key cannot replay or suppress each other's commands. |
+| `IdempotencyMiddleware` | `DefaultIdempotencyScope` uses the context tenant. A nonempty scope is encoded as its byte length, a colon, the scope, a pipe and the key. Users in the same tenant share a scope by default. |
 | `AuditMiddleware` | Records `TenantIDFromContext(ctx)` on every `AuditEntry`. |
 | Field-level encryption | `WithTenantKeyResolver` maps the **event's** `Metadata.TenantID` (not the context) to the master key that wraps its fields. |
 
@@ -155,7 +155,7 @@ WHERE metadata->>'tenantId' = 'tenant-abc';
 2. **Bug Risk**: Forgetting to stamp or filter exposes data — the library does not catch it
 3. **Index Size**: Tenant index adds storage overhead
 4. **No Physical Isolation**: All data in the same tables
-5. **Shared-key blast radius**: With `WithTenantKeyResolver`, crypto-shredding one subject revokes the whole tenant's key (see `WithSharedKeyGuard`)
+5. **Shared-key blast radius**: Revoking a shared tenant key affects all subjects using it. Configure a shared-key guard and review the [erasure workflow](/docs/security#blast-radius-guard-per-tenant-keys).
 
 ### Neutral
 
@@ -199,11 +199,14 @@ Separate database connections per tenant.
 
 ```go
 // Good for: Maximum isolation, enterprise customers
-adapters := map[string]*postgres.Adapter{
+tenantStores := map[string]*postgres.PostgresAdapter{
     "tenant-1": adapter1, // postgres.NewAdapter(connStr1)
     "tenant-2": adapter2, // postgres.NewAdapter(connStr2)
 }
-adapter := adapters[mink.TenantIDFromContext(ctx)] // the verified tenant picks the store
+adapter, ok := tenantStores[mink.TenantIDFromContext(ctx)]
+if !ok || adapter == nil {
+    return errors.New("tenant store unavailable")
+}
 ```
 
 ## Example Implementation

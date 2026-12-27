@@ -236,6 +236,7 @@ func (p *Product) Create(sku, name, description string, price float64, initialSt
 	}
 
 	// Apply event
+	now := time.Now()
 	p.Apply(ProductCreated{
 		ProductID:    p.AggregateID(),
 		SKU:          sku,
@@ -243,7 +244,7 @@ func (p *Product) Create(sku, name, description string, price float64, initialSt
 		Description:  description,
 		Price:        price,
 		InitialStock: initialStock,
-		CreatedAt:    time.Now(),
+		CreatedAt:    now,
 	})
 
 	// Update state
@@ -252,7 +253,7 @@ func (p *Product) Create(sku, name, description string, price float64, initialSt
 	p.Description = description
 	p.Price = price
 	p.AvailableStock = initialStock
-	p.CreatedAt = time.Now()
+	p.CreatedAt = now
 
 	return nil
 }
@@ -323,11 +324,12 @@ func (p *Product) ReserveStock(orderID string, quantity int) error {
 		return ErrInsufficientStock
 	}
 
+	now := time.Now()
 	p.Apply(StockReserved{
 		ProductID:  p.AggregateID(),
 		Quantity:   quantity,
 		OrderID:    orderID,
-		ReservedAt: time.Now(),
+		ReservedAt: now,
 	})
 
 	p.AvailableStock -= quantity
@@ -335,7 +337,7 @@ func (p *Product) ReserveStock(orderID string, quantity int) error {
 	p.Reservations[orderID] = &Reservation{
 		OrderID:    orderID,
 		Quantity:   quantity,
-		ReservedAt: time.Now(),
+		ReservedAt: now,
 	}
 
 	return nil
@@ -651,14 +653,15 @@ func (c *Cart) Create(customerID string) error {
 		return ErrCartAlreadyExists
 	}
 
+	now := time.Now()
 	c.Apply(CartCreated{
 		CartID:     c.AggregateID(),
 		CustomerID: customerID,
-		CreatedAt:  time.Now(),
+		CreatedAt:  now,
 	})
 
 	c.CustomerID = customerID
-	c.CreatedAt = time.Now()
+	c.CreatedAt = now
 	return nil
 }
 
@@ -1131,6 +1134,7 @@ func (o *Order) Place(customerID, cartID string, items []OrderLineItem,
 	tax := subtotal * taxRate
 	total := subtotal + shippingCost + tax
 
+	now := time.Now()
 	o.Apply(OrderPlaced{
 		OrderID:         o.AggregateID(),
 		CustomerID:      customerID,
@@ -1141,7 +1145,7 @@ func (o *Order) Place(customerID, cartID string, items []OrderLineItem,
 		ShippingCost:    shippingCost,
 		Tax:             tax,
 		TotalAmount:     total,
-		PlacedAt:        time.Now(),
+		PlacedAt:        now,
 	})
 
 	// Update state
@@ -1154,7 +1158,7 @@ func (o *Order) Place(customerID, cartID string, items []OrderLineItem,
 	o.Tax = tax
 	o.TotalAmount = total
 	o.Status = StatusPending
-	o.PlacedAt = time.Now()
+	o.PlacedAt = now
 
 	return nil
 }
@@ -1447,6 +1451,7 @@ func TestProduct_Create(t *testing.T) {
 				Description:  "A fine widget",
 				Price:        29.99,
 				InitialStock: 100,
+				CreatedAt:    p.CreatedAt,
 			})
 	})
 
@@ -1530,19 +1535,28 @@ func TestCart_AddItem(t *testing.T) {
 	t.Run("can add item to cart", func(t *testing.T) {
 		c := cart.NewCart("CART-001")
 
-		bdd.Given(t, c,
+		fixture := bdd.Given(t, c,
 			cart.CartCreated{CartID: "CART-001", CustomerID: "CUST-001"},
 		).
 			When(func() error {
 				return c.AddItem("PROD-001", "Widget", 2, 29.99)
-			}).
-			Then(cart.ItemAddedToCart{
-				CartID:      "CART-001",
-				ProductID:   "PROD-001",
-				ProductName: "Widget",
-				Quantity:    2,
-				UnitPrice:   29.99,
 			})
+		events := c.UncommittedEvents()
+		if len(events) != 1 {
+			t.Fatalf("expected one event, got %d", len(events))
+		}
+		added, ok := events[0].(cart.ItemAddedToCart)
+		if !ok || added.AddedAt.IsZero() {
+			t.Fatalf("expected a timestamped ItemAddedToCart, got %+v", events[0])
+		}
+		fixture.Then(cart.ItemAddedToCart{
+			AddedAt:     added.AddedAt,
+			CartID:      "CART-001",
+			ProductID:   "PROD-001",
+			ProductName: "Widget",
+			Quantity:    2,
+			UnitPrice:   29.99,
+		})
 	})
 
 	t.Run("adding same item increases quantity", func(t *testing.T) {

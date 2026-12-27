@@ -6,8 +6,8 @@ import (
 	mink "go-mink.dev"
 )
 
-// declaredKey requires an explicit single-column primary key. The repository
-// fallback to the first field is insufficient to establish uniqueness for
+// declaredKey requires an explicit single-column primary key. A
+// configured ID field is insufficient to establish uniqueness for
 // externally managed tables. Their schema must enforce the declared key.
 func (r Relation) declaredKey() (string, error) {
 	if r.model == nil || r.key == nil {

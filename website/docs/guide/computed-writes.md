@@ -71,7 +71,8 @@ including a bulk patch. PostgreSQL reports SQLSTATE `22003`.
 
 For an existing table with a primary key on `(day, key_hash)`, disable
 automatic migration. The explicit conflict target also works with a matching
-unique index. Ordinary ID-based operations require a single unique key.
+unique index. ID-based operations on this model return `mink.ErrInvalidQuery`
+before SQL execution because neither component identifies a row alone.
 
 ```go
 type Counter struct {

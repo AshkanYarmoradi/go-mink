@@ -85,8 +85,7 @@ func (p queuePatch) keyGuard(target Relation, key map[string]string, guard Condi
 	return And(conditions...), nil
 }
 
-// Require explicit keys on queue models. A repository's default first column
-// cannot establish the complete key of an externally managed table.
+// Queue models must declare their complete key with pk tags.
 func (r *PostgresRepository[T]) queueKeys() ([]string, error) {
 	var keys []string
 	for _, col := range r.tableSchema.Columns {

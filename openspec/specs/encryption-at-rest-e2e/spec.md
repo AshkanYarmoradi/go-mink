@@ -1,7 +1,8 @@
 # encryption-at-rest-e2e Specification
 
 ## Purpose
-TBD - created by archiving change end-to-end-test-coverage. Update Purpose after archive.
+Verify stored field protection and the normal read pipeline against real PostgreSQL rows.
+
 ## Requirements
 ### Requirement: Field encryption is verified ciphertext-at-rest on PostgreSQL
 There SHALL be an end-to-end test that saves an aggregate with configured encrypted fields to a PostgreSQL store, reads the raw `data` column directly from the database and asserts the encrypted field values are ciphertext (the plaintext does not appear), and then `LoadAggregate`/`Load` transparently decrypts them. The encryption metadata MUST live in `Metadata.Custom` (no DB-schema change), and an unencrypted store MUST incur zero overhead. The suite SHALL be provider-parameterized and run against `encryption/local` by default.

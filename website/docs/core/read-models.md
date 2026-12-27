@@ -9,26 +9,19 @@ sidebar_position: 5
 
 ## Overview
 
-Projections transform events into optimized read models. go-mink supports three projection strategies:
+A projection turns stored events into a view. Choose the delivery path by
+how the application will recover when a handler fails.
 
-```
-Events Stream                    Read Models
-┌─────────────┐
-│ OrderCreated│──┐              ┌─────────────────┐
-├─────────────┤  │  Inline      │ OrderSummary    │
-│ ItemAdded   │──┼─────────────►│ (same tx)       │
-├─────────────┤  │              └─────────────────┘
-│ ItemAdded   │──┤
-├─────────────┤  │              ┌─────────────────┐
-│ OrderShipped│──┼──────────────│ ShippingReport  │
-└─────────────┘  │  Async       │ (background)    │
-                 │              └─────────────────┘
-                 │
-                 │              ┌─────────────────┐
-                 └──────────────│ LiveDashboard   │
-                    Live        │ (real-time)     │
-                                └─────────────────┘
-```
+| Mode | Who supplies events | Recovery |
+| --- | --- | --- |
+| Inline | Caller invokes `ProcessInlineProjections` synchronously | Handle the returned error and replay safely. |
+| Async | Engine polls the adapter's global feed | Resume from a checkpoint and tolerate duplicate delivery. |
+| Live | Caller invokes `NotifyLiveProjections` | Refresh the view after missed notifications. |
+
+`EventStore.Append` and `SaveAggregate` do not dispatch inline or live
+projections. Registering a projection does not make the event write and
+read-model update atomic. A repository bound with `WithTx` shares only
+the database transaction the caller actually passes to it.
 
 ## Projection Interfaces
 
@@ -42,30 +35,31 @@ type Projection interface {
     Name() string
 
     // HandledEvents returns the list of event types this projection handles
-    HandledEvents() []string
-
-    // Apply processes a single event
-    Apply(ctx context.Context, event StoredEvent) error
+    HandledEvents() []string // Empty means all event types.
 }
 ```
 
 ### 1. Inline Projections
 
-Updated synchronously when events are appended - **strongly consistent**.
+Call the engine with the events to process. It waits for each applicable
+handler and returns on the first failure. Earlier handlers may have written
+data already. An error cannot undo a committed append. The following
+example assumes ordered JSON events delivered once. For replay, make each
+change idempotent, for example by checking the stream version on the row.
 
 ```go
 type InlineProjection interface {
     Projection
-    // Inline projections are processed in the same execution context
+    Apply(ctx context.Context, event StoredEvent) error
 }
 
 // Example: Order Summary projection using ProjectionBase
 type OrderSummaryProjection struct {
     mink.ProjectionBase  // Embeds name and handled events
-    repo *mink.InMemoryRepository[OrderSummary]
+    repo mink.ReadModelRepository[OrderSummary]
 }
 
-func NewOrderSummaryProjection(repo *mink.InMemoryRepository[OrderSummary]) *OrderSummaryProjection {
+func NewOrderSummaryProjection(repo mink.ReadModelRepository[OrderSummary]) *OrderSummaryProjection {
     return &OrderSummaryProjection{
         ProjectionBase: mink.NewProjectionBase("OrderSummary",
             "OrderCreated", "ItemAdded", "OrderShipped"),
@@ -113,141 +107,122 @@ func (p *OrderSummaryProjection) Apply(ctx context.Context, event mink.StoredEve
 
 ### 2. Async Projections
 
-Processed in the background - **eventually consistent** but more scalable.
+A worker polls for stored events, filters by type and invokes
+`ApplyBatch`. Embedding `AsyncProjectionBase` supplies an `ApplyBatch`
+that returns `mink.ErrNotImplemented`. The engine then calls `Apply` for
+each matching event in order. Set the batch size in `AsyncOptions`.
 
 ```go
 type AsyncProjection interface {
     Projection
-
-    // Batch processing for efficiency
+    Apply(ctx context.Context, event StoredEvent) error
     ApplyBatch(ctx context.Context, events []StoredEvent) error
-
-    // Batch configuration
-    BatchSize() int
 }
 
-// Example using AsyncProjectionBase
 type AnalyticsProjection struct {
     mink.AsyncProjectionBase
-    db *sql.DB
+    record func(context.Context, mink.StoredEvent) error
 }
 
-func NewAnalyticsProjection(db *sql.DB) *AnalyticsProjection {
+func NewAnalyticsProjection(record func(context.Context, mink.StoredEvent) error) *AnalyticsProjection {
     return &AnalyticsProjection{
-        AsyncProjectionBase: mink.NewAsyncProjectionBase(
-            "Analytics",
-            100, // batch size
-            "OrderCreated", "OrderCompleted",
-        ),
-        db: db,
+        AsyncProjectionBase: mink.NewAsyncProjectionBase("Analytics", "OrderCreated"),
+        record: record,
     }
 }
 
-func (p *AnalyticsProjection) ApplyBatch(ctx context.Context, events []mink.StoredEvent) error {
-    tx, _ := p.db.BeginTx(ctx, nil)
-    defer tx.Rollback()
-
-    for _, event := range events {
-        switch event.Type {
-        case "OrderCreated":
-            tx.Exec(`
-                INSERT INTO daily_stats (date, order_count)
-                VALUES ($1, 1)
-                ON CONFLICT (date) DO UPDATE
-                SET order_count = daily_stats.order_count + 1
-            `, event.Timestamp.Truncate(24*time.Hour))
-        }
-    }
-
-    return tx.Commit()
+func (p *AnalyticsProjection) Apply(ctx context.Context, event mink.StoredEvent) error {
+    return p.record(ctx, event)
 }
 ```
 
+Use a durable, idempotent `record` function. For example, store one row per
+event ID with `InsertIfAbsent` and derive totals from those rows. The
+checkpoint is a separate write. A handler can succeed before a checkpoint
+fails, or a later event in the batch can fail. The same events can then
+be delivered again.
+
 ### 3. Live Projections
 
-Real-time subscriptions for dashboards and notifications.
+Live delivery is best effort. Only running workers receive new
+notifications. A stopped or paused worker misses events and has no
+automatic catch-up. A full buffer can block the caller until space is
+available, the worker stops or the context is cancelled. Keep
+`OnEvent` short and arrange a way to refresh the dashboard.
 
 ```go
 type LiveProjection interface {
     Projection
-
-    // Called for each event in real-time
     OnEvent(ctx context.Context, event StoredEvent)
+    IsTransient() bool
 }
 
-// Example using LiveProjectionBase
 type DashboardProjection struct {
     mink.LiveProjectionBase
+    latest atomic.Uint64 // sync/atomic
 }
 
 func NewDashboardProjection() *DashboardProjection {
     return &DashboardProjection{
-        LiveProjectionBase: mink.NewLiveProjectionBase(
-            "Dashboard",
-            "OrderCreated", "OrderShipped",
-        ),
+        LiveProjectionBase: mink.NewLiveProjectionBase("Dashboard", true,
+            "OrderCreated", "OrderShipped"),
     }
 }
 
 func (p *DashboardProjection) OnEvent(ctx context.Context, event mink.StoredEvent) {
-    p.Send(fmt.Sprintf("Event %s on stream %s", event.Type, event.StreamID))
-}
-
-// Consume updates
-func (p *DashboardProjection) Updates() <-chan string {
-    return p.LiveProjectionBase.Updates()
+    p.latest.Store(event.GlobalPosition)
 }
 ```
 
 ## Projection Engine
 
-The `ProjectionEngine` orchestrates all projection types:
+Register handlers before starting the engine. The example uses a memory
+checkpoint store for one process. A production worker needs a durable
+store across restarts. For async polling alone, `mink.WithCheckpointAdapter`
+accepts the two-method `adapters.CheckpointAdapter`. Use a full
+`mink.CheckpointStore` for rebuilds.
 
 ```go
-// Create checkpoint store for async projections
 checkpointStore := memory.NewCheckpointStore()
+engine := mink.NewProjectionEngine(store, mink.WithCheckpointStore(checkpointStore))
 
-// Create projection engine
-engine := mink.NewProjectionEngine(store,
-    mink.WithCheckpointStore(checkpointStore),
-)
-
-// Register inline projection (synchronous)
 summaryProjection := NewOrderSummaryProjection(repo)
 if err := engine.RegisterInline(summaryProjection); err != nil {
-    log.Fatal(err)
+    return err
 }
-
-// Register async projection (background)
-analyticsProjection := NewAnalyticsProjection(db)
-if err := engine.RegisterAsync(analyticsProjection, mink.AsyncOptions{
-    BatchSize:    100,
-    PollInterval: time.Second,
-    // ExponentialBackoffRetry(maxRetries, baseDelay, maxDelay) — see "Retry Policy" below.
-    RetryPolicy:  mink.ExponentialBackoffRetry(3, 100*time.Millisecond, 5*time.Second),
-    // Optional resilience knobs (see the subsections below): ErrorClassifier for
-    // transient-vs-poison classification, RestartPolicy for Faulted-worker self-healing.
-}); err != nil {
-    log.Fatal(err)
+analyticsProjection := NewAnalyticsProjection(record)
+opts := mink.DefaultAsyncOptions()
+opts.PollInterval = time.Second
+opts.RetryPolicy = mink.ExponentialBackoffRetry(3, 100*time.Millisecond, 5*time.Second)
+if err := engine.RegisterAsync(analyticsProjection, opts); err != nil {
+    return err
 }
-
-// Register live projection (real-time)
-dashboardProjection := NewDashboardProjection()
-if err := engine.RegisterLive(dashboardProjection); err != nil {
-    log.Fatal(err)
+if err := engine.RegisterLive(NewDashboardProjection()); err != nil {
+    return err
 }
-
-// Start the engine
 if err := engine.Start(ctx); err != nil {
-    log.Fatal(err)
+    return err
 }
-defer engine.Stop(ctx)
+// Keep the engine running for the service lifetime. Call engine.Stop
+// with a fresh shutdown context and check its error on exit.
+```
 
-// Process events through projections
-events, _ := store.LoadRaw(ctx, streamID, 0)
-engine.ProcessInlineProjections(ctx, events)
+For each new batch the application owns, supply only those events.
+Reloading an entire stream after each append would repeat earlier changes.
+
+```go
+if err := engine.ProcessInlineProjections(ctx, events); err != nil {
+    return err
+}
 engine.NotifyLiveProjections(ctx, events)
 ```
+
+An explicit `AsyncOptions` replaces the defaults. To change one setting,
+start with `opts := mink.DefaultAsyncOptions()` and edit it before registration.
+Async processing requires the adapter's global-position feed. Inline, async
+and live handlers receive serialized `StoredEvent.Data`. The engine decrypts
+handled events with the store's configured field encryption. It does not run
+the full upcast and deserialize pipeline on their behalf.
 
 :::note Panics in inline projections
 A panic inside an inline projection's `Apply` is recovered by
@@ -256,7 +231,7 @@ value reduced to `mink.PanicValueSummary` — its type, plus the message only fo
 error), and returned as a `*ProjectionError` (`errors.Is(err, mink.ErrProjectionFailed)`)
 that names the projection and event but never the payload — the same contract the async
 and live paths have, which likewise log and wrap only the summary (visible for async
-workers as `ProjectionStatus.Error`) — instead of unwinding into the caller's append.
+workers as `ProjectionStatus.Error`) — so the caller can handle the failure explicitly.
 :::
 
 ### Idle polling
@@ -270,11 +245,17 @@ period can wait up to the cap before the worker notices it.
 
 ### Poison-event handling
 
-By default an async projection that keeps failing on the same event exhausts its
-retry budget and stops in the `Faulted` state, blocking all later events. Set
-`AsyncOptions.OnPoisonEvent` to skip (dead-letter) the offending event and keep
-the projection moving. Return `nil` to advance past the event; return an error to
-stop the worker.
+Without a poison handler, an exhausted retry budget faults the worker.
+For per-event handling, return an error from `OnPoisonEvent` to stop, or
+return nil after recording the failed event durably to continue.
+
+:::warning Skipping after ApplyBatch
+A failed `ApplyBatch` with multiple matching events identifies no individual
+failed event. The worker retries or faults without invoking `OnPoisonEvent`.
+Use an atomic or replay-safe batch handler. For per-event skipping, return
+`mink.ErrNotImplemented` from `ApplyBatch` to use sequential `Apply`, or set
+the batch size to one.
+:::
 
 Field-encrypted events that can no longer be decrypted — a crypto-shredded key
 (`mink.ErrKeyRevoked`), a tampered envelope (`mink.ErrDecryptionFailed`) — take the
@@ -292,11 +273,8 @@ engine.RegisterAsync(analyticsProjection, mink.AsyncOptions{
     BatchSize:   100,
     MaxRetries:  3,
     OnPoisonEvent: func(ctx context.Context, event mink.StoredEvent, cause error) error {
-        // Record it for later inspection, then skip so the projection continues.
-        log.Printf("dead-lettering poison event %s@%d: %v",
-            event.Type, event.GlobalPosition, cause)
-        deadLetter.Save(ctx, event, cause)
-        return nil // returning a non-nil error would stop the worker instead
+        // A failed save must stop the worker. Protect sensitive stored data.
+        return deadLetter.Save(ctx, event, cause)
     },
 })
 ```
@@ -313,8 +291,7 @@ Set `AsyncOptions.ErrorClassifier` to retry transient infrastructure errors
 **independently of the poison budget**. An error classified `ErrorClassTransient` is
 retried with backoff but never consumes the budget, so it never reaches `OnPoisonEvent`
 and never faults the worker; an `ErrorClassPoison` error is accounted exactly as before.
-When the classifier is `nil` (the default) every error is poison — identical to prior
-behavior, with zero overhead.
+When the classifier is `nil` (the default), every error is classified as poison.
 
 `DefaultErrorClassifier` is a batteries-included classifier: it treats an error as
 transient when the error, or anything in its `Unwrap` chain, matches
@@ -330,19 +307,9 @@ engine.RegisterAsync(analyticsProjection, mink.AsyncOptions{
 })
 ```
 
-Mark your own infrastructure errors transient so the default classifier retries them
-independently of the budget:
-
-```go
-func (p *AnalyticsProjection) Apply(ctx context.Context, e mink.StoredEvent) error {
-    if err := p.db.ExecContext(ctx, /* ... */); err != nil {
-        // A dropped connection is infrastructure, not a poison event — retry it without
-        // spending the poison budget. errors.Is(returned, mink.ErrTransient) holds.
-        return fmt.Errorf("write analytics row: %w", errors.Join(err, mink.ErrTransient))
-    }
-    return nil
-}
-```
+Wrap a known transient cause with `errors.Join(err, mink.ErrTransient)`
+only after classifying the failure. Treating every database error as
+transient can leave a constraint violation retrying forever.
 
 To recognize your driver's transient error codes, wrap or compose `DefaultErrorClassifier`
 in a custom classifier:
@@ -362,54 +329,57 @@ ErrorClassifier: func(err error) mink.ErrorClass {
 Monitor projection health:
 
 ```go
-// Get single projection status
-status, err := engine.GetStatus("OrderSummary")
-fmt.Printf("State: %s, Position: %d, Lag: %d\n",
-    status.State, status.Position, status.Lag)
-
-// Get all projection statuses
-statuses := engine.GetAllStatuses()
-for name, status := range statuses {
-    fmt.Printf("%s: %s (error: %v)\n", name, status.State, status.LastError)
+status, err := engine.GetStatus("Analytics")
+if err != nil {
+    return err
+}
+fmt.Printf("State: %s, position: %d\n", status.State, status.LastPosition)
+for _, s := range engine.GetAllStatuses() {
+    fmt.Printf("%s: %s (error: %s)\n", s.Name, s.State, s.Error)
 }
 ```
 
+`LastPosition` advances after the checkpoint write succeeds. A write failure
+enters the worker's retry policy. During a retry the worker saves the pending
+position before applying new events. A restart can replay uncheckpointed
+work. A failed checkpoint after a poison skip faults the worker.
+The engine does not populate `Lag` or `AverageLatency` here. Inline
+registrations report a running state without processing counters.
+
 ### Pausing, Resuming, and Rebuilding
 
-Async and live projections can be paused and resumed at runtime without
-stopping the whole engine — useful for maintenance or for taking a consistent
-snapshot before a rebuild. `Rebuild` resets a single async projection's
-checkpoint and replays the event log from the beginning, then resumes from the
-rebuilt position. All three return `mink.ErrProjectionNotFound` for an unknown
-name.
+Use `Pause` and `Resume` for async or live registrations. Pausing an
+async worker takes effect between batches. Wait separately for in-flight
+work if maintenance requires a quiet database. A paused live worker can
+still drain previously queued notifications. It drops new notifications.
+Async workers also check `mink.ProjectionPauseReader` when their checkpoint
+store implements it. This lets a PostgreSQL operator [pause polling through
+the CLI](/docs/guide/cli). Local and stored pauses are independent.
+
+`Rebuild` targets a registered async worker. It takes the worker's
+processing lock, waits for an active batch and restores the previous
+pause setting on success. A failed rebuild leaves the worker paused for
+reconciliation. A checkpoint store lacking management operations returns
+`mink.ErrNotImplemented` before rebuilding. Coordinate other processes separately.
+All three operations report `mink.ErrProjectionNotFound` for unknown names.
 
 ```go
-// Temporarily stop an async/live projection (it stays registered and alive).
 if err := engine.Pause("Analytics"); err != nil {
-    log.Fatal(err)
+    return err
 }
-
-// ... do maintenance, deploy a new read-model schema, etc. ...
-
-// Resume processing from where it left off.
-if err := engine.Resume("Analytics"); err != nil {
-    log.Fatal(err)
-}
-
-// Replay the whole log into one projection. For a consistent rebuild the
-// projection should be quiescent first (engine stopped, or projection paused).
 if err := engine.Rebuild(ctx, "Analytics"); err != nil {
-    log.Fatal(err)
+    return err // Leave the worker paused for investigation.
 }
+return engine.Resume("Analytics")
 ```
 
 ### Fault supervision & self-healing
 
 Without a restart policy a projection that exhausts its budget stops in `Faulted` and
-its worker goroutine exits — recovery then needs a process restart or a manual `Rebuild`.
+its worker goroutine exits. Use `Restart` to relaunch it.
 Set `AsyncOptions.RestartPolicy` to have the engine **restart a Faulted worker with
-backoff, resuming strictly from its checkpoint** (never from position 0, even with
-`StartFromBeginning`). `RestartForever` restarts without limit;
+backoff, resuming from the stored checkpoint**. Restarts ignore
+`StartFromBeginning`. With no checkpoint, replay can start at zero. `RestartForever` restarts without limit;
 `ExponentialBackoffRestart(maxRestarts, base, max)` gives up after `maxRestarts` restarts
 (a non-positive `maxRestarts` means unlimited) and then leaves the worker `Faulted`. A
 persistent checkpoint-read failure faults but is itself restartable, so a checkpoint-store
@@ -442,7 +412,7 @@ state transition instead of polling `GetStatus`. The callback receives the proje
 the old and new state, and the fault error when a worker enters `Faulted`. It runs outside
 the worker's state lock, so it may safely call back into the engine (e.g. `GetStatus`); keep
 it non-blocking, since it runs on the worker's goroutine. With no observer registered there
-is no callback and zero overhead.
+is no callback.
 
 ```go
 engine := mink.NewProjectionEngine(store,
@@ -461,7 +431,13 @@ from a permanent fault.
 
 ## Read Model Repository
 
-Generic repository for read model storage:
+A projection owns the shape and meaning of its view. Code that needs
+ordinary operations can depend on `mink.ReadModelRepository[T]`. Choose
+the concrete repository when wiring the application. This interface is
+independent of the event-store adapter. A backend can implement either
+contract without implementing the other.
+
+See [implementing a storage adapter](../guide/implementing-an-adapter.md) for backend responsibilities and shared tests.
 
 ```go
 // Interface definition
@@ -478,70 +454,93 @@ type ReadModelRepository[T any] interface {
     DeleteMany(ctx context.Context, query Query) (int64, error)
     Clear(ctx context.Context) error
 }
-
-// Both the in-memory and PostgreSQL repositories also provide Exists(ctx, id)
-// and GetAll(ctx) helpers beyond the interface above.
-
-// In-memory implementation (great for testing)
-repo := mink.NewInMemoryRepository[OrderSummary](func(o *OrderSummary) string {
-    return o.OrderID  // ID extractor function
-})
-
-// CRUD operations
-repo.Insert(ctx, &OrderSummary{OrderID: "order-1", Status: "Created"})
-
-summary, err := repo.Get(ctx, "order-1")
-
-repo.Update(ctx, "order-1", func(s *OrderSummary) {
-    s.Status = "Shipped"
-})
-
-repo.Delete(ctx, "order-1")
 ```
+
+Both bundled repositories also expose `Exists(ctx, id)` and
+`GetAll(ctx)` on their concrete types. The in-memory implementation
+lives in the root package.
+
+```go
+repo := mink.NewInMemoryRepository(func(o *OrderSummary) string {
+    return o.OrderID
+})
+if err := repo.Insert(ctx, &OrderSummary{OrderID: "order-1", Status: "Created"}); err != nil {
+    return err
+}
+summary, err := repo.Get(ctx, "order-1")
+if err != nil {
+    return err
+}
+fmt.Println(summary.Status)
+```
+
+`Get` and `FindOne` return `mink.ErrNotFound` for a miss. `GetMany`
+skips missing IDs. Memory preserves the requested order and repeats.
+PostgreSQL uses `IN`, so callers needing that behavior should index the
+results by ID and reconstruct the requested sequence.
+
+Use plain, copyable data structs with the memory repository. It takes a
+snapshot on reads and writes, copying exported top-level pointers, maps
+and slices one level deep. You can reuse a `[]byte` input after `Insert`.
+For a `map[string][]byte` the map is separate but the byte slices are
+shared. Keep deeper references, interface contents and private fields
+immutable, or replace them with independently copied values.
+
+`Update` edits a snapshot under the write lock. Do not call the repository
+from the callback. A changed ID returns `mink.ErrInvalidQuery`. Use an ID
+extractor that reads a stable identifier without mutating the model.
 
 ### PostgreSQL Repository
 
-For production use, go-mink provides a PostgreSQL-backed repository with **automatic schema migration**:
+Pass a non-pointer struct as `T` and an application-owned `*sql.DB`.
+The constructor migrates by default. Use `NewPostgresRepositoryContext`
+to bound that work with a context.
 
 ```go
 import "go-mink.dev/adapters/postgres"
 
 // Define your read model with mink struct tags
 type OrderSummary struct {
-    OrderID     string    `mink:"order_id,pk"`        // Primary key
-    CustomerID  string    `mink:"customer_id,index"`  // Creates an index
-    Status      string    `mink:"status"`
-    ItemCount   int       `mink:"item_count"`
-    TotalAmount float64   `mink:"total_amount"`
-    CreatedAt   time.Time `mink:"created_at"`
-    UpdatedAt   time.Time `mink:"updated_at"`
+    OrderID     string     `mink:"order_id,pk"`        // Primary key
+    CustomerID  string     `mink:"customer_id,index"`  // Creates an index
+    Status      string     `mink:"status"`
+    ItemCount   int        `mink:"item_count"`
+    TotalAmount float64    `mink:"total_amount"`
+    CreatedAt   time.Time  `mink:"created_at"`
+    UpdatedAt   time.Time  `mink:"updated_at"`
+    ShippedAt   *time.Time `mink:"shipped_at,nullable"`
 }
 
-// Create repository with auto-migration
-repo, err := postgres.NewPostgresRepository[OrderSummary](db,
+// Create a repository with automatic migration.
+repo, err := postgres.NewPostgresRepositoryContext[OrderSummary](ctx, db,
     postgres.WithReadModelSchema("projections"),
     postgres.WithTableName("order_summaries"),
 )
 if err != nil {
-    log.Fatal(err)
+    return err
 }
-
-// Use exactly like in-memory repository
-repo.Insert(ctx, &OrderSummary{
+if err := repo.Insert(ctx, &OrderSummary{
     OrderID:    "order-1",
     CustomerID: "cust-123",
     Status:     "pending",
-})
-
-// Queries work with full SQL support
-query := mink.NewQuery().
-    Where("status", mink.FilterOpEq, "pending").
-    And("total_amount", mink.FilterOpGt, 100.0).
-    OrderByDesc("created_at").
-    WithLimit(10)
-
-orders, err := repo.Find(ctx, query.Build())
+}); err != nil {
+    return err
+}
 ```
+
+:::warning Single-key operations require a unique column
+Explicitly tag the key with `pk` and enforce uniqueness in the database.
+Without a tag, the constructor uses the configured ID field (default
+`ID`). Applications relying on the old first-column fallback should add
+a `pk` tag or configure `postgres.WithIDField("SKU")` with the Go field
+name. If the key is missing or composite, `Get`, nonempty `GetMany`,
+`Exists`, `Update`, `Upsert` and `Delete` return `mink.ErrInvalidQuery`
+before execution. This also applies inside `WithTx`. The adapter trusts
+your model declaration, so the underlying table must enforce uniqueness.
+For composite keys use operations that take the whole key, such as
+[`InsertIfAbsent`](#insert-if-absent), [`UpsertReturning`](../guide/computed-writes.md)
+or [`UpdateKey`](../guide/ordered-claims.md).
+:::
 
 #### Supported Struct Tags
 
@@ -556,15 +555,26 @@ orders, err := repo.Find(ctx, query.Build())
 | `mink:"col,default=value"` | Default value (see security note below) |
 | `mink:"col,type=VARCHAR(100)"` | Override SQL type (see security note below) |
 
-> **Security Note**: The `default=` and `type=` values are validated against common SQL injection patterns but are interpolated into DDL statements. Only use static, hardcoded values in your source code. Never construct these tag values from user input or external sources.
+Use static `default=` and `type=` values. They are interpolated into
+DDL after basic checks. Never derive them from external input.
 
-> **Nullability Note**: `nullable` governs both the schema and reads. The column is emitted without `NOT NULL`, and a stored `NULL` in a nullable **non-pointer scalar** field (`string`, the `int`/`uint` kinds, `float32/64`, `bool`, `time.Time`) is read back as that field's Go zero value (`""`, `0`, `false`, zero time) — one `NULL` cell never aborts a `Find`/`Get`. Writes are unaffected: persisting a zero-value scalar stores that zero value, **not** `NULL`. To persist and read back a value distinguishable from the zero value, use a **pointer** field (`*string`, …), which reads `NULL` as `nil`. A `NULL` in a column that is *not* tagged `nullable` (e.g. an external write) surfaces a typed `*mink.NullColumnError` (matches `errors.Is(err, mink.ErrNullColumn)`) naming the column and field, instead of the driver's opaque `converting NULL to <type>` message. A non-`NULL` value that does not fit a nullable numeric field (e.g. a value beyond `int8`, or a negative value read into an unsigned field — reachable only via an out-of-band write) surfaces a typed `*mink.ColumnValueRangeError` (`errors.Is(err, mink.ErrColumnValueRange)`) rather than silently truncating; widen the field type to resolve it.
+For new tables, tag optional columns `nullable`, even when the Go field
+is a pointer. A nullable scalar such as `int64` reads SQL NULL as its
+zero value. Writing that zero stores a value. Use `*int64` to preserve
+the distinction between nil and zero.
+
+During ordinary model reads, unexpected NULLs that fail conversion into
+required scalars can surface as `*mink.NullColumnError` (matching
+`mink.ErrNullColumn`). An out-of-range value during conversion of a
+nullable scalar can produce `*mink.ColumnValueRangeError` (matching
+`mink.ErrColumnValueRange`). Check both the field and the stored data.
 
 #### Go Type to SQL Mapping
 
 | Go Type | PostgreSQL Type |
 |---------|-----------------|
 | `string` | `TEXT` |
+| `int8`, `int16` | `SMALLINT` |
 | `int`, `int32` | `INTEGER` |
 | `int64` | `BIGINT` |
 | `float32` | `REAL` |
@@ -575,13 +585,25 @@ orders, err := repo.Find(ctx, query.Build())
 | `[]T` (slices) | `JSONB` |
 | `map`, `struct` | `JSONB` |
 
-> **Note on JSONB types**: While Go slices (other than `[]byte`), maps, and structs are mapped to `JSONB`, the current implementation stores them using Go's native database/sql handling. For complex JSONB data, use `[]byte` with manual JSON marshaling/unmarshaling, or implement custom `sql.Scanner` and `driver.Valuer` interfaces on your types.
+The constructor infers column types. It passes field values through
+`database/sql`. For JSONB use a type implementing `sql.Scanner` and
+`driver.Valuer`, or explicitly map a manually encoded field to JSONB
+and test it with your driver. A plain `[]byte` field defaults to `BYTEA`.
 
-> **Note on unsigned integers**: Go's unsigned integer types are mapped to PostgreSQL's signed integer types: `uint` and `uint32` are stored as `INTEGER` (max `2,147,483,647`), and `uint64` is stored as `BIGINT` (max `9,223,372,036,854,775,807`). Values greater than these limits will overflow or be rejected by PostgreSQL. If you need to store larger unsigned values, use an explicit tag such as `mink:"type=NUMERIC"` (or another appropriate type).
+Unsigned integers use the same signed SQL types as their signed
+counterparts. Ensure all stored values fit both the Go and SQL types.
+Type overrides require the tag's column slot, for example
+`mink:"amount,type=NUMERIC"`. An override alone cannot expand the
+range of a Go field or a driver's supported values.
 
 #### Transaction Support
 
-Use transactions for consistent updates across multiple read models:
+Bind repositories from the same pool to the caller's non-nil transaction.
+Check each operation before committing. A PostgreSQL callback `Update`
+reads a row and writes every mapped non-key field. A transaction by itself
+does not protect this pattern from concurrent changes at Read Committed.
+Use a guarded patch or acquire a [row lock](../guide/transactional-reads.md)
+when other writers may change the row.
 
 ```go
 tx, err := db.BeginTx(ctx, nil)
@@ -592,32 +614,51 @@ defer tx.Rollback()
 
 txRepo := repo.WithTx(tx)
 
-// All operations in same transaction
-txRepo.Insert(ctx, &OrderSummary{...})
-txRepo.Update(ctx, "order-2", func(o *OrderSummary) {
-    o.ItemCount++
-})
-
+if err := txRepo.Insert(ctx, &OrderSummary{OrderID: "order-1"}); err != nil {
+    return err
+}
+applied, err := txRepo.UpdateIf(ctx, "order-2",
+    []mink.Filter{{Field: "Status", Op: mink.FilterOpEq, Value: "pending"}},
+    mink.Set("Status", "released"))
+if err != nil {
+    return err
+}
+if !applied {
+    return errors.New("order-2 is missing or no longer pending")
+}
 return tx.Commit()
 ```
 
 #### Schema Migration
 
-The repository automatically:
-- Creates the schema if it doesn't exist
-- Creates the table with proper column types
-- Adds indexes for `index` and `unique` tagged columns
-- Adds missing columns when your struct evolves (non-breaking schema changes)
+Automatic migration creates a table with a declared primary key. Multiple
+`pk` tags define one composite key. An absent key declaration or a missing
+primary key column on an existing table requires an explicit correction.
+
+The adapter adds all missing non-key columns in one `ALTER TABLE` using
+the same nullability and declared defaults as on a fresh table. Adding a
+required column to a populated table needs a default or an application
+backfill. Earlier versions invented defaults based on SQL types. Check
+schemas upgraded by those versions for unintended nullable columns.
+
+Schema creation, column additions and index creation use separate statements.
+A late failure can leave earlier changes in place. The repository does not
+reconcile existing types, constraints or indexes. Use explicit
+[verified migrations](../guide/verified-migrations.md) for controlled
+changes and [schema inspection](../guide/schema-inspection.md) to check
+the result.
 
 ```go
-// Disable auto-migration if you manage schema externally
 repo, err := postgres.NewPostgresRepository[OrderSummary](db,
     postgres.WithReadModelSchema("projections"),
+    postgres.WithTableName("order_summaries"),
     postgres.WithAutoMigrate(false),
 )
-
-// Or run migration manually
-err = repo.Migrate(ctx)
+if err != nil {
+    return err
+}
+// Only for an explicit run of the same additive migrator:
+return repo.Migrate(ctx)
 ```
 
 ### Atomic conditional updates
@@ -768,6 +809,10 @@ the database error.
 | Read optional relations, count groups and seek by two fields | [`LeftJoin`, `Count`, `CountBy`, `SelectBefore`](../guide/relational-counts.md) | No | Yes |
 | Check related rows and update one target | [`UpdateJoined`, `Case`](../guide/relational-queries.md#decide-and-update-in-one-statement) | No | Yes |
 | Replace a balance from a filtered ledger | [`UpsertSum`](../guide/aggregate-writes.md) | No | Yes |
+| Scan a view in batches and guard each change | [`mink.BackfillRepository[T]`](../guide/backfills.md) | Yes | Yes |
+| Lock selected rows or inspect raw event evidence | [`SelectForUpdate`, `EvidenceQuery`](../guide/transactional-reads.md) | No | Yes |
+| Insert selected fields or acquire advisory locks | [`InsertRows`, `AdvisoryLockTx`](../guide/transactional-writes.md) | No | Yes |
+| Execute an application-owned SQL definition | [Native statements](../guide/native-statements.md) | No | Yes |
 | Apply, verify and journal schema changes together | [`ApplyMigrationBatch`](../guide/verified-migrations.md) | No | Yes |
 | Inspect physical columns, constraints and unique keys | [`adapters.SchemaInspector`](../guide/schema-inspection.md) | No | Yes |
 
@@ -782,7 +827,11 @@ keeps its own migration history.
 
 ### Query Builder
 
-Fluent query construction:
+The base `mink.Query` combines filters with AND. Use a unique final
+ordering field and nonnegative pagination. PostgreSQL does not supply an
+implicit ordering. The memory repository sorts by ID by default and breaks
+ties by ID. Both can ignore unknown sort fields. Validate user-selectable
+sorts against a list the application controls.
 
 ```go
 // Build a query. NewQuery returns a *Query builder; pass query.Build() to the repo.
@@ -790,6 +839,7 @@ query := mink.NewQuery().
     Where("status", mink.FilterOpEq, "pending").
     And("total_amount", mink.FilterOpGt, 100.0).
     OrderByDesc("created_at").
+    OrderByAsc("order_id").
     WithPagination(1, 10) // page 1, page size 10
 
 // Execute query
@@ -841,7 +891,30 @@ mink.NewQuery().Where("total_amount", mink.FilterOpBetween, []float64{50, 100})
 mink.NewQuery().Where("shipped_at", mink.FilterOpIsNull, nil)
 ```
 
-> The PostgreSQL and in-memory repositories implement these query operators.
+:::warning Delete scope
+`Count` and `DeleteMany` use only the filters. An offset or limit does
+not restrict a deletion. With no filters, `DeleteMany` clears the entire
+view. `WithCount` sets a flag, but `Find` returns only rows. Request the
+count separately and account for concurrent changes between statements.
+:::
+
+Both repositories reject unknown filter fields with
+`mink.ErrUnknownFilterField`. Their basic queries have different rules.
+
+| Behavior | In memory | PostgreSQL |
+| --- | --- | --- |
+| Field lookup | JSON tag or case-insensitive Go name, including promoted fields | Mapped column name or snake-case conversion of the supplied name |
+| Numeric comparisons | Exact signed and unsigned integer comparisons. Mixed integer and float operands compare their represented values. | Uses database types and operators |
+| Null comparisons | Go values, with explicit nil checks for null operators | SQL three-valued logic |
+| `Contains` | String substring or slice membership | Literal text substring or JSONB containment |
+
+For example, to use the same basic filter in both stores, give a field
+matching `json:"order_id"` and `mink:"order_id,pk"` tags and filter by
+`order_id`. Guarded updates resolve field names separately. For exact
+counters pass an integer operand, since a value already rounded to a float
+cannot recover the original digits. Memory sorts NaN above non-NaN and
+treats two NaNs as equal. Test queries that change data on the deployment
+database.
 
 ### Case-insensitive matching
 
@@ -862,87 +935,64 @@ See [ADR-012](../adr/012-case-insensitive-text-search.md) for the design decisio
 
 ## Subscription System
 
-Subscribe to events for projections:
+Use `SubscribeAll` with a global position to start a catch-up
+subscription. The position is exclusive. A composite filter requires
+all its filters to match. An adapter must supply a global feed.
 
 ```go
-// Event filters
-typeFilter := mink.NewEventTypeFilter("OrderCreated", "OrderShipped")
-categoryFilter := mink.NewCategoryFilter("Order")
-compositeFilter := mink.NewCompositeFilter(typeFilter, categoryFilter)
-
-// Subscription options
-opts := mink.SubscriptionOptions{
-    FromPosition: 0,                    // Start position
-    Filter:       compositeFilter,      // Event filter
-    BufferSize:   100,                  // Channel buffer
-}
-
-// Create subscription (requires SubscriptionAdapter)
-sub, err := mink.NewCatchupSubscription(adapter, opts)
+opts := mink.DefaultSubscriptionOptions()
+opts.Filter = mink.NewCompositeFilter(
+    mink.NewEventTypeFilter("OrderCreated", "OrderShipped"),
+    mink.NewCategoryFilter("Order"),
+)
+sub, err := store.SubscribeAll(ctx, 0, opts)
 if err != nil {
-    log.Fatal(err)
+    return err
 }
-
-// Start receiving events
-eventCh, err := sub.Subscribe(ctx)
-if err != nil {
-    log.Fatal(err)
+defer sub.Close()
+for event := range sub.Events() {
+    fmt.Printf("Received %s at position %d\n", event.Type, event.GlobalPosition)
 }
-
-for event := range eventCh {
-    fmt.Printf("Received: %s at position %d\n", event.Type, event.GlobalPosition)
-}
+return sub.Err()
 ```
 
 ## Projection Rebuilding
 
-Rebuild projections from the event log:
+Use the standalone rebuilder while other writers to the view are stopped.
+Before resetting progress or clearing the view, the rebuilder captures the
+committed head. It processes events strictly after `FromPosition` through that
+head, capped by `ToPosition` when set. Later appends belong to catch-up.
+Gaps can make the estimated total larger than the event count.
+
+A feed can temporarily withhold events while a transaction is open. An empty
+page before the target returns `mink.ErrIncompleteRebuild`. The view may be
+partial. Keep consumers paused, allow the gap to settle and rebuild again.
+Resume from a saved position only when the view matches the checkpoint and
+both reset options are disabled. Set the batch size on the rebuilder.
 
 ```go
-// Create rebuilder
-rebuilder := mink.NewProjectionRebuilder(store, checkpointStore)
-
-// Create progress callback
-progress := &mink.RebuildProgress{
-    OnProgress: func(processed, total uint64) {
-        pct := float64(processed) / float64(total) * 100
-        fmt.Printf("Progress: %.1f%% (%d/%d)\n", pct, processed, total)
-    },
-    OnComplete: func() {
-        fmt.Println("Rebuild complete!")
-    },
-    OnError: func(err error) {
-        fmt.Printf("Error: %v\n", err)
-    },
+rebuilder := mink.NewProjectionRebuilder(store, checkpointStore,
+    mink.WithRebuilderBatchSize(1000))
+opts := mink.DefaultRebuildOptions()
+opts.ProgressCallback = func(p mink.RebuildProgress) {
+    fmt.Printf("Processed %d events through %d\n", p.ProcessedEvents, p.CurrentPosition)
 }
-
-// Rebuild single projection
-err := rebuilder.Rebuild(ctx, summaryProjection, mink.RebuildOptions{
-    BatchSize: 1000,
-    Progress:  progress,
-})
-
-// Rebuild all projections
-err := rebuilder.RebuildAll(ctx, []mink.Projection{
-    summaryProjection,
-    analyticsProjection,
-}, mink.RebuildOptions{BatchSize: 1000})
+if err := rebuilder.RebuildInline(ctx, summaryProjection, opts); err != nil {
+    return err
+}
+return rebuilder.RebuildAsync(ctx, analyticsProjection, opts)
 ```
 
 ### Parallel Rebuilding
 
-Rebuild multiple projections concurrently:
+Run independent async projections concurrently. Give each a distinct
+checkpoint name and a separate target view.
 
 ```go
-parallelRebuilder := mink.NewParallelRebuilder(store, checkpointStore, 4) // 4 workers
-
-err := parallelRebuilder.RebuildAll(ctx, []mink.Projection{
-    summaryProjection,
-    analyticsProjection,
-    reportProjection,
-}, mink.RebuildOptions{
-    BatchSize: 1000,
-})
+parallel := mink.NewParallelRebuilder(rebuilder, 4)
+return parallel.RebuildAll(ctx, []mink.AsyncProjection{
+    analyticsProjection, reportProjection,
+}, opts)
 ```
 
 ### Clearable Projections
@@ -959,8 +1009,15 @@ func (p *OrderSummaryProjection) Clear(ctx context.Context) error {
     return p.repo.Clear(ctx)
 }
 
-// Rebuilder automatically clears if projection implements Clearable
 ```
+
+`DefaultRebuildOptions()` enables checkpoint deletion and calls `Clear`
+on projections implementing `Clearable`. A supplied options struct
+replaces these defaults. For a partial replay into an existing view,
+disable both options explicitly. The rebuild still writes checkpoints
+as it processes batches. A failed checkpoint deletion stops the rebuild
+before clearing the view. A failed checkpoint write also stops the
+rebuild and can leave partial changes.
 
 ## Retry Policy
 
@@ -1008,16 +1065,21 @@ Checkpoints track projection progress:
 // In-memory checkpoint store (for testing)
 checkpointStore := memory.NewCheckpointStore()
 
-// Get/Set checkpoints
-pos, err := checkpointStore.GetCheckpoint(ctx, "OrderSummary")
-err = checkpointStore.SetCheckpoint(ctx, "OrderSummary", 100)
-
-// Get checkpoint with timestamp
-pos, timestamp, err := checkpointStore.GetCheckpointWithTimestamp(ctx, "OrderSummary")
-
-// List all checkpoints
-checkpoints, err := checkpointStore.GetAllCheckpoints(ctx)
+// The memory store provides timestamps as an extra method.
+cp, err := checkpointStore.GetCheckpointWithTimestamp(ctx, "Analytics")
+if err != nil {
+    return err
+}
+if cp != nil {
+    fmt.Println(cp.Position, cp.UpdatedAt)
+}
 ```
+
+The `mink.CheckpointStore` interface provides `GetCheckpoint`,
+`SetCheckpoint`, `DeleteCheckpoint` and `GetAllCheckpoints`. A missing
+checkpoint reads as position zero. Use durable storage for restarts
+across processes. Registering a checkpoint store does not elect a single
+writer across replicas.
 
 ## Complete Example
 

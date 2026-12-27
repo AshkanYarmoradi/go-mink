@@ -17,12 +17,13 @@ type Projection interface {
 	HandledEvents() []string
 }
 
-// InlineProjection processes events in the same transaction as the event store append.
-// This provides strong consistency but may impact write performance.
+// InlineProjection processes events synchronously when the application calls
+// ProjectionEngine.ProcessInlineProjections. The engine does not pass an append
+// transaction to Apply or roll back previously committed events on failure.
 type InlineProjection interface {
 	Projection
 
-	// Apply processes a single event within the event store transaction.
+	// Apply processes a single event before returning to the caller.
 	// The projection should update its read model based on the event.
 	Apply(ctx context.Context, event StoredEvent) error
 }

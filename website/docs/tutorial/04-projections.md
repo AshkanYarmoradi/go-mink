@@ -6,63 +6,42 @@ sidebar_position: 4
 
 # Part 4: Projections & Queries
 
-Build optimized read models from your event stream.
-
-
-
----
+Build a searchable product catalog, an order history and a live dashboard.
 
 ## Overview
 
-In this part, you'll:
-
-- Understand projections and read models
-- Build inline projections for consistent reads
-- Create async projections for scalability
-- Add live projections for real-time updates
-- Query read models with filters and pagination
-
-**Time**: ~45 minutes
-
----
+Use the `minkshop` module and the two event files for products and orders
+from [Part 2](./02-domain-modeling.md). This chapter adds application
+packages and a test. It uses the memory adapter so you can run the
+example without a database. The application owns the product names,
+status transitions and query rules.
 
 ## What are Projections?
 
-Projections transform your event stream into optimized read models:
-
-```
-Events                          Projections                    Read Models
-─────────────────────────────────────────────────────────────────────────────
-OrderPlaced ──────┐
-ItemAdded    ─────┤             ┌──────────────────┐
-OrderShipped ─────┼────────────▶│ Order Summary    │────────▶ OrderSummaryView
-OrderDelivered ───┘             │ Projection       │          (Fast queries)
-                                └──────────────────┘
-                                
-ProductCreated ───┐             ┌──────────────────┐
-StockAdded    ────┼────────────▶│ Product Catalog  │────────▶ ProductCatalog
-PriceChanged ─────┘             │ Projection       │          (Search ready)
-                                └──────────────────┘
-
-All Events ───────────────────▶ ┌──────────────────┐
-                                │ Analytics        │────────▶ Dashboard
-                                │ Projection       │          (Real-time)
-                                └──────────────────┘
-```
+A command changes an aggregate. A projection reads the resulting events
+and builds a view shaped for a query. To answer “which products are
+available?”, read the catalog instead of loading every product stream.
 
 ### Types of Projections
 
-| Type | Consistency | Performance | Use Case |
-|------|------------|-------------|----------|
-| **Inline** | Strong | Lower write throughput | Critical reads (account balance) |
-| **Async** | Eventual | High throughput | Reports, search, analytics |
-| **Live** | Real-time | Transient | Dashboards, notifications |
+| Path | Example | Delivery |
+| --- | --- | --- |
+| Inline | Catalog and order history | The application passes new events to the engine and waits for each handler. |
+| Async | Order activity | A worker polls the global feed and saves progress separately. |
+| Live | Dashboard | The application sends best-effort notifications to running workers. |
 
----
+An append commits independently. Registering an inline projection does
+not attach it to the append transaction. If an update fails after a
+successful append, repair or rebuild the view without running the
+command again.
 
 ## Part 1: Define Read Models
 
-Let's create read models for our e-commerce system.
+The following two projections assume ordered JSON events delivered once
+into fresh views. Repeating a stock change would apply the quantity twice.
+Use [conditional updates](../core/read-models.md#atomic-conditional-updates)
+with a stored version for replayable production writes. This example
+keeps the original application's simplified price representation.
 
 ### Product Catalog Read Model
 
@@ -98,11 +77,11 @@ type ProductView struct {
 // ProductCatalogProjection builds the product catalog read model.
 type ProductCatalogProjection struct {
 	mink.ProjectionBase
-	repo *mink.InMemoryRepository[ProductView]
+	repo mink.ReadModelRepository[ProductView]
 }
 
 // NewProductCatalogProjection creates a new projection.
-func NewProductCatalogProjection(repo *mink.InMemoryRepository[ProductView]) *ProductCatalogProjection {
+func NewProductCatalogProjection(repo mink.ReadModelRepository[ProductView]) *ProductCatalogProjection {
 	return &ProductCatalogProjection{
 		ProjectionBase: mink.NewProjectionBase("ProductCatalog",
 			"ProductCreated",
@@ -268,11 +247,11 @@ type AddressView struct {
 // OrderHistoryProjection builds the order history read model.
 type OrderHistoryProjection struct {
 	mink.ProjectionBase
-	repo *mink.InMemoryRepository[OrderView]
+	repo mink.ReadModelRepository[OrderView]
 }
 
 // NewOrderHistoryProjection creates a new projection.
-func NewOrderHistoryProjection(repo *mink.InMemoryRepository[OrderView]) *OrderHistoryProjection {
+func NewOrderHistoryProjection(repo mink.ReadModelRepository[OrderView]) *OrderHistoryProjection {
 	return &OrderHistoryProjection{
 		ProjectionBase: mink.NewProjectionBase("OrderHistory",
 			"OrderPlaced",
@@ -294,7 +273,7 @@ func (p *OrderHistoryProjection) Apply(ctx context.Context, event mink.StoredEve
 		if err := json.Unmarshal(event.Data, &e); err != nil {
 			return err
 		}
-		
+
 		items := make([]OrderItemView, len(e.Items))
 		itemCount := 0
 		for i, item := range e.Items {
@@ -307,7 +286,7 @@ func (p *OrderHistoryProjection) Apply(ctx context.Context, event mink.StoredEve
 			}
 			itemCount += item.Quantity
 		}
-		
+
 		return p.repo.Insert(ctx, &OrderView{
 			OrderID:      e.OrderID,
 			CustomerID:   e.CustomerID,
@@ -393,704 +372,358 @@ func (p *OrderHistoryProjection) Apply(ctx context.Context, event mink.StoredEve
 
 ### Sales Dashboard (Live Projection)
 
-Create `internal/projections/dashboard.go`:
+Add `internal/projections/dashboard.go`. The dashboard displays the count
+of order notifications this process has received. A restart resets the
+count, and a user refreshing the dashboard can query the order view.
 
 ```go
 package projections
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
-	"sync"
-	"time"
+    "context"
+    "sync/atomic"
 
-	"go-mink.dev"
-	"minkshop/internal/domain/order"
-	"minkshop/internal/domain/product"
+    "go-mink.dev"
 )
 
-// DashboardStats holds real-time statistics.
-type DashboardStats struct {
-	mu sync.RWMutex
-	
-	// Orders
-	TotalOrders      int     `json:"totalOrders"`
-	PendingOrders    int     `json:"pendingOrders"`
-	ShippedOrders    int     `json:"shippedOrders"`
-	TotalRevenue     float64 `json:"totalRevenue"`
-	
-	// Products
-	TotalProducts    int     `json:"totalProducts"`
-	LowStockProducts int     `json:"lowStockProducts"`
-	
-	// Recent activity
-	RecentActivity   []ActivityItem `json:"recentActivity"`
-}
-
-// ActivityItem represents a dashboard activity.
-type ActivityItem struct {
-	Timestamp   time.Time `json:"timestamp"`
-	Type        string    `json:"type"`
-	Description string    `json:"description"`
-}
-
-// DashboardProjection provides real-time updates.
+// DashboardProjection counts delivered order notifications.
 type DashboardProjection struct {
-	mink.LiveProjectionBase
-	stats    *DashboardStats
-	updates  chan DashboardUpdate
+    mink.LiveProjectionBase
+    seen atomic.Uint64
 }
 
-// DashboardUpdate represents a dashboard update notification.
-type DashboardUpdate struct {
-	Type    string           `json:"type"`
-	Message string           `json:"message"`
-	Stats   *DashboardStats  `json:"stats"`
-	Time    time.Time        `json:"time"`
-}
-
-// NewDashboardProjection creates a new live dashboard projection.
+// NewDashboardProjection subscribes the dashboard to placed orders.
 func NewDashboardProjection() *DashboardProjection {
-	return &DashboardProjection{
-		LiveProjectionBase: mink.NewLiveProjectionBase("Dashboard", true,
-			"OrderPlaced",
-			"OrderShipped",
-			"OrderCancelled",
-			"ProductCreated",
-			"StockAdded",
-			"StockReserved",
-		),
-		stats: &DashboardStats{
-			RecentActivity: make([]ActivityItem, 0, 10),
-		},
-		updates: make(chan DashboardUpdate, 100),
-	}
+    return &DashboardProjection{
+        LiveProjectionBase: mink.NewLiveProjectionBase("Dashboard", true, "OrderPlaced"),
+    }
 }
 
-// OnEvent handles real-time events.
-func (p *DashboardProjection) OnEvent(ctx context.Context, event mink.StoredEvent) {
-	p.stats.mu.Lock()
-	defer p.stats.mu.Unlock()
-
-	var message string
-	var activityType string
-
-	switch event.Type {
-	case "OrderPlaced":
-		var e order.OrderPlaced
-		if err := json.Unmarshal(event.Data, &e); err != nil {
-			return
-		}
-		p.stats.TotalOrders++
-		p.stats.PendingOrders++
-		p.stats.TotalRevenue += e.TotalAmount
-		message = fmt.Sprintf("New order #%s for $%.2f", e.OrderID, e.TotalAmount)
-		activityType = "order_placed"
-
-	case "OrderShipped":
-		var e order.OrderShipped
-		if err := json.Unmarshal(event.Data, &e); err != nil {
-			return
-		}
-		p.stats.PendingOrders--
-		p.stats.ShippedOrders++
-		message = fmt.Sprintf("Order #%s shipped via %s", e.OrderID, e.Carrier)
-		activityType = "order_shipped"
-
-	case "OrderCancelled":
-		var e order.OrderCancelled
-		if err := json.Unmarshal(event.Data, &e); err != nil {
-			return
-		}
-		p.stats.PendingOrders--
-		message = fmt.Sprintf("Order #%s cancelled: %s", e.OrderID, e.Reason)
-		activityType = "order_cancelled"
-
-	case "ProductCreated":
-		var e product.ProductCreated
-		if err := json.Unmarshal(event.Data, &e); err != nil {
-			return
-		}
-		p.stats.TotalProducts++
-		if e.InitialStock < 10 {
-			p.stats.LowStockProducts++
-		}
-		message = fmt.Sprintf("New product: %s ($%.2f)", e.Name, e.Price)
-		activityType = "product_created"
-
-	case "StockAdded":
-		var e product.StockAdded
-		if err := json.Unmarshal(event.Data, &e); err != nil {
-			return
-		}
-		message = fmt.Sprintf("Stock added: %d units to %s", e.Quantity, e.ProductID)
-		activityType = "stock_added"
-	}
-
-	if message != "" {
-		// Add to recent activity (keep last 10)
-		activity := ActivityItem{
-			Timestamp:   event.Timestamp,
-			Type:        activityType,
-			Description: message,
-		}
-		p.stats.RecentActivity = append([]ActivityItem{activity}, p.stats.RecentActivity...)
-		if len(p.stats.RecentActivity) > 10 {
-			p.stats.RecentActivity = p.stats.RecentActivity[:10]
-		}
-
-		// Send update notification
-		select {
-		case p.updates <- DashboardUpdate{
-			Type:    activityType,
-			Message: message,
-			Stats:   p.copyStats(),
-			Time:    event.Timestamp,
-		}:
-		default:
-			// Channel full, skip
-		}
-	}
+// OnEvent receives events after the engine filters by type.
+func (p *DashboardProjection) OnEvent(context.Context, mink.StoredEvent) {
+    p.seen.Add(1)
 }
 
-// Updates returns the channel for dashboard updates.
-func (p *DashboardProjection) Updates() <-chan DashboardUpdate {
-	return p.updates
-}
-
-// GetStats returns a copy of current statistics.
-func (p *DashboardProjection) GetStats() *DashboardStats {
-	p.stats.mu.RLock()
-	defer p.stats.mu.RUnlock()
-	return p.copyStats()
-}
-
-func (p *DashboardProjection) copyStats() *DashboardStats {
-	activity := make([]ActivityItem, len(p.stats.RecentActivity))
-	copy(activity, p.stats.RecentActivity)
-	
-	return &DashboardStats{
-		TotalOrders:      p.stats.TotalOrders,
-		PendingOrders:    p.stats.PendingOrders,
-		ShippedOrders:    p.stats.ShippedOrders,
-		TotalRevenue:     p.stats.TotalRevenue,
-		TotalProducts:    p.stats.TotalProducts,
-		LowStockProducts: p.stats.LowStockProducts,
-		RecentActivity:   activity,
-	}
-}
+// Seen returns the number of notifications received in this process.
+func (p *DashboardProjection) Seen() uint64 { return p.seen.Load() }
 ```
 
----
+### Order activity (Async Projection)
+
+Add `internal/projections/activity.go`. Use a unique event ID so a retry
+after a failed checkpoint can safely deliver the same event again.
+Embedding `AsyncProjectionBase` tells the worker to fall back to
+`Apply` for each event unless we supply our own `ApplyBatch`.
+
+```go
+package projections
+
+import (
+    "context"
+
+    "go-mink.dev"
+)
+
+// Activity records a placed order by event ID.
+type Activity struct {
+    ID string
+    StreamID string
+}
+
+// OrderActivity records each order placement once.
+type OrderActivity struct {
+    mink.AsyncProjectionBase
+    Rows mink.ConditionalInserter[Activity]
+}
+
+// Apply ignores duplicate event IDs and reports write errors.
+func (p *OrderActivity) Apply(ctx context.Context, event mink.StoredEvent) error {
+    _, err := p.Rows.InsertIfAbsent(ctx, &Activity{ID: event.ID, StreamID: event.StreamID})
+    return err
+}
+```
 
 ## Part 2: Set Up Projection Engine
 
-Update the application to include projections.
-
-Update `internal/app/app.go`:
+Add `internal/views/views.go`. Keep the memory repositories and their
+checkpoints together. Restarting with an old checkpoint and empty views
+would skip earlier events. In an existing application, pass the event
+store already used by the command handlers. The caller owns its lifetime.
 
 ```go
-package app
+package views
 
 import (
-	"context"
-	"fmt"
-	"log"
-	"time"
+    "context"
+    "fmt"
 
-	"go-mink.dev"
-	"go-mink.dev/adapters/memory"
-	"go-mink.dev/adapters/postgres"
-	
-	"minkshop/internal/domain/cart"
-	"minkshop/internal/domain/order"
-	"minkshop/internal/domain/product"
-	"minkshop/internal/handlers"
-	"minkshop/internal/projections"
+    "go-mink.dev"
+    "go-mink.dev/adapters/memory"
+    "minkshop/internal/projections"
 )
 
-// Application holds all application dependencies.
-type Application struct {
-	Store            *mink.EventStore
-	CommandBus       *mink.CommandBus
-	ProjectionEngine *mink.ProjectionEngine
-	
-	// Read model repositories
-	ProductRepo *mink.InMemoryRepository[projections.ProductView]
-	OrderRepo   *mink.InMemoryRepository[projections.OrderView]
-	Dashboard   *projections.DashboardProjection
-	
-	adapter    *postgres.PostgresAdapter
+// ReadSide groups this application's projections and queries.
+type ReadSide struct {
+    Engine *mink.ProjectionEngine
+    ProductRepo mink.ReadModelRepository[projections.ProductView]
+    OrderRepo mink.ReadModelRepository[projections.OrderView]
+    Dashboard *projections.DashboardProjection
+    Activity mink.ReadModelRepository[projections.Activity]
 }
 
-// Config holds application configuration.
-type Config struct {
-	DatabaseURL    string
-	DatabaseSchema string
-	MaxConnections int
-}
+// Start creates fresh views for this process.
+func Start(ctx context.Context, store *mink.EventStore) (*ReadSide, error) {
+    products := mink.NewInMemoryRepository(func(p *projections.ProductView) string { return p.ProductID })
+    orders := mink.NewInMemoryRepository(func(o *projections.OrderView) string { return o.OrderID })
+    activity := mink.NewInMemoryRepository(func(a *projections.Activity) string { return a.ID })
+    dashboard := projections.NewDashboardProjection()
+    engine := mink.NewProjectionEngine(store, mink.WithCheckpointStore(memory.NewCheckpointStore()))
 
-// New creates a new Application instance.
-func New(ctx context.Context, cfg Config) (*Application, error) {
-	// Create PostgreSQL adapter
-	adapter, err := postgres.NewAdapter(cfg.DatabaseURL,
-		postgres.WithSchema(cfg.DatabaseSchema),
-		postgres.WithMaxConnections(cfg.MaxConnections),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create adapter: %w", err)
-	}
-
-	// Initialize schema
-	if err := adapter.Initialize(ctx); err != nil {
-		adapter.Close()
-		return nil, fmt.Errorf("failed to initialize schema: %w", err)
-	}
-
-	// Create event store
-	store := mink.New(adapter)
-
-	// Register all domain events
-	store.RegisterEvents(product.AllEvents()...)
-	store.RegisterEvents(cart.AllEvents()...)
-	store.RegisterEvents(order.AllEvents()...)
-
-	// Create read model repositories
-	productRepo := mink.NewInMemoryRepository(func(p *projections.ProductView) string {
-		return p.ProductID
-	})
-	
-	orderRepo := mink.NewInMemoryRepository(func(o *projections.OrderView) string {
-		return o.OrderID
-	})
-
-	// Create checkpoint store
-	checkpointStore := memory.NewCheckpointStore()
-
-	// Create projection engine
-	engine := mink.NewProjectionEngine(store,
-		mink.WithCheckpointStore(checkpointStore),
-	)
-
-	// Register inline projections (synchronous)
-	productCatalog := projections.NewProductCatalogProjection(productRepo)
-	if err := engine.RegisterInline(productCatalog); err != nil {
-		adapter.Close()
-		return nil, fmt.Errorf("failed to register product catalog: %w", err)
-	}
-
-	orderHistory := projections.NewOrderHistoryProjection(orderRepo)
-	if err := engine.RegisterInline(orderHistory); err != nil {
-		adapter.Close()
-		return nil, fmt.Errorf("failed to register order history: %w", err)
-	}
-
-	// Register live projection (real-time)
-	dashboard := projections.NewDashboardProjection()
-	if err := engine.RegisterLive(dashboard); err != nil {
-		adapter.Close()
-		return nil, fmt.Errorf("failed to register dashboard: %w", err)
-	}
-
-	// Start projection engine
-	if err := engine.Start(ctx); err != nil {
-		adapter.Close()
-		return nil, fmt.Errorf("failed to start projection engine: %w", err)
-	}
-
-	// Create command bus with middleware
-	bus := mink.NewCommandBus()
-	bus.Use(
-		mink.RecoveryMiddleware(),
-		mink.ValidationMiddleware(),
-		NewLoggingMiddleware(),
-		NewTimingMiddleware(),
-		NewProjectionMiddleware(engine), // Process projections after commands
-	)
-
-	// Register command handlers
-	productHandler := handlers.NewProductHandler(store)
-	productHandler.RegisterHandlers(bus)
-
-	cartHandler := handlers.NewCartHandler(store)
-	cartHandler.RegisterHandlers(bus)
-
-	orderHandler := handlers.NewOrderHandler(store)
-	orderHandler.RegisterHandlers(bus)
-
-	return &Application{
-		Store:            store,
-		CommandBus:       bus,
-		ProjectionEngine: engine,
-		ProductRepo:      productRepo,
-		OrderRepo:        orderRepo,
-		Dashboard:        dashboard,
-		adapter:          adapter,
-	}, nil
-}
-
-// Close releases all resources.
-func (a *Application) Close() error {
-	if a.ProjectionEngine != nil {
-		a.ProjectionEngine.Stop(context.Background())
-	}
-	if a.adapter != nil {
-		return a.adapter.Close()
-	}
-	return nil
-}
-
-// NewProjectionMiddleware processes events through projections.
-func NewProjectionMiddleware(engine *mink.ProjectionEngine) mink.Middleware {
-	return func(next mink.MiddlewareFunc) mink.MiddlewareFunc {
-		return func(ctx context.Context, cmd mink.Command) (mink.CommandResult, error) {
-			result, err := next(ctx, cmd)
-			
-			// After successful command, trigger projection processing
-			// In production, this would be handled by subscriptions
-			// For this tutorial, we'll process manually
-			
-			return result, err
-		}
-	}
-}
-
-// Rest of middleware functions...
-func NewLoggingMiddleware() mink.Middleware {
-	return func(next mink.MiddlewareFunc) mink.MiddlewareFunc {
-		return func(ctx context.Context, cmd mink.Command) (mink.CommandResult, error) {
-			log.Printf("[CMD] Dispatching %s", cmd.CommandType())
-			result, err := next(ctx, cmd)
-			if err != nil {
-				log.Printf("[CMD] %s failed: %v", cmd.CommandType(), err)
-			} else if result.IsError() {
-				log.Printf("[CMD] %s returned error: %v", cmd.CommandType(), result.Error)
-			} else {
-				log.Printf("[CMD] %s succeeded (aggregate: %s, version: %d)", 
-					cmd.CommandType(), result.AggregateID, result.Version)
-			}
-			return result, err
-		}
-	}
-}
-
-func NewTimingMiddleware() mink.Middleware {
-	return func(next mink.MiddlewareFunc) mink.MiddlewareFunc {
-		return func(ctx context.Context, cmd mink.Command) (mink.CommandResult, error) {
-			start := time.Now()
-			result, err := next(ctx, cmd)
-			duration := time.Since(start)
-			if duration > 100*time.Millisecond {
-				log.Printf("[PERF] %s took %v (slow!)", cmd.CommandType(), duration)
-			}
-			return result, err
-		}
-	}
+    if err := engine.RegisterInline(projections.NewProductCatalogProjection(products)); err != nil {
+        return nil, err
+    }
+    if err := engine.RegisterInline(projections.NewOrderHistoryProjection(orders)); err != nil {
+        return nil, err
+    }
+    if err := engine.RegisterAsync(&projections.OrderActivity{
+        AsyncProjectionBase: mink.NewAsyncProjectionBase("OrderActivity", "OrderPlaced"),
+        Rows: activity,
+    }); err != nil {
+        return nil, err
+    }
+    if err := engine.RegisterLive(dashboard); err != nil {
+        return nil, err
+    }
+    if err := engine.Start(ctx); err != nil {
+        return nil, err
+    }
+    return &ReadSide{
+        Engine: engine, ProductRepo: products, OrderRepo: orders,
+        Dashboard: dashboard, Activity: activity,
+    }, nil
 }
 ```
 
----
+The `fmt` import is used by the method in Part 5. Stop the engine before
+closing the event store. For an existing stream history, rebuild the
+inline views before accepting new writes. See
+[projection rebuilding](../core/read-models.md#projection-rebuilding).
 
 ## Part 3: Create Query Services
 
-Create query services for read models.
-
-Create `internal/queries/product_queries.go`:
-
-```go
-package queries
-
-import (
-	"context"
-
-	"go-mink.dev"
-	"minkshop/internal/projections"
-)
-
-// ProductQueryService provides product catalog queries.
-type ProductQueryService struct {
-	repo *mink.InMemoryRepository[projections.ProductView]
-}
-
-// NewProductQueryService creates a new query service.
-func NewProductQueryService(repo *mink.InMemoryRepository[projections.ProductView]) *ProductQueryService {
-	return &ProductQueryService{repo: repo}
-}
-
-// GetProduct returns a product by ID.
-func (s *ProductQueryService) GetProduct(ctx context.Context, productID string) (*projections.ProductView, error) {
-	return s.repo.Get(ctx, productID)
-}
-
-// ListProducts returns all products.
-func (s *ProductQueryService) ListProducts(ctx context.Context) ([]*projections.ProductView, error) {
-	return s.repo.Query(ctx, mink.NewQuery())
-}
-
-// ListAvailableProducts returns only available products.
-func (s *ProductQueryService) ListAvailableProducts(ctx context.Context) ([]*projections.ProductView, error) {
-	return s.repo.Query(ctx, mink.NewQuery().
-		Where("IsAvailable", mink.Eq, true).
-		OrderByDesc("CreatedAt"))
-}
-
-// SearchProducts searches products by name.
-func (s *ProductQueryService) SearchProducts(ctx context.Context, term string) ([]*projections.ProductView, error) {
-	return s.repo.Query(ctx, mink.NewQuery().
-		Where("Name", mink.Contains, term).
-		Where("IsAvailable", mink.Eq, true))
-}
-
-// GetLowStockProducts returns products with low stock.
-func (s *ProductQueryService) GetLowStockProducts(ctx context.Context, threshold int) ([]*projections.ProductView, error) {
-	return s.repo.Query(ctx, mink.NewQuery().
-		Where("AvailableStock", mink.Lt, threshold).
-		Where("IsDiscontinued", mink.Eq, false))
-}
-
-// GetProductsBySKU returns products matching SKU prefix.
-func (s *ProductQueryService) GetProductsBySKU(ctx context.Context, skuPrefix string) ([]*projections.ProductView, error) {
-	return s.repo.Query(ctx, mink.NewQuery().
-		Where("SKU", mink.Contains, skuPrefix))
-}
-```
-
-Create `internal/queries/order_queries.go`:
+Add `internal/queries/queries.go`. `NewQuery` returns a builder.
+`Find` accepts its built `mink.Query`. End each sort with a unique ID to
+break ties. Bound the page size at the application boundary.
 
 ```go
 package queries
 
 import (
-	"context"
+    "context"
+    "fmt"
 
-	"go-mink.dev"
-	"minkshop/internal/projections"
+    "go-mink.dev"
+    "minkshop/internal/projections"
 )
 
-// OrderQueryService provides order history queries.
-type OrderQueryService struct {
-	repo *mink.InMemoryRepository[projections.OrderView]
+// AvailableProducts finds matching catalog entries in a stable order.
+func AvailableProducts(ctx context.Context, repo mink.ReadModelRepository[projections.ProductView],
+    term string, limit int) ([]*projections.ProductView, error) {
+    if limit < 1 || limit > 100 {
+        return nil, fmt.Errorf("limit must be between 1 and 100")
+    }
+    q := mink.NewQuery().
+        Where("IsAvailable", mink.FilterOpEq, true).
+        And("Name", mink.FilterOpContainsIgnoreCase, term).
+        OrderByAsc("Name").OrderByAsc("ProductID").
+        WithLimit(limit)
+    return repo.Find(ctx, q.Build())
 }
 
-// NewOrderQueryService creates a new query service.
-func NewOrderQueryService(repo *mink.InMemoryRepository[projections.OrderView]) *OrderQueryService {
-	return &OrderQueryService{repo: repo}
-}
-
-// GetOrder returns an order by ID.
-func (s *OrderQueryService) GetOrder(ctx context.Context, orderID string) (*projections.OrderView, error) {
-	return s.repo.Get(ctx, orderID)
-}
-
-// GetCustomerOrders returns all orders for a customer.
-func (s *OrderQueryService) GetCustomerOrders(ctx context.Context, customerID string) ([]*projections.OrderView, error) {
-	return s.repo.Query(ctx, mink.NewQuery().
-		Where("CustomerID", mink.Eq, customerID).
-		OrderByDesc("PlacedAt"))
-}
-
-// GetPendingOrders returns orders awaiting shipment.
-func (s *OrderQueryService) GetPendingOrders(ctx context.Context) ([]*projections.OrderView, error) {
-	return s.repo.Query(ctx, mink.NewQuery().
-		Where("Status", mink.In, []string{"pending", "paid", "confirmed"}).
-		OrderBy("PlacedAt"))
-}
-
-// GetShippedOrders returns orders that have been shipped.
-func (s *OrderQueryService) GetShippedOrders(ctx context.Context) ([]*projections.OrderView, error) {
-	return s.repo.Query(ctx, mink.NewQuery().
-		Where("Status", mink.Eq, "shipped"))
-}
-
-// GetOrdersByStatus returns orders filtered by status.
-func (s *OrderQueryService) GetOrdersByStatus(ctx context.Context, status string) ([]*projections.OrderView, error) {
-	return s.repo.Query(ctx, mink.NewQuery().
-		Where("Status", mink.Eq, status).
-		OrderByDesc("UpdatedAt"))
-}
-
-// GetRecentOrders returns the most recent orders.
-func (s *OrderQueryService) GetRecentOrders(ctx context.Context, limit int) ([]*projections.OrderView, error) {
-	return s.repo.Query(ctx, mink.NewQuery().
-		OrderByDesc("PlacedAt").
-		WithLimit(limit))
-}
-
-// GetOrdersByDateRange returns orders within a date range.
-// Note: For production, use a database with proper date filtering.
-func (s *OrderQueryService) GetHighValueOrders(ctx context.Context, minAmount float64) ([]*projections.OrderView, error) {
-	return s.repo.Query(ctx, mink.NewQuery().
-		Where("TotalAmount", mink.Gte, minAmount).
-		OrderByDesc("TotalAmount"))
+// CustomerOrders reads one page for an authorized customer.
+func CustomerOrders(ctx context.Context, repo mink.ReadModelRepository[projections.OrderView],
+    customerID string, page int) ([]*projections.OrderView, error) {
+    if customerID == "" || page < 1 || page > 10000 {
+        return nil, fmt.Errorf("invalid customer or page")
+    }
+    q := mink.NewQuery().
+        Where("CustomerID", mink.FilterOpEq, customerID).
+        OrderByDesc("PlacedAt").OrderByAsc("OrderID").
+        WithPagination(page, 25)
+    return repo.Find(ctx, q.Build())
 }
 ```
 
----
+These queries use Go names with the in-memory repository. When changing
+storage, verify [field mapping and comparisons](../core/read-models.md#filter-operators)
+and handle nested values such as line items explicitly. Recheck access
+when serving a page. A customer ID from an incoming request does not
+establish permission to view those orders.
 
 ## Part 4: Update Demo with Queries
 
-Update the demo to show queries in action.
-
-Update `cmd/server/main.go` (add after demo commands):
+Exercise the application code in `internal/views/views_test.go`. Use a
+fresh store, project a product and an order, then query both views.
+The test uses the same explicit delivery method as a command handler
+after a successful save. Add that method in Part 5 before running it.
 
 ```go
-func runDemo(ctx context.Context, app *app.Application) error {
-	// ... existing demo code ...
-	
-	fmt.Println()
-	fmt.Println("🔍 Running queries...")
-	fmt.Println()
+package views_test
 
-	// Query products
-	productQueries := queries.NewProductQueryService(app.ProductRepo)
-	
-	fmt.Println("1. Get product by ID...")
-	prod, err := productQueries.GetProduct(ctx, "PROD-001")
-	if err != nil {
-		log.Printf("   ⚠️  Product not found: %v", err)
-	} else {
-		fmt.Printf("   Product: %s - $%.2f (stock: %d)\n", 
-			prod.Name, prod.Price, prod.AvailableStock)
-	}
+import (
+    "context"
+    "testing"
+    "time"
 
-	fmt.Println("2. List available products...")
-	products, err := productQueries.ListAvailableProducts(ctx)
-	if err != nil {
-		log.Printf("   ⚠️  Query failed: %v", err)
-	} else {
-		fmt.Printf("   Found %d available products\n", len(products))
-		for _, p := range products {
-			fmt.Printf("   - %s: $%.2f\n", p.Name, p.Price)
-		}
-	}
+    "go-mink.dev"
+    "go-mink.dev/adapters/memory"
+    "minkshop/internal/domain/order"
+    "minkshop/internal/domain/product"
+    "minkshop/internal/queries"
+    "minkshop/internal/views"
+)
 
-	// Query orders
-	orderQueries := queries.NewOrderQueryService(app.OrderRepo)
-	
-	fmt.Println("3. Get customer orders...")
-	orders, err := orderQueries.GetCustomerOrders(ctx, "CUST-001")
-	if err != nil {
-		log.Printf("   ⚠️  Query failed: %v", err)
-	} else {
-		fmt.Printf("   Customer has %d orders\n", len(orders))
-		for _, o := range orders {
-			fmt.Printf("   - Order %s: $%.2f (%s)\n", 
-				o.OrderID, o.TotalAmount, o.Status)
-		}
-	}
+func TestReadSide(t *testing.T) {
+    ctx := t.Context()
+    store := mink.New(memory.NewAdapter())
+    t.Cleanup(func() {
+        if err := store.Close(); err != nil {
+            t.Error(err)
+        }
+    })
+    if err := store.Initialize(ctx); err != nil {
+        t.Fatal(err)
+    }
+    store.RegisterEvents(product.AllEvents()...)
+    store.RegisterEvents(order.AllEvents()...)
+    side, err := views.Start(ctx, store)
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer func() {
+        shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+        defer cancel()
+        if err := side.Engine.Stop(shutdown); err != nil {
+            t.Error(err)
+        }
+    }()
 
-	// Dashboard stats
-	fmt.Println("4. Dashboard statistics...")
-	stats := app.Dashboard.GetStats()
-	fmt.Printf("   Total Orders: %d\n", stats.TotalOrders)
-	fmt.Printf("   Pending: %d, Shipped: %d\n", stats.PendingOrders, stats.ShippedOrders)
-	fmt.Printf("   Total Revenue: $%.2f\n", stats.TotalRevenue)
-	fmt.Printf("   Products: %d (low stock: %d)\n", stats.TotalProducts, stats.LowStockProducts)
-	
-	if len(stats.RecentActivity) > 0 {
-		fmt.Println("   Recent Activity:")
-		for _, activity := range stats.RecentActivity[:min(3, len(stats.RecentActivity))] {
-			fmt.Printf("     - %s\n", activity.Description)
-		}
-	}
+    appendFirst := func(stream string, event any) {
+        t.Helper()
+        if err := store.Append(ctx, stream, []any{event}, mink.ExpectVersion(mink.NoStream)); err != nil {
+            t.Fatal(err)
+        }
+        if err := side.Deliver(ctx, store, stream, 0, 1); err != nil {
+            t.Fatal(err)
+        }
+    }
+    appendFirst("Product-p1", product.ProductCreated{
+        ProductID: "p1", Name: "Table lamp", InitialStock: 2,
+    })
+    appendFirst("Order-o1", order.OrderPlaced{OrderID: "o1", CustomerID: "c1"})
 
-	return nil
-}
+    products, err := queries.AvailableProducts(ctx, side.ProductRepo, "LAMP", 10)
+    if err != nil || len(products) != 1 || products[0].ProductID != "p1" {
+        t.Fatalf("product lookup returned %d rows, error %v", len(products), err)
+    }
+    orders, err := queries.CustomerOrders(ctx, side.OrderRepo, "c1", 1)
+    if err != nil || len(orders) != 1 || orders[0].OrderID != "o1" {
+        t.Fatalf("order lookup returned %d rows, error %v", len(orders), err)
+    }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
+    wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+    defer cancel()
+    ticks := time.NewTicker(10*time.Millisecond)
+    defer ticks.Stop()
+    for {
+        n, err := side.Activity.Count(wait, mink.Query{})
+        if err != nil {
+            t.Fatal(err)
+        }
+        if n == 1 {
+            break
+        }
+        select {
+        case <-wait.Done():
+            t.Fatal("order activity did not catch up")
+        case <-ticks.C:
+        }
+    }
 }
 ```
 
----
+The test waits for a specific observable change in the async view. It
+does not assume the live worker has already delivered a notification.
 
 ## Part 5: Process Projections
 
-To ensure projections are updated, we need to process events. Add a helper function.
-
-Add to `internal/app/app.go`:
+Add this method to `internal/views/views.go`. The tutorial uses one
+writer and delivers each successful append once. `LoadRaw` starts
+strictly after the given stream version. Restrict the result to the
+versions written by this command so a later append cannot accidentally
+be delivered by the earlier command.
 
 ```go
-// ProcessProjectionsForStream manually processes projections for a stream.
-// In production, this would be handled automatically by subscriptions.
-func (a *Application) ProcessProjectionsForStream(ctx context.Context, streamID string) error {
-	events, err := a.Store.LoadRaw(ctx, streamID, 0)
-	if err != nil {
-		return err
-	}
-	
-	a.ProjectionEngine.ProcessInlineProjections(ctx, events)
-	a.ProjectionEngine.NotifyLiveProjections(ctx, events)
-	
-	return nil
+// Deliver applies one known range of committed stream versions.
+func (v *ReadSide) Deliver(ctx context.Context, store *mink.EventStore,
+    stream string, before, through int64) error {
+    if before < 0 || through <= before {
+        return fmt.Errorf("invalid stream version range")
+    }
+    rows, err := store.LoadRaw(ctx, stream, before)
+    if err != nil {
+        return err
+    }
+    count := through - before
+    if int64(len(rows)) < count {
+        return fmt.Errorf("missing stored events through version %d", through)
+    }
+    batch := rows[:count]
+    for i, event := range batch {
+        if event.Version != before+int64(i)+1 {
+            return fmt.Errorf("unexpected stream version %d", event.Version)
+        }
+    }
+    if err := v.Engine.ProcessInlineProjections(ctx, batch); err != nil {
+        return err
+    }
+    v.Engine.NotifyLiveProjections(ctx, batch)
+    return nil
 }
 ```
 
-Update handlers to call this after saving. For example, in `product_handler.go`:
+Run the test from the application module.
 
-```go
-func (h *ProductHandler) HandleCreateProduct(ctx context.Context, cmd mink.Command) (mink.CommandResult, error) {
-	// ... existing code ...
-
-	// Save to event store
-	if err := h.store.SaveAggregate(ctx, p); err != nil {
-		return mink.NewErrorResult(err), err
-	}
-
-	// Process projections (temporary - in production use subscriptions)
-	h.processProjections(ctx, p.StreamID())
-
-	return mink.NewSuccessResult(p.AggregateID(), p.Version()), nil
-}
-
-func (h *ProductHandler) processProjections(ctx context.Context, streamID string) {
-	events, _ := h.store.LoadRaw(ctx, streamID, 0)
-	// This would be injected in production
-	// For now, projections are processed by the application
-}
+```bash
+go test -count=1 -run '^TestReadSide$' ./internal/views
 ```
 
----
+### Integrating with command handlers
+
+The tutorial aggregates embed `mink.AggregateBase`, which implements
+`mink.VersionSetter`. Capture `agg.Version()` before `SaveAggregate`.
+When the save succeeds
+and the version advances, pass the old and new versions to `Deliver`
+with the aggregate stream ID. If the save writes no events, skip delivery.
+Store any application-specific delivery failure separately from the
+command outcome. The event log already contains the change.
+
+This demonstration leaves a crash window between persistence and
+delivery. For a durable projection, prefer an idempotent async handler
+and persistent checkpoints. Reconcile or rebuild after a failure.
+Keep external effects out of the replay path.
 
 ## What's Next?
 
-You've built the query side of CQRS with:
-
-- ✅ Product catalog read model
-- ✅ Order history read model  
-- ✅ Real-time dashboard projection
-- ✅ Query services with filters
-- ✅ Inline and live projections
-
-In **Part 5: Testing**, you'll:
-
-- Write BDD tests for aggregates
-- Test projections with fixtures
-- Add integration tests
-- Use assertion helpers
-
-
-**Next**: [Part 5: Testing →](/docs/tutorial/testing)
-
-
----
+Continue to [Part 5: Testing](./05-testing.md) to test individual handlers
+and aggregate behavior.
 
 ## Key Takeaways
 
-| Concept | Description |
-|---------|-------------|
-| **Projection** | Transforms events into optimized read models |
-| **Inline** | Synchronous, strong consistency |
-| **Async** | Background processing, eventual consistency |
-| **Live** | Real-time updates, transient |
-| **Checkpoint** | Tracks last processed position |
-
----
-
-:::tip
-💡 **Best Practice**: Keep projections simple and focused. One projection per read model. If a query needs data from multiple sources, create a composite projection or join at query time.
-:::
+- Projections choose their own storage independently of the event log.
+- Inline and live handlers require explicit delivery. Only the async
+  worker polls the global feed.
+- Idempotent writes allow an async worker to replay events after a
+  failed checkpoint.
+- Use `Find(ctx, query.Build())` for lists, `Get` for one ID and
+  `Count` for the total matching the filters.

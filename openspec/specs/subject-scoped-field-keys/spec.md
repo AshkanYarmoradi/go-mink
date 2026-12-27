@@ -1,7 +1,8 @@
 # subject-scoped-field-keys Specification
 
 ## Purpose
-TBD - created by archiving change subject-scoped-field-keys. Update Purpose after archive.
+Resolve the intended subject key from trustworthy event context and avoid silent reassignment across subjects.
+
 ## Requirements
 ### Requirement: Subject-tag fallback for master-key resolution
 `FieldEncryptionConfig.resolveKeyID` SHALL resolve the master key id in this

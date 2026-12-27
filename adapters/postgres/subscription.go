@@ -134,43 +134,18 @@ func runPollingLoop[P any](
 	}
 }
 
-// safePositionClause restricts a load-from-position query to the gapless "safe"
-// watermark: only rows whose inserting transaction is older than every transaction still
-// in flight. global_position (BIGSERIAL) is assigned at INSERT but a row becomes visible
-// only at COMMIT, so a naive `global_position > cursor` poll can advance past a lower
-// position whose transaction commits later, permanently skipping it (and, for async
-// projections/sagas, checkpointing past it). This clause holds the cursor back until such
-// a lower-positioned transaction commits or aborts, so subscriptions, projections, and
-// sagas never skip a committed event. At-least-once is preserved; only at-most-once loss
-// is removed.
-//
-// Robustness: age() makes the xid comparison wraparound-safe; a read-only transaction
-// never holds a real xid, so long reporting queries / pg_dump do NOT stall delivery — only
-// an in-flight *write* transaction does (append transactions are short). Known narrow
-// residual: a concurrent first-event of two *new* streams has a microsecond window where a
-// transaction's xid and global_position can be assigned out of order (existing-stream
-// appends assign both atomically at the events INSERT and are always safe). A long-running
-// unrelated *write* transaction in the same database can delay delivery until it ends.
-const safePositionClause = ` AND age(xmin) > age(pg_snapshot_xmin(pg_current_snapshot())::text::xid)`
-
-// positionScanQuery builds the shared "load events after $1, up to the gapless safe watermark"
-// SELECT used by every position-based read path (SubscribeAll, categories, async projections,
-// the saga manager). Routing all callers through one builder guarantees none can omit
-// safePositionClause — dropping it silently reintroduces the at-most-once skip it exists to
-// prevent. extraWhere is appended inside the WHERE (e.g. " AND stream_id LIKE $2"); limitParam
-// is the LIMIT placeholder ("$2" with no extraWhere, "$3" with one).
+// positionScanQuery limits the page after applying the indexed feed filters.
 func positionScanQuery(schemaQ, extraWhere, limitParam string) string {
 	return `
 		SELECT event_id, stream_id, version, event_type, data, metadata, global_position, timestamp
 		FROM ` + schemaQ + `.events
-		WHERE global_position > $1` + safePositionClause + extraWhere + `
+		WHERE global_position > $1` + extraWhere + `
 		ORDER BY global_position ASC
 		LIMIT ` + limitParam
 }
 
-// LoadFromPosition loads events starting from a global position, up to the gapless safe
-// watermark (see safePositionClause). This is the shared read path for SubscribeAll,
-// async projections, and the saga manager, so all three inherit the no-skip guarantee.
+// LoadFromPosition loads events after fromPosition in ascending order.
+// A position gap may delay the suffix until outstanding writers finish.
 func (a *PostgresAdapter) LoadFromPosition(ctx context.Context, fromPosition uint64, limit int) ([]adapters.StoredEvent, error) {
 	if a.closed.Load() {
 		return nil, ErrAdapterClosed
@@ -178,23 +153,12 @@ func (a *PostgresAdapter) LoadFromPosition(ctx context.Context, fromPosition uin
 
 	limit = adapters.DefaultLimit(limit, 1000)
 
-	query := positionScanQuery(a.schemaQ, "", "$2")
-
-	rows, err := a.db.QueryContext(ctx, query, fromPosition, limit)
-	if err != nil {
-		return nil, fmt.Errorf("mink/postgres: failed to load events: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	return a.scanEvents(rows)
+	return a.readFeed(ctx, fromPosition, limit, "", nil)
 }
 
-// LoadFromPositionFiltered is the filtered variant of LoadFromPosition: it pushes an
-// indexed FeedFilter (event type, stream id, category) into the shared position-scan
-// query, so a narrow read touches only matching rows via an index rather than
-// scanning the whole feed. Because it reuses positionScanQuery, it inherits the same
-// gapless safe watermark — a filtered read keeps the no-skip guarantee. An empty
-// filter produces exactly the LoadFromPosition query.
+// LoadFromPositionFiltered applies type, stream and category predicates before
+// the limit. It shares the visibility constraints of LoadFromPosition. An empty
+// filter produces the same query as LoadFromPosition.
 func (a *PostgresAdapter) LoadFromPositionFiltered(ctx context.Context, fromPosition uint64, limit int, filter adapters.FeedFilter) ([]adapters.StoredEvent, error) {
 	if a.closed.Load() {
 		return nil, ErrAdapterClosed
@@ -203,21 +167,8 @@ func (a *PostgresAdapter) LoadFromPositionFiltered(ctx context.Context, fromPosi
 	limit = adapters.DefaultLimit(limit, 1000)
 
 	// Placeholders: $1 is fromPosition; filter predicates start at $2; limit is last.
-	extraWhere, filterArgs, nextIdx := buildFeedFilterWhere(filter, 2)
-	query := positionScanQuery(a.schemaQ, extraWhere, "$"+strconv.Itoa(nextIdx))
-
-	args := make([]any, 0, len(filterArgs)+2)
-	args = append(args, fromPosition)
-	args = append(args, filterArgs...)
-	args = append(args, limit)
-
-	rows, err := a.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("mink/postgres: failed to load filtered events: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	return a.scanEvents(rows)
+	extraWhere, filterArgs, _ := buildFeedFilterWhere(filter, 2)
+	return a.readFeed(ctx, fromPosition, limit, extraWhere, filterArgs)
 }
 
 // buildFeedFilterWhere renders the AND-composed WHERE fragment for a FeedFilter with
@@ -352,17 +303,7 @@ func (a *PostgresAdapter) SubscribeCategory(ctx context.Context, category string
 
 // loadCategoryEvents loads events for a specific category from a position.
 func (a *PostgresAdapter) loadCategoryEvents(ctx context.Context, category string, fromPosition uint64, limit int) ([]adapters.StoredEvent, error) {
-	query := positionScanQuery(a.schemaQ, " AND stream_id LIKE $2", "$3")
-
-	// Escape LIKE metacharacters in the category so a name containing % or _ matches
-	// only its own streams (the trailing -% stays the intended wildcard).
-	rows, err := a.db.QueryContext(ctx, query, fromPosition, escapeLikePattern(category)+"-%", limit)
-	if err != nil {
-		return nil, fmt.Errorf("mink/postgres: failed to load category events: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	return a.scanEvents(rows)
+	return a.readFeed(ctx, fromPosition, limit, " AND stream_id LIKE $2", []any{escapeLikePattern(category) + "-%"})
 }
 
 // scanEvents scans rows into StoredEvent slice.

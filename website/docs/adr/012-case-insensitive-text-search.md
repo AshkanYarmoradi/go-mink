@@ -22,6 +22,15 @@ string operand, treats wildcard characters literally, and excludes null text
 fields. The adapter translates the filter. PostgreSQL uses a bound, escaped
 `ILIKE` pattern. The in-memory repository compares lowercased text.
 
+## Implementation
+
+Both bundled repositories implement `FilterOpContainsIgnoreCase` in the
+basic `mink.Query` path. Its spelling does not imply support in
+`mink.Predicate` or `postgres.Condition`. Run the same literal substring,
+NULL and invalid-operand cases against the backend used in production.
+Include `%`, `_`, a backslash and a non-ASCII example from the
+application's data.
+
 ## Consequences
 
 Callers can opt in against existing text fields with no schema migration.

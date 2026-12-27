@@ -1,6 +1,6 @@
 # Saga (Process Manager) Example
 
-> Coordinate a long-running, multi-step business process with automatic compensation on failure.
+> Coordinate a multi-step order and decide which commands compensate for a failed step.
 
 A saga (process manager) reacts to events and issues the next commands, driving a workflow that spans multiple aggregates. This example implements an `OrderFulfillmentSaga` that orchestrates payment → inventory → shipment, tracks its state across steps, and — when a step fails — emits compensating commands to undo the work already done.
 

@@ -17,6 +17,7 @@ Thanks for contributing to go-mink! 🦫
 <!-- How did you test this? -->
 - [ ] Unit tests added/updated
 - [ ] Integration tests added/updated
+<!-- For adapter changes list the exercised backend versions, contract tests, unsupported operations and skipped checks. -->
 - [ ] Manual testing performed
 
 ## Documentation

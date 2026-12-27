@@ -281,6 +281,11 @@ type EventStoreMiddleware struct {
 	tracer  *Tracer
 }
 
+// UnwrapEventStore exposes the wrapped store for optional capability discovery.
+func (m *EventStoreMiddleware) UnwrapEventStore() adapters.EventStoreAdapter {
+	return m.adapter
+}
+
 // NewEventStoreMiddleware wraps an adapter with tracing.
 func NewEventStoreMiddleware(adapter adapters.EventStoreAdapter, tracer *Tracer) *EventStoreMiddleware {
 	return &EventStoreMiddleware{
