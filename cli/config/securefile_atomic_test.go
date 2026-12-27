@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -193,6 +194,85 @@ func TestWriteSecureFile_UnwritableDirectoryLeavesExistingFileUntouched(t *testi
 	got, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "old: content\n", string(got), "a failed write must not touch the previous file")
+	assert.Empty(t, leftoverTempFiles(t, dir))
+}
+
+func TestCreateSecureFile_ConcurrentWriterCannotReplacePublishedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "snapshot.dump")
+	started, resume := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- CreateSecureFile(path, func(w io.Writer) error {
+			_, err := io.WriteString(w, "unfinished")
+			close(started)
+			<-resume
+			return err
+		})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("first writer returned before streaming: %v", err)
+	case <-started:
+	}
+	_, err := os.Lstat(path)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	err = CreateSecureFile(path, func(w io.Writer) error {
+		_, err := io.WriteString(w, "complete")
+		return err
+	})
+	close(resume)
+	assert.ErrorIs(t, <-done, os.ErrExist)
+	require.NoError(t, err)
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "complete", string(got))
+	assertRegularFile(t, path)
+	assertOwnerOnly(t, path)
+	assert.Empty(t, leftoverTempFiles(t, dir))
+}
+
+func TestCreateSecureFile_RejectsExistingEntriesBeforeWriting(t *testing.T) {
+	dir := t.TempDir()
+	write := func(io.Writer) error {
+		t.Fatal("unexpected write")
+		return nil
+	}
+	path := filepath.Join(dir, "snapshot.dump")
+	writeWorldReadable(t, path, "original")
+	require.ErrorIs(t, CreateSecureFile(path, write), os.ErrExist)
+	require.ErrorIs(t, CreateSecureFile(dir, write), os.ErrExist)
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "original", string(got))
+	assertModeUnchanged(t, path)
+	assert.Empty(t, leftoverTempFiles(t, dir))
+
+	t.Run("dangling symlink", func(t *testing.T) {
+		link := filepath.Join(dir, "link.dump")
+		target := filepath.Join(dir, "absent")
+		symlinkOrSkip(t, target, link)
+		require.ErrorIs(t, CreateSecureFile(link, write), os.ErrExist)
+		_, err := os.Lstat(target)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		_, err = os.Readlink(link)
+		assert.NoError(t, err)
+	})
+}
+
+func TestCreateSecureFile_StreamingFailureCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "snapshot.dump")
+	require.ErrorIs(t, CreateSecureFile(path, nil), os.ErrInvalid)
+	err := CreateSecureFile(path, func(w io.Writer) error {
+		_, err := io.WriteString(w, "partial")
+		require.NoError(t, err)
+		return io.ErrUnexpectedEOF
+	})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	_, err = os.Lstat(path)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 	assert.Empty(t, leftoverTempFiles(t, dir))
 }
 

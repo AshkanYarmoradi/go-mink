@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -199,22 +200,54 @@ func (c *Config) SaveFile(path string) error {
 // cmd/go does. A process killed mid-write can leave a 0600
 // ".<name>.<random>.tmp" file behind; it holds only the data that was being
 // written and can be deleted.
-func WriteSecureFile(path string, data []byte) (err error) {
+func WriteSecureFile(path string, data []byte) error {
+	return writeSecureFile(path, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	}, renameReplace)
+}
+
+// CreateSecureFile streams write into a private file and publishes the
+// complete result only if path is still absent. Existing entries, including
+// dangling symlinks, cause an error matching os.ErrExist. Publication requires
+// a filesystem with hard links. On Windows the directory ACL controls access.
+func CreateSecureFile(path string, write func(io.Writer) error) error {
+	if write == nil {
+		return &os.PathError{Op: "create", Path: path, Err: os.ErrInvalid}
+	}
+	// Avoid starting an expensive export when the destination already exists.
+	// The link below enforces exclusivity if another writer races this check.
+	if _, err := os.Lstat(path); err == nil {
+		return &os.PathError{Op: "create", Path: path, Err: os.ErrExist}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return writeSecureFile(path, write, func(tmpPath, path string) error {
+		if err := os.Link(tmpPath, path); err != nil {
+			return err
+		}
+		if err := os.Remove(tmpPath); err != nil {
+			return fmt.Errorf("created %q but could not remove temporary link: %w", path, err)
+		}
+		return nil
+	})
+}
+
+func writeSecureFile(path string, write func(io.Writer) error, publish func(string, string) error) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
 	tmpPath := tmp.Name()
-	closed := false
+	closed, published := false, false
 	defer func() {
-		if err == nil {
-			return
-		}
 		if !closed {
 			_ = tmp.Close()
 		}
-		_ = os.Remove(tmpPath)
+		if !published {
+			_ = os.Remove(tmpPath)
+		}
 	}()
 
 	// os.CreateTemp creates the file 0600, but the umask may have stripped
@@ -224,7 +257,7 @@ func WriteSecureFile(path string, data []byte) (err error) {
 	if cerr := tmp.Chmod(ConfigFileMode); cerr != nil && runtime.GOOS != "windows" {
 		return cerr
 	}
-	if _, err = tmp.Write(data); err != nil {
+	if err = write(tmp); err != nil {
 		return err
 	}
 	if err = tmp.Sync(); err != nil {
@@ -234,9 +267,10 @@ func WriteSecureFile(path string, data []byte) (err error) {
 	if err = tmp.Close(); err != nil {
 		return err
 	}
-	if err = renameReplace(tmpPath, path); err != nil {
+	if err = publish(tmpPath, path); err != nil {
 		return err
 	}
+	published = true
 	syncDir(dir)
 	return nil
 }
