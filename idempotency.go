@@ -418,8 +418,18 @@ func IdempotencyMiddleware(config IdempotencyConfig) Middleware {
 			// Process command
 			result, cmdErr := next(ctx, cmd)
 
+			// Handlers may report a failure in either channel. A returned
+			// error always wins over a contradictory success. Preserve the
+			// handler's error channel. StoreErrors also covers cancellation.
+			if cmdErr != nil {
+				result.Error = cmdErr
+			}
+			if result.Error != nil {
+				result.Success = false
+			}
+
 			var stored *IdempotencyRecord
-			if result.IsSuccess() || (config.StoreErrors && cmdErr != nil) {
+			if result.IsSuccess() || config.StoreErrors {
 				stored = NewIdempotencyRecord(key, cmd.CommandType(), result, config.TTL)
 			}
 			if err := finalizeReservation(ctx, config.Store, reservation, stored); err != nil && stored != nil {

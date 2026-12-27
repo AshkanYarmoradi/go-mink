@@ -72,6 +72,11 @@ func (b *CommandBus) Dispatch(ctx context.Context, cmd Command) (CommandResult, 
 	if cmd == nil {
 		return NewErrorResult(ErrNilCommand), ErrNilCommand
 	}
+	if b.closed.Load() {
+		return NewErrorResult(ErrCommandBusClosed), ErrCommandBusClosed
+	}
+	// CommandType belongs to the application. It may panic or call the bus.
+	commandType := cmd.CommandType()
 
 	// Register this dispatch as in-flight under the lock and re-check closed, so
 	// Close() (which takes the write lock) cannot race past an in-flight command.
@@ -82,13 +87,13 @@ func (b *CommandBus) Dispatch(ctx context.Context, cmd Command) (CommandResult, 
 	}
 	b.inFlight.Add(1)
 	defer b.inFlight.Done()
-	handler := b.registry.Get(cmd.CommandType())
+	handler := b.registry.Get(commandType)
 	middleware := make([]Middleware, len(b.middleware))
 	copy(middleware, b.middleware)
 	b.mu.RUnlock()
 
 	if handler == nil {
-		err := NewHandlerNotFoundError(cmd.CommandType())
+		err := NewHandlerNotFoundError(commandType)
 		return NewErrorResult(err), err
 	}
 
