@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
@@ -125,6 +126,10 @@ func TestFeedSettlesRolledBackGapDuringNewWrites(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, reader.Close()) })
 	insert := "INSERT INTO " + a.schemaQ + ".events (stream_id,version,event_type,data) VALUES ($1,1,'E','{}')"
+	// A second connection can pin the cluster snapshot even after low rolls back.
+	pin := readTestTx(t, ctx, a.db)
+	_, err = pin.ExecContext(ctx, "SELECT pg_current_xact_id()")
+	require.NoError(t, err)
 	low := readTestTx(t, ctx, a.db)
 	_, err = low.ExecContext(ctx, insert, "low")
 	require.NoError(t, err)
@@ -139,9 +144,28 @@ func TestFeedSettlesRolledBackGapDuringNewWrites(t *testing.T) {
 	require.NoError(t, low.Rollback())
 	page, err = reader.LoadFromPosition(ctx, 0, 10)
 	require.NoError(t, err)
+	require.Empty(t, page)
+	require.NoError(t, pin.Rollback())
+
+	// Keep later open throughout. A moving fence would never make progress.
+	page = awaitPageAfterRollback(t, reader, 0)
 	require.Len(t, page, 1)
 	require.Equal(t, batch[0].ID, page[0].ID)
 	after, err := reader.LoadFromPosition(ctx, page[0].GlobalPosition, 10)
 	require.NoError(t, err)
 	require.Empty(t, after)
+}
+
+// Other test packages share PostgreSQL's snapshot horizon. Wait for older
+// transactions to finish, but fail immediately on a load error or wrong page.
+func awaitPageAfterRollback(t *testing.T, reader *PostgresAdapter, after uint64) []adapters.StoredEvent {
+	t.Helper()
+	var page []adapters.StoredEvent
+	var err error
+	require.Eventually(t, func() bool {
+		page, err = reader.LoadFromPosition(t.Context(), after, 10)
+		return err != nil || len(page) > 0
+	}, 5*time.Second, 20*time.Millisecond, "feed did not advance beyond the rolled-back position")
+	require.NoError(t, err)
+	return page
 }
