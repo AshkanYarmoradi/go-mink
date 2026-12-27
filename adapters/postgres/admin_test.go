@@ -45,7 +45,7 @@ func TestAdminConnection(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		info, err := os.Stat(path)
 		require.NoError(t, err)
-		require.Zero(t, info.Mode().Perm()&0o077)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	}
 	require.NoError(t, cleanup())
 	require.NoFileExists(t, path)

@@ -141,10 +141,15 @@ func pgPasswordFile(password string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("mink/postgres: create password file: %w", err)
 	}
-	// A private, one-use passfile avoids exposing passwords in arguments
-	// or process environments. Only the child process receives its path.
-	escaped := strings.NewReplacer("\\", "\\\\", ":", "\\:").Replace(password)
-	_, err = f.WriteString("*:*:*:*:" + escaped + "\n")
+	// A restrictive umask can remove owner read access. The client must
+	// reopen this file after we close it. Windows uses the directory ACL.
+	if runtime.GOOS != "windows" {
+		err = f.Chmod(0o600)
+	}
+	if err == nil {
+		escaped := strings.NewReplacer("\\", "\\\\", ":", "\\:").Replace(password)
+		_, err = f.WriteString("*:*:*:*:" + escaped + "\n")
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
