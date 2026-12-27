@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/lib/pq"
+
 	"go-mink.dev/adapters"
 )
 
@@ -16,12 +18,11 @@ const (
 	pgUniqueViolation = "23505"
 )
 
-// pgErrorCode returns the SQLState code of err if it (or anything it wraps) is
-// a *pgconn.PgError, or an empty string otherwise.
+// pgErrorCode reads the SQLSTATE supplied by pgx or lib/pq.
 func pgErrorCode(err error) string {
-	var pgErr *pgconn.PgError
+	var pgErr interface{ SQLState() string }
 	if errors.As(err, &pgErr) {
-		return pgErr.Code
+		return pgErr.SQLState()
 	}
 	return ""
 }
@@ -43,20 +44,27 @@ func isUniqueViolation(err error) bool {
 		strings.Contains(msg, "unique constraint")
 }
 
-// mapPostgresError translates a low-level PostgreSQL driver error into a
-// domain sentinel error where a meaningful mapping exists, and returns the
-// original error otherwise. It is a backstop to the explicit FOR UPDATE
-// version pre-check in appendInTx: a unique-violation on the streams or events
-// table (SQLState 23505) means another writer won the race, which is reported
-// to callers as adapters.ErrConcurrencyConflict.
+// mapPostgresError classifies conflicts only on the two keys used to
+// serialize stream creation and version assignment. Other unique violations
+// (including event IDs and custom indexes) must reach the caller unchanged.
 //
 // The original error is wrapped so callers can still recover driver details
 // via errors.As while errors.Is(err, adapters.ErrConcurrencyConflict) holds.
 func mapPostgresError(err error) error {
-	if err == nil {
-		return nil
+	if pgErrorCode(err) != pgUniqueViolation {
+		return err
 	}
-	if isUniqueViolation(err) {
+	var pgErr *pgconn.PgError
+	var pqErr *pq.Error
+	var constraint, table string
+	switch {
+	case errors.As(err, &pgErr):
+		constraint, table = pgErr.ConstraintName, pgErr.TableName
+	case errors.As(err, &pqErr):
+		constraint, table = pqErr.Constraint, pqErr.Table
+	}
+	if (constraint == "streams_stream_id_key" && (table == "" || table == "streams")) ||
+		(constraint == "events_stream_id_version_key" && (table == "" || table == "events")) {
 		return errors.Join(adapters.ErrConcurrencyConflict, err)
 	}
 	return err

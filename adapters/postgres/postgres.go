@@ -117,7 +117,10 @@ type PostgresAdapter struct {
 	schema            string
 	schemaQ           string // Pre-validated and quoted schema identifier
 	closed            atomic.Bool
+	borrowed          bool
+	healthInterval    *time.Duration
 	healthCheckCancel context.CancelFunc
+	healthCheckDone   chan struct{}
 }
 
 // Option configures a PostgresAdapter.
@@ -159,13 +162,10 @@ func WithConnectionMaxIdleTime(d time.Duration) Option {
 }
 
 // WithHealthCheck enables periodic connection pool health checking.
-// Apply this option once and supply a strictly positive interval.
-// The health check runs at the specified interval and validates connections.
+// The final interval must be positive. Only one worker starts after validation.
 func WithHealthCheck(interval time.Duration) Option {
 	return func(a *PostgresAdapter) {
-		ctx, cancel := context.WithCancel(context.Background())
-		a.healthCheckCancel = cancel
-		go a.runHealthCheck(ctx, interval)
+		a.healthInterval = &interval
 	}
 }
 
@@ -186,7 +186,8 @@ func NewAdapter(connStr string, opts ...Option) (*PostgresAdapter, error) {
 }
 
 // NewAdapterWithDB creates a new adapter using the supplied connection pool.
-// Closing the adapter also closes db.
+// Closing the adapter also closes db. Use NewAdapterWithBorrowedDB if the
+// caller manages the pool lifetime.
 // Returns an error if the schema name is invalid.
 func NewAdapterWithDB(db *sql.DB, opts ...Option) (*PostgresAdapter, error) {
 	if db == nil {
@@ -194,6 +195,17 @@ func NewAdapterWithDB(db *sql.DB, opts ...Option) (*PostgresAdapter, error) {
 	}
 
 	return initAdapter(db, opts)
+}
+
+// NewAdapterWithBorrowedDB uses a caller-managed pool. Close stops adapter
+// workers and leaves db open. Pool options still affect every user of db.
+func NewAdapterWithBorrowedDB(db *sql.DB, opts ...Option) (*PostgresAdapter, error) {
+	a, err := NewAdapterWithDB(db, opts...)
+	if err != nil {
+		return nil, err
+	}
+	a.borrowed = true
+	return a, nil
 }
 
 // initAdapter applies options and validates the schema for a new PostgresAdapter.
@@ -209,12 +221,18 @@ func initAdapter(db *sql.DB, opts []Option) (*PostgresAdapter, error) {
 
 	schemaQ, err := safeSchemaIdentifier(adapter.schema)
 	if err != nil {
-		if adapter.healthCheckCancel != nil {
-			adapter.healthCheckCancel()
-		}
 		return nil, err
 	}
 	adapter.schemaQ = schemaQ
+	if interval := adapter.healthInterval; interval != nil {
+		if *interval <= 0 {
+			return nil, fmt.Errorf("mink/postgres: health check interval must be positive")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		adapter.healthCheckCancel = cancel
+		adapter.healthCheckDone = make(chan struct{})
+		go adapter.runHealthCheck(ctx, *interval)
+	}
 
 	return adapter, nil
 }
@@ -487,6 +505,12 @@ func (a *PostgresAdapter) AppendWithOutbox(ctx context.Context, streamID string,
 		if !ok {
 			return nil, fmt.Errorf("mink/postgres: AppendWithOutbox requires a *postgres.OutboxStore for transactional scheduling, got %T", outbox)
 		}
+		if store == nil {
+			return nil, adapters.ErrNilOutboxStore
+		}
+		if store.db != a.db {
+			return nil, fmt.Errorf("mink/postgres: transactional outbox must use the event store pool")
+		}
 		pgOutbox = store
 	}
 
@@ -694,11 +718,15 @@ func (a *PostgresAdapter) GetLastPosition(ctx context.Context) (uint64, error) {
 	return 0, nil
 }
 
-// Close releases the database connection and stops health checking.
+// Close stops health checking and releases the pool unless borrowed.
 func (a *PostgresAdapter) Close() error {
 	a.closed.Store(true)
 	if a.healthCheckCancel != nil {
 		a.healthCheckCancel()
+		<-a.healthCheckDone
+	}
+	if a.borrowed {
+		return nil
 	}
 	return a.db.Close()
 }
@@ -881,6 +909,7 @@ func (a *PostgresAdapter) Ping(ctx context.Context) error {
 
 // runHealthCheck periodically validates database connections.
 func (a *PostgresAdapter) runHealthCheck(ctx context.Context, interval time.Duration) {
+	defer close(a.healthCheckDone)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -1145,6 +1174,21 @@ func (a *PostgresAdapter) SetProjectionStatus(ctx context.Context, name string, 
 	}
 
 	return nil
+}
+
+// ProjectionPaused reports the pause flag at the next worker poll. A new
+// projection without a checkpoint may start normally.
+func (a *PostgresAdapter) ProjectionPaused(ctx context.Context, name string) (bool, error) {
+	if a.closed.Load() {
+		return false, ErrAdapterClosed
+	}
+	var paused bool
+	err := a.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+a.schemaQ+
+		`.checkpoints WHERE projection_name = $1 AND status = 'paused')`, name).Scan(&paused)
+	if err != nil {
+		return false, fmt.Errorf("mink/postgres: read projection pause status: %w", err)
+	}
+	return paused, nil
 }
 
 // ResetProjectionCheckpoint resets a projection's position to 0 for rebuild.
