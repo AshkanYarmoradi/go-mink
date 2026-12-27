@@ -630,7 +630,7 @@ compat, _ := registry.CheckCompatibility("OrderCreated", 1, 2)
 
 ## Time-Travel Queries
 
-Historical replay is application code in v1.1.39. `LoadAggregate` rebuilds
+Applications implement historical replay. `LoadAggregate` rebuilds
 through the available stream. To inspect an earlier version, create an empty
 aggregate and replay a bounded prefix. This example requires the supplied
 stream ID to match the aggregate and the event types to be registered.
@@ -641,7 +641,8 @@ func replayThrough(ctx context.Context, store *mink.EventStore, streamID string,
     if target < 1 {
         return errors.New("expected a positive stream version")
     }
-    events, err := store.LoadRaw(ctx, streamID, 1)
+    // LoadRaw returns versions strictly greater than the cursor.
+    events, err := store.LoadRaw(ctx, streamID, 0)
     if err != nil {
         return err
     }

@@ -168,7 +168,7 @@ uses it when routing produces messages.
 
 | Configuration | What happens when scheduling fails |
 | --- | --- |
-| PostgreSQL adapter and `*postgres.OutboxStore` in the same database | The append and message inserts share a transaction and roll back together. The adapter rejects other store types when there are messages. |
+| PostgreSQL adapter and `*postgres.OutboxStore` sharing the same `*sql.DB` pool | The append and message inserts share a transaction and roll back together. The adapter rejects other pools and store types when there are messages. |
 | Memory adapter and `memory.NewOutboxStore()` | The adapter validates the append and schedules messages under its lock before appending. A scheduling error prevents the append. The queue has its own lock and neither store survives a restart. |
 | Event adapter without `OutboxAppender` | The event append commits first. A scheduling failure returns an error with the events already stored. Reconcile the stream and queue before retrying. |
 
@@ -178,12 +178,18 @@ store configured for another database could read a different queue. The
 memory adapter calls `Schedule` while it holds its write lock, so the store
 must avoid calling back into the adapter.
 
-Route filters and transforms see a partial event before persistence. IDs,
-versions and global positions have not yet been assigned. A transform error
-logs and skips that route. Atomic scheduling covers only the messages actually
-produced. Delivery can repeat after a crash or stale claim. Completion and
-failure use message IDs without a lease token. Use idempotent handlers and
-allow for the longest expected delivery before reclaiming stale work.
+Route filters and transforms receive independent copies of the event before
+persistence. The copies omit event IDs, versions and global positions. A
+filter can exclude a route. A transform error aborts the entire append before
+any event or message is written.
+
+Both bundled stores implement `adapters.FencedOutboxStore`. The processor
+checks the message ID, attempt number, claim timestamp and processing status
+when recording success or failure. After reclamation a stale worker receives
+`adapters.ErrOutboxClaimLost`. Legacy stores and wrappers exposing only
+`adapters.OutboxStore` still use message IDs alone. Upgrade all workers and
+preserve the fencing interface in wrappers. Delivery can repeat after a crash,
+so receivers must handle duplicates.
 
 ### Idempotency, audit and saga stores
 

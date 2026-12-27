@@ -1,7 +1,7 @@
 # event-subscriptions Specification
 
 ## Purpose
-Define reliable resume behavior under concurrent writes. The PostgreSQL rewrite case remains an open implementation gap documented in the [architecture review](../../../website/docs/advanced/architecture-review.md).
+Define reliable resume behavior under concurrent writes. See the [PostgreSQL rewrite regression and recovery guidance](../../../website/docs/advanced/architecture-review.md).
 
 ## Requirements
 ### Requirement: Position-based delivery never skips an out-of-order-committed event
@@ -11,8 +11,8 @@ which no in-flight transaction can still commit a lower position — covering `S
 `SubscribeCategory`, async projections (`loadEventsFromPosition`, which also checkpoints),
 and the saga manager's event loop. The watermark SHALL be enforced
 at the adapter's load-from-position query (returning nothing above it) and SHALL NOT
-require a DB-schema change (it uses transaction-snapshot / `xmin` visibility or
-gap-detection with a staleness timeout). An event whose transaction is assigned a lower
+require a DB-schema change. Rewriting an event payload must preserve delivery order.
+A timeout alone cannot prove a gap is safe to cross. An event assigned a lower
 `global_position` but commits after a higher-positioned transaction SHALL still be
 delivered to every consumer. At-least-once delivery (possible duplicates on restart) is
 preserved; at-most-once loss is eliminated.
