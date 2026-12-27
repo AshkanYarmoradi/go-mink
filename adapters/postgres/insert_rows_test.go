@@ -63,6 +63,18 @@ func TestInsertRowsValidation(t *testing.T) {
 	require.ErrorIs(t, err, mink.ErrInvalidQuery)
 }
 
+func TestInsertRowsMissingExecutor(t *testing.T) {
+	repo := configuredModel[insertDocument](t, nil, "public", "documents")
+	plan := InsertPlan{Rows: [][]mink.Assignment{{mink.Set("ID", "a")}}}
+	n, err := repo.InsertRows(t.Context(), plan)
+	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+	require.Zero(t, n)
+
+	n, err = repo.WithTx(nil).InsertRows(t.Context(), plan)
+	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+	require.Zero(t, n)
+}
+
 func TestInsertRowsDefaultsAndConflict(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()

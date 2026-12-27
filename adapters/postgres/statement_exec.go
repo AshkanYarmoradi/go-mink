@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/lib/pq"
 )
@@ -29,7 +30,8 @@ func Commit(tx *sql.Tx) error {
 }
 
 func commitOutcome(err error) error {
-	if err == nil || errors.Is(err, sql.ErrTxDone) {
+	if err == nil || errors.Is(err, sql.ErrTxDone) ||
+		errors.Is(err, pgx.ErrTxCommitRollback) || errors.Is(err, pq.ErrInFailedTransaction) {
 		return err
 	}
 	state := diagnosticState(err)
