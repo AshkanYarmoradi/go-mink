@@ -395,6 +395,33 @@ func capturedLocator(t *testing.T, store SagaStore, sagaID string, raw StoredEve
 	return st
 }
 
+func TestSagaRetry_DecryptedDeliveryStoresLocator(t *testing.T) {
+	ctx := context.Background()
+	for _, path := range []string{"ProcessEvent", "StartSaga", "StartSagaAsync"} {
+		t.Run(path, func(t *testing.T) {
+			h := newEncRetryHarness(t)
+			raw := h.appendEncrypted(t, "User-1", encRetryEvent{UserID: "u1", Name: "Alice"})
+			event, err := h.store.DecryptStoredEvent(ctx, raw)
+			require.NoError(t, err)
+			require.Contains(t, string(event.Data), "Alice")
+			require.False(t, IsEncrypted(event.Metadata))
+			switch path {
+			case "ProcessEvent":
+				err = h.manager.ProcessEvent(ctx, event)
+			case "StartSaga":
+				err = h.manager.StartSaga(ctx, "EncRetrySaga", event)
+			case "StartSagaAsync":
+				err = h.manager.StartSagaAsync(ctx, "EncRetrySaga", event).Wait()
+			}
+			require.NoError(t, err)
+			st := capturedLocator(t, h.sagaStore, "EncRetrySaga-User-1", raw)
+			data, err := json.Marshal(st.Data)
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), "Alice")
+		})
+	}
+}
+
 func TestRetrySaga_EncryptedTrigger_CapturesLocatorOnlyAndReloadsThroughDecrypt(t *testing.T) {
 	ctx := context.Background()
 	h := newEncRetryHarness(t)

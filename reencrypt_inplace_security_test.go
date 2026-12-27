@@ -59,6 +59,26 @@ func TestReEncryptStreamInPlace_ForgedStoredTagCannotSelectKey(t *testing.T) {
 		return adapter
 	}
 
+	t.Run("index failure stops rewrite and retry repairs persisted mappings", func(t *testing.T) {
+		adapter := plantForgedTag(t)
+		enc := newSubjectKeyedInPlaceStore(t, adapter, WithSubjectIndexWriter(failingIndexWriter{}))
+		n, _, err := enc.ReEncryptStreamInPlace(ctx, stream)
+		require.Error(t, err)
+		require.Zero(t, n)
+		require.False(t, IsEncrypted(loadOnlyRaw(t, ctx, enc, stream).Metadata))
+		idx := NewMemorySubjectIndex()
+		enc = newSubjectKeyedInPlaceStore(t, adapter, WithSubjectIndexWriter(idx))
+		for _, want := range []int{1, 0} {
+			n, _, err = enc.ReEncryptStreamInPlace(ctx, stream)
+			require.NoError(t, err)
+			require.Equal(t, want, n)
+			got, err := idx.StreamsBySubject(ctx, "u1")
+			require.NoError(t, err)
+			require.Equal(t, []string{stream}, got)
+			require.NoError(t, idx.DeleteSubject(ctx, "u1"))
+		}
+	})
+
 	t.Run("default: tagger replaces the stored tag and selects the key", func(t *testing.T) {
 		adapter := plantForgedTag(t)
 		enc := newSubjectKeyedInPlaceStore(t, adapter)

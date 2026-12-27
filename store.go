@@ -772,7 +772,7 @@ func (s *EventStore) DecryptStoredEvent(ctx context.Context, stored StoredEvent)
 	// are unchanged and the markers are intentionally kept so the event still reports as
 	// encrypted/unrecoverable.
 	if !bytes.Equal(dec, stored.Data) {
-		stored.Metadata = SanitizeReservedMetadata(stored.Metadata)
+		stored.Metadata = SanitizeReservedMetadata(stored.Metadata).WithCustom(decryptedAtRestKey, "true")
 	}
 	stored.Data = dec
 	return stored, nil
@@ -838,7 +838,10 @@ func (s *EventStore) EncryptStoredEvent(ctx context.Context, stored StoredEvent)
 //
 // It is idempotent — an event already encrypted, of a type with no configured fields,
 // or whose configured field is absent from this particular event, is skipped — so a
-// re-run or a resume after a mid-stream failure is safe.
+// re-run or a resume after a mid-stream failure is safe. A configured standalone
+// subject index is updated before each rewrite and repaired on already encrypted
+// events. Index failures stop the rewrite. A failed rewrite can leave an extra
+// candidate stream in the index, which readers recheck against stored tags.
 // Returns the number of events re-encrypted and the distinct wrapping key ids used.
 // Requires an adapter implementing adapters.EventRewriteAdapter (else
 // ErrRewriteNotSupported); a no-op with zero overhead when no encryption is
@@ -858,8 +861,11 @@ func (s *EventStore) ReEncryptStreamInPlace(ctx context.Context, streamID string
 	keySet := make(map[string]struct{})
 	n := 0
 	for _, ev := range events {
-		if IsEncrypted(ev.Metadata) || !s.encryption.HasEncryptedFields(ev.Type) {
-			continue // already current, or nothing to encrypt (idempotent)
+		if IsEncrypted(ev.Metadata) {
+			if err := s.indexRewrite(ctx, streamID, ev.Metadata); err != nil {
+				return n, sortedSet(keySet), err
+			}
+			continue
 		}
 		enc, err := s.EncryptStoredEvent(ctx, ev)
 		if err != nil {
@@ -873,6 +879,9 @@ func (s *EventStore) ReEncryptStreamInPlace(ctx context.Context, streamID string
 			// would be reprocessed on every future run, breaking idempotency.
 			continue
 		}
+		if err := s.indexRewrite(ctx, streamID, enc.Metadata); err != nil {
+			return n, sortedSet(keySet), err
+		}
 		if err := rw.RewriteEventData(ctx, streamID, ev.Version, enc.Data, convertMetadataToAdapter(enc.Metadata)); err != nil {
 			return n, sortedSet(keySet), err
 		}
@@ -882,6 +891,18 @@ func (s *EventStore) ReEncryptStreamInPlace(ctx context.Context, streamID string
 		n++
 	}
 	return n, sortedSet(keySet), nil
+}
+
+func (s *EventStore) indexRewrite(ctx context.Context, streamID string, md Metadata) error {
+	if s.subjectIndex == nil {
+		return nil
+	}
+	if tags := GetSubjectTags(md); len(tags) > 0 {
+		if err := s.subjectIndex.IndexSubjects(ctx, streamID, tags); err != nil {
+			return fmt.Errorf("mink: index rewritten event in %q: %w", streamID, err)
+		}
+	}
+	return nil
 }
 
 // deserializeWithUpcast deserializes a stored event, applying decryption and upcasting if configured.
@@ -954,15 +975,20 @@ func (s *EventStore) writeSubjectIndex(ctx context.Context, streamID string, set
 	}
 }
 
+// decryptedAtRestKey preserves provenance on decrypted deliveries so retry
+// capture can use a locator without carrying the envelope or key material.
+const decryptedAtRestKey = "$mink_decrypted"
+
 // reservedEncryptionMetadataKeys are the library-owned field-encryption envelope
 // keys that a caller must never be able to supply (see SanitizeReservedMetadata).
 var reservedEncryptionMetadataKeys = []string{
-	encryptedFieldsKey, encryptionKeyIDKey, encryptedDEKKey, encryptionAlgorithmKey,
+	encryptedFieldsKey, encryptionKeyIDKey, encryptedDEKKey, encryptionAlgorithmKey, decryptedAtRestKey,
 }
 
 // SanitizeReservedMetadata returns m with the library-owned field-encryption
 // envelope keys removed from Metadata.Custom: "$encrypted_fields",
-// "$encryption_key_id", "$encrypted_dek" and "$encryption_algorithm". The event
+// "$encryption_key_id", "$encrypted_dek", "$encryption_algorithm" and the
+// "$mink_decrypted" delivery marker. The event
 // store applies it to every event on Append, SaveAggregate and the outbox wrapper
 // BEFORE stamping anything, so a caller that controls Metadata.Custom cannot make
 // plaintext look encrypted, point decryption or erasure at another key, or skip

@@ -1102,17 +1102,15 @@ func (m *SagaManager) captureTriggerEvent(saga Saga, event StoredEvent) {
 }
 
 // captureCandidate derives what may be persisted into saga state for a later
-// RetrySaga from the AS-STORED event (before decryption). A plaintext event is
-// captured whole — payload or not. A field-encrypted event (IsEncrypted on its
-// stored metadata — which the decrypt path strips, so this MUST be evaluated on
-// the raw event) is reduced to a locator: id, stream id, type, version, global
+// RetrySaga. Plaintext events are captured whole. Both raw encrypted events and
+// their decrypted deliveries are reduced to a locator: id, stream id, type, version, global
 // position and timestamp, with no Data and with Metadata holding only the
 // explicit sagaTriggerLocatorKey marker. The saga store therefore never holds a
 // decrypted field (crypto-shredding the event's key stays effective), nor the
 // ciphertext and wrapped DEK, which it has no use for; the re-drive reloads the
 // event from the event store instead (reloadTriggerEvent).
 func captureCandidate(raw StoredEvent) StoredEvent {
-	if !IsEncrypted(raw.Metadata) {
+	if !IsEncrypted(raw.Metadata) && raw.Metadata.Custom[decryptedAtRestKey] != "true" {
 		return raw
 	}
 	return StoredEvent{
