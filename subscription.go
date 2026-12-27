@@ -196,15 +196,8 @@ func (s *CatchupSubscription) Start(ctx context.Context, pollInterval time.Durat
 func (s *CatchupSubscription) run(ctx context.Context, pollInterval time.Duration) {
 	defer close(s.eventCh)
 
-	// Get subscription adapter - try mink.SubscriptionAdapter first, then adapters.SubscriptionAdapter
-	adapter := s.store.Adapter()
-	var subAdapter subscriptionAdapterWrapper
-
-	if sa, ok := adapter.(SubscriptionAdapter); ok {
-		subAdapter = &minkSubscriptionAdapter{sa}
-	} else if aa, ok := adapter.(adapters.SubscriptionAdapter); ok {
-		subAdapter = &adaptersSubscriptionAdapter{aa}
-	} else {
+	subAdapter := resolveFeed(s.store.Adapter())
+	if subAdapter == nil {
 		s.setErr(ErrSubscriptionNotSupported)
 		return
 	}
@@ -443,16 +436,9 @@ func (s *PollingSubscription) poll(ctx context.Context, interval time.Duration) 
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
-			// Load events from current position using SubscriptionAdapter if available
-			adapter := s.store.Adapter()
-			var subAdapter subscriptionAdapterWrapper
-
-			if sa, ok := adapter.(SubscriptionAdapter); ok {
-				subAdapter = &minkSubscriptionAdapter{sa}
-			} else if aa, ok := adapter.(adapters.SubscriptionAdapter); ok {
-				subAdapter = &adaptersSubscriptionAdapter{aa}
-			} else {
-				// Adapter doesn't support subscription, skip this poll cycle
+			subAdapter := resolveFeed(s.store.Adapter())
+			if subAdapter == nil {
+				// Preserve idle polling for legacy stores without a feed.
 				continue
 			}
 
@@ -523,6 +509,17 @@ func (s *PollingSubscription) setErr(err error) {
 	s.errMu.Lock()
 	s.err = err
 	s.errMu.Unlock()
+}
+
+// resolveFeed preserves the legacy root interface and adapts backend records.
+func resolveFeed(store adapters.EventStoreAdapter) subscriptionAdapterWrapper {
+	if legacy, ok := adapters.Resolve[SubscriptionAdapter](store); ok {
+		return &minkSubscriptionAdapter{legacy}
+	}
+	if feed, ok := adapters.Resolve[adapters.SubscriptionAdapter](store); ok {
+		return &adaptersSubscriptionAdapter{feed}
+	}
+	return nil
 }
 
 // subscriptionAdapterWrapper provides a unified interface for subscription adapters.
@@ -600,7 +597,7 @@ func (s *EventStore) SubscribeStream(ctx context.Context, streamID string, fromV
 	// Prefer the adapter's native per-stream subscription (which queries by
 	// stream_id) over the generic catch-up path, which would replay the entire
 	// global log filtered by stream — O(total events) to start one stream.
-	if sa, ok := s.adapter.(adapters.SubscriptionAdapter); ok {
+	if sa, ok := adapters.Resolve[adapters.SubscriptionAdapter](s.adapter); ok {
 		adapterOpts := toAdapterSubscriptionOptions(opts)
 		return s.subscribeViaAdapter(ctx, opts, func(subCtx context.Context) (<-chan adapters.StoredEvent, error) {
 			return sa.SubscribeStream(subCtx, streamID, fromVersion, adapterOpts...)
