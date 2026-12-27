@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/token"
 	"os"
@@ -157,22 +158,14 @@ Examples:
 			}
 
 			// Create aggregate file
-			if err := os.MkdirAll(aggDir, 0755); err != nil {
-				return err
-			}
-
 			aggFile := filepath.Join(aggDir, strings.ToLower(name)+".go")
-			if err := generateFile(aggFile, aggregateTemplate, data, force); err != nil {
+			if err := generateFile(root, aggFile, aggregateTemplate, data, force); err != nil {
 				return err
 			}
-			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", aggFile)))
+			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", terminalSafe(aggFile))))
 
 			// Create events file if events provided
 			if len(events) > 0 {
-				if err := os.MkdirAll(eventsDir, 0755); err != nil {
-					return err
-				}
-
 				eventsFile := filepath.Join(eventsDir, strings.ToLower(name)+"_events.go")
 				eventFileData := EventFileData{
 					Module:    cfg.Project.Module,
@@ -180,18 +173,18 @@ Examples:
 					Aggregate: data.Name,
 					Events:    data.Events,
 				}
-				if err := generateFile(eventsFile, eventsFileTemplate, eventFileData, force); err != nil {
+				if err := generateFile(root, eventsFile, eventsFileTemplate, eventFileData, force); err != nil {
 					return err
 				}
-				styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", eventsFile)))
+				styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", terminalSafe(eventsFile))))
 			}
 
 			// Create test file
 			testFile := filepath.Join(aggDir, strings.ToLower(name)+"_test.go")
-			if err := generateFile(testFile, aggregateTestTemplate, data, force); err != nil {
+			if err := generateFile(root, testFile, aggregateTestTemplate, data, force); err != nil {
 				return err
 			}
-			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", testFile)))
+			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", terminalSafe(testFile))))
 
 			styles.Println()
 			styles.Println(styles.InfoBox.Render(fmt.Sprintf(`%s Generated aggregate: %s
@@ -202,9 +195,9 @@ Next steps:
   3. Create projections in %s`,
 				styles.IconSuccess,
 				data.Name,
-				aggFile,
-				cfg.Generation.CommandPackage,
-				cfg.Generation.ProjectionPackage,
+				terminalSafe(aggFile),
+				terminalSafe(cfg.Generation.CommandPackage),
+				terminalSafe(cfg.Generation.ProjectionPackage),
 			)))
 
 			return nil
@@ -277,16 +270,13 @@ func newGenerateWithAggregateCommand(params generateWithAggregateParams) *cobra.
 			if err != nil {
 				return err
 			}
-			if err := os.MkdirAll(outputDir, 0755); err != nil {
-				return err
-			}
 
 			data := params.makeData(cfg, pkg, typeName, aggregateName)
 			outputFile := filepath.Join(outputDir, strings.ToLower(name)+".go")
-			if err := generateFile(outputFile, params.template, data, force); err != nil {
+			if err := generateFile(root, outputFile, params.template, data, force); err != nil {
 				return err
 			}
-			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", outputFile)))
+			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", terminalSafe(outputFile))))
 			return nil
 		},
 	}
@@ -373,9 +363,6 @@ func newGenerateProjectionCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := os.MkdirAll(projDir, 0755); err != nil {
-				return err
-			}
 
 			projData := ProjectionData{
 				Module:  cfg.Project.Module,
@@ -385,16 +372,16 @@ func newGenerateProjectionCommand() *cobra.Command {
 			}
 
 			projFile := filepath.Join(projDir, strings.ToLower(name)+".go")
-			if err := generateFile(projFile, projectionTemplate, projData, force); err != nil {
+			if err := generateFile(root, projFile, projectionTemplate, projData, force); err != nil {
 				return err
 			}
-			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", projFile)))
+			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", terminalSafe(projFile))))
 
 			testFile := filepath.Join(projDir, strings.ToLower(name)+"_test.go")
-			if err := generateFile(testFile, projectionTestTemplate, projData, force); err != nil {
+			if err := generateFile(root, testFile, projectionTestTemplate, projData, force); err != nil {
 				return err
 			}
-			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", testFile)))
+			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", terminalSafe(testFile))))
 			return nil
 		},
 	}
@@ -515,7 +502,7 @@ func validateIdentifier(kind, name string) error {
 
 // configuredOutputDir normalises a generation.* directory read from mink.yaml
 // before it is checked and used. checkOutputDir judges the cleaned path, so
-// the very same spelling must be what reaches os.MkdirAll and the file
+// the very same spelling must be what reaches openProjectDir and the file
 // writes: handed the raw value, the OS would resolve "internal/link/../x"
 // through the link at internal/link (and could land outside the project),
 // while the check saw the contained internal/x. Cleaning once up front makes
@@ -556,14 +543,7 @@ func toPascalCase(s string) string {
 	return string(result)
 }
 
-func generateFile(path string, tmpl string, data interface{}, force bool) error {
-	if !force {
-		if _, err := os.Stat(path); err == nil {
-			return fmt.Errorf("refusing to overwrite existing file %q (use --force to overwrite)", path)
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("stat %q: %w", path, err)
-		}
-	}
+func generateFile(root, path string, tmpl string, data interface{}, force bool) error {
 	funcMap := template.FuncMap{
 		"ToLower": strings.ToLower,
 	}
@@ -577,7 +557,20 @@ func generateFile(path string, tmpl string, data interface{}, force bool) error 
 		return err
 	}
 
-	return os.WriteFile(path, buf.Bytes(), 0644)
+	dir, err := openProjectDir(root, filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	name := filepath.Base(path)
+	if force {
+		return replaceProjectFile(dir, name, buf.Bytes())
+	}
+	err = createProjectFile(dir, name, buf.Bytes())
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("refusing to overwrite existing file %q (use --force to overwrite)", path)
+	}
+	return err
 }
 
 var aggregateTemplate = `package {{.Package}}

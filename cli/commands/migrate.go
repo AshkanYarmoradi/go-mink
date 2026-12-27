@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -131,7 +132,7 @@ func runMigrateUp(ctx context.Context, env *MigrationEnv, steps int) error {
 	styles.Printf("\n%s Applying %d migration(s)...\n\n", styles.IconPending, len(pending))
 
 	for _, m := range pending {
-		styles.Printf("  %s Applying %s... ", styles.IconPending, m.Name)
+		styles.Printf("  %s Applying %s... ", styles.IconPending, terminalSafe(m.Name))
 
 		content, err := os.ReadFile(m.Path)
 		if err != nil {
@@ -269,7 +270,7 @@ func runMigrateDown(ctx context.Context, env *MigrationEnv, steps int, confirm r
 	if confirm != nil {
 		names := make([]string, 0, len(toRollback))
 		for i := len(toRollback) - 1; i >= 0; i-- {
-			names = append(names, toRollback[i].Name)
+			names = append(names, terminalSafe(toRollback[i].Name))
 		}
 		confirmed, err := confirm(names)
 		if err != nil {
@@ -285,7 +286,7 @@ func runMigrateDown(ctx context.Context, env *MigrationEnv, steps int, confirm r
 
 	for i := len(toRollback) - 1; i >= 0; i-- {
 		m := toRollback[i]
-		styles.Printf("  %s Rolling back %s... ", styles.IconPending, m.Name)
+		styles.Printf("  %s Rolling back %s... ", styles.IconPending, terminalSafe(m.Name))
 
 		// Look for down migration
 		downPath := strings.TrimSuffix(m.Path, ".sql") + ".down.sql"
@@ -400,7 +401,7 @@ func newMigrateStatusCommand() *cobra.Command {
 				} else {
 					appliedAt = "✓"
 				}
-				table.AddRow(status, m.Name, appliedAt)
+				table.AddRow(status, terminalSafe(m.Name), appliedAt)
 			}
 
 			styles.Println()
@@ -430,26 +431,36 @@ func newMigrateCreateCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
 
-			cfg, cwd, err := loadConfigOrDefault()
+			stem := sanitizeName(name)
+			if err := validateMigrationName(stem); err != nil {
+				return err
+			}
+			if strings.TrimSpace(name) == "" || strings.HasSuffix(stem, ".down") || strings.HasSuffix(stem, ".") {
+				return fmt.Errorf("invalid migration name %q: provide a non-empty stem without a trailing . or .down", name)
+			}
+
+			cfg, root, cwd, err := loadConfigOrDefaultWithRoot()
 			if err != nil {
 				return err
 			}
 
 			migrationsDir := filepath.Join(cwd, cfg.Database.MigrationsDir)
-			if err := os.MkdirAll(migrationsDir, 0755); err != nil {
+			dir, err := openProjectDir(root, migrationsDir)
+			if err != nil {
 				return err
 			}
+			defer func() { _ = dir.Close() }()
 
 			// Get next migration number
-			all, _ := getAllMigrations(migrationsDir)
-			nextNum := len(all) + 1
+			entries, err := fs.ReadDir(dir.FS(), ".")
+			if err != nil {
+				return err
+			}
+			nextNum := len(listMigrations(migrationsDir, entries)) + 1
 
 			// Create migration files
 			timestamp := time.Now().Format("20060102150405")
-			baseName := fmt.Sprintf("%03d_%s_%s", nextNum, timestamp, sanitizeName(name))
-
-			upPath := filepath.Join(migrationsDir, baseName+".sql")
-			downPath := filepath.Join(migrationsDir, baseName+".down.sql")
+			baseName := fmt.Sprintf("%03d_%s_%s", nextNum, timestamp, stem)
 
 			var upContent string
 			if sqlContent != "" {
@@ -468,15 +479,13 @@ func newMigrateCreateCommand() *cobra.Command {
 -- Write your DOWN migration here
 `, name, time.Now().Format(time.RFC3339))
 
-			if err := os.WriteFile(upPath, []byte(upContent), 0644); err != nil {
+			if err := createMigrationPair(dir, baseName, upContent, downContent); err != nil {
 				return err
 			}
-			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", upPath)))
-
-			if err := os.WriteFile(downPath, []byte(downContent), 0644); err != nil {
-				return err
+			for _, suffix := range []string{".sql", ".down.sql"} {
+				path := filepath.Join(migrationsDir, baseName+suffix)
+				styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", terminalSafe(path))))
 			}
-			styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", downPath)))
 
 			return nil
 		},
@@ -485,6 +494,22 @@ func newMigrateCreateCommand() *cobra.Command {
 	cmd.Flags().StringVar(&sqlContent, "sql", "", "SQL content for the up migration")
 
 	return cmd
+}
+
+// Create the rollback first, so a collision never leaves a new up migration
+// without a matching rollback. Both names are exclusive within the open dir.
+func createMigrationPair(dir *os.Root, base, up, down string) error {
+	if err := validateMigrationName(base); err != nil {
+		return err
+	}
+	if err := createProjectFile(dir, base+".down.sql", []byte(down)); err != nil {
+		return err
+	}
+	if err := createProjectFile(dir, base+".sql", []byte(up)); err != nil {
+		_ = dir.Remove(base + ".down.sql")
+		return err
+	}
+	return nil
 }
 
 // Migration represents a migration file
@@ -502,6 +527,10 @@ func getAllMigrations(dir string) ([]Migration, error) {
 		return nil, err
 	}
 
+	return listMigrations(dir, entries), nil
+}
+
+func listMigrations(dir string, entries []os.DirEntry) []Migration {
 	var migrations []Migration
 	for _, e := range entries {
 		if e.IsDir() {
@@ -520,7 +549,7 @@ func getAllMigrations(dir string) ([]Migration, error) {
 		return migrations[i].Name < migrations[j].Name
 	})
 
-	return migrations, nil
+	return migrations
 }
 
 func getPendingMigrations(ctx context.Context, adapter CLIAdapter, migrationsDir string) ([]Migration, error) {
@@ -579,9 +608,7 @@ func getAppliedMigrations(ctx context.Context, adapter CLIAdapter, migrationsDir
 	return migrations, nil
 }
 
-// migrationNameRe matches the migration names the CLI accepts when reading
-// them back from the migrations table: a plain file stem with no path
-// separators.
+// migrationNameRe accepts plain stems for new files and recorded migrations.
 var migrationNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 // validateMigrationName rejects migration names that are not plain file
@@ -589,7 +616,7 @@ var migrationNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 // `mink migrate down` to a .down.sql outside the migrations directory.
 func validateMigrationName(name string) error {
 	if !migrationNameRe.MatchString(name) || strings.Contains(name, "..") {
-		return fmt.Errorf("invalid migration name %q in migrations table: names may only contain letters, digits, '_', '.' and '-', and must not contain \"..\"", name)
+		return fmt.Errorf("invalid migration name %q: names may only contain letters, digits, '_', '.' and '-', and must not contain \"..\"", name)
 	}
 	return nil
 }

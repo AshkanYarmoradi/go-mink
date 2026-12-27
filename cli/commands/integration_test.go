@@ -272,7 +272,8 @@ func (e *integrationTestEnv) createConfig() {
 	e.t.Helper()
 	cfg := config.DefaultConfig()
 	cfg.Database.Driver = "postgres"
-	cfg.Database.URL = testDBURL
+	e.t.Setenv("DATABASE_URL", testDBURL)
+	cfg.Database.URL = "${DATABASE_URL}"
 	cfg.Project.Module = "github.com/test/project"
 	err := cfg.SaveFile(filepath.Join(e.tmpDir, "mink.yaml"))
 	require.NoError(e.t, err)
@@ -283,7 +284,8 @@ func (e *integrationTestEnv) createConfigWithMigrations() string {
 	e.t.Helper()
 	cfg := config.DefaultConfig()
 	cfg.Database.Driver = "postgres"
-	cfg.Database.URL = testDBURL
+	e.t.Setenv("DATABASE_URL", testDBURL)
+	cfg.Database.URL = "${DATABASE_URL}"
 	cfg.Database.MigrationsDir = "migrations"
 	cfg.Project.Module = "github.com/test/project"
 	err := cfg.SaveFile(filepath.Join(e.tmpDir, "mink.yaml"))

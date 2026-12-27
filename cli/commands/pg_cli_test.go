@@ -46,9 +46,10 @@ func newPGCLIStore(t *testing.T, prefix string) (*mink.EventStore, context.Conte
 
 	// Point the CLI (which loads config from the working directory) at this schema.
 	env := setupTestEnv(t, prefix)
+	t.Setenv("DATABASE_URL", url)
 	minkYAML := "version: \"1.0\"\n" +
 		"project:\n  name: \"e2e\"\n  module: \"example.com/e2e\"\n" +
-		"database:\n  driver: \"postgres\"\n  url: \"" + url + "\"\n  schema: \"" + schema + "\"\n"
+		"database:\n  driver: \"postgres\"\n  url: \"${DATABASE_URL}\"\n  schema: \"" + schema + "\"\n"
 	require.NoError(t, os.WriteFile(filepath.Join(env.tmpDir, "mink.yaml"), []byte(minkYAML), 0o600))
 
 	return mink.New(adapter), ctx

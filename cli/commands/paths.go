@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,6 +10,67 @@ import (
 	"strings"
 	"syscall"
 )
+
+// openProjectDir creates and opens a directory through the project root.
+// Keep file operations relative to the returned handle so a replaced parent
+// symlink can't redirect a write after path validation.
+func openProjectDir(root, dir string) (*os.Root, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	rel, err := filepath.Rel(root, abs)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("path %q resolves outside %q", dir, root)
+	}
+	project, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = project.Close() }()
+	if err := project.MkdirAll(rel, 0o755); err != nil {
+		return nil, err
+	}
+	return project.OpenRoot(rel)
+}
+
+// createProjectFile creates a new, non-sensitive source file or placeholder.
+// Exclusive creation also rejects dangling symlinks.
+func createProjectFile(dir *os.Root, name string, data []byte) error {
+	f, err := dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = dir.Remove(name)
+	}
+	return err
+}
+
+// replaceProjectFile never truncates the previous inode, even if it is
+// hard-linked elsewhere or swapped for a symlink during generation.
+func replaceProjectFile(dir *os.Root, name string, data []byte) error {
+	info, err := dir.Lstat(name)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to overwrite non-regular file %q", name)
+	}
+	tmp := ".mink-" + rand.Text()
+	if err := createProjectFile(dir, tmp, data); err != nil {
+		return err
+	}
+	if err := dir.Rename(tmp, name); err != nil {
+		_ = dir.Remove(tmp)
+		return err
+	}
+	return nil
+}
 
 // ensureInsideDir verifies that path, once made absolute, cleaned and with
 // symbolic links resolved, lies inside root (or is root itself). It is the

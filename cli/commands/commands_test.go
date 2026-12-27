@@ -421,7 +421,7 @@ func TestGenerateFile(t *testing.T) {
 	tmpl := "package {{.Package}}\n"
 	data := struct{ Package string }{Package: "test"}
 
-	err := generateFile(testPath, tmpl, data, true)
+	err := generateFile(env.tmpDir, testPath, tmpl, data, true)
 	require.NoError(t, err)
 
 	// Verify file was created
@@ -442,7 +442,7 @@ func TestGenerateFile_Overwrite(t *testing.T) {
 	// Generate new file (should overwrite)
 	tmpl := "package {{.Name}}\n"
 	data := struct{ Name string }{Name: "newtest"}
-	err = generateFile(testPath, tmpl, data, true)
+	err = generateFile(env.tmpDir, testPath, tmpl, data, true)
 	require.NoError(t, err)
 
 	fileData, err := os.ReadFile(testPath)
@@ -459,13 +459,13 @@ func TestGenerateFile_RefusesOverwriteWithoutForce(t *testing.T) {
 	data := struct{ Name string }{Name: "generated"}
 
 	// Without --force: refuse and leave the file untouched.
-	err := generateFile(testPath, tmpl, data, false)
+	err := generateFile(env.tmpDir, testPath, tmpl, data, false)
 	require.Error(t, err)
 	got, _ := os.ReadFile(testPath)
 	assert.Equal(t, "hand-written", string(got), "must not overwrite without --force")
 
 	// With --force: overwrite.
-	require.NoError(t, generateFile(testPath, tmpl, data, true))
+	require.NoError(t, generateFile(env.tmpDir, testPath, tmpl, data, true))
 	got, _ = os.ReadFile(testPath)
 	assert.Equal(t, "package generated\n", string(got))
 }
@@ -476,7 +476,7 @@ func TestGenerateFile_InvalidTemplate(t *testing.T) {
 	testPath := filepath.Join(env.tmpDir, "test.go")
 	tmpl := "{{.Invalid" // Invalid template
 
-	err := generateFile(testPath, tmpl, nil, true)
+	err := generateFile(env.tmpDir, testPath, tmpl, nil, true)
 	assert.Error(t, err)
 }
 
@@ -790,7 +790,7 @@ func TestGenerateFile_ExecutionError(t *testing.T) {
 	tmpl := "{{.Missing}}" // Template expects field that doesn't exist
 	data := struct{}{}
 
-	err := generateFile(path, tmpl, data, true)
+	err := generateFile(env.tmpDir, path, tmpl, data, true)
 	assert.Error(t, err)
 }
 
@@ -1464,7 +1464,7 @@ type {{.Name}} struct {}
 		Name:    "MyStruct",
 	}
 
-	err := generateFile(filePath, template, data, true)
+	err := generateFile(env.tmpDir, filePath, template, data, true)
 	require.NoError(t, err)
 
 	content, err := os.ReadFile(filePath)
@@ -1476,11 +1476,11 @@ type {{.Name}} struct {}
 func TestGenerateFile_CreateDirectory(t *testing.T) {
 	env := setupTestEnv(t, "mink-test-gendir-*")
 
-	// Generate file in existing directory (generateFile doesn't auto-create nested dirs)
+	// Generate file in existing directory
 	filePath := filepath.Join(env.tmpDir, "test.go")
 	template := `package test`
 
-	err := generateFile(filePath, template, nil, true)
+	err := generateFile(env.tmpDir, filePath, template, nil, true)
 	require.NoError(t, err)
 
 	// Verify file exists
@@ -1494,7 +1494,7 @@ func TestGenerateFile_BadTemplate(t *testing.T) {
 	filePath := filepath.Join(env.tmpDir, "test.go")
 	template := `{{.Invalid`
 
-	err := generateFile(filePath, template, nil, true)
+	err := generateFile(env.tmpDir, filePath, template, nil, true)
 	assert.Error(t, err)
 }
 
@@ -2397,6 +2397,7 @@ func TestHelpersWithInvalidURL(t *testing.T) {
 		cfg := config.DefaultConfig()
 		cfg.Database.Driver = "postgres"
 		cfg.Database.URL = "postgres://invalid:url@localhost:65535/db"
+		t.Setenv("DATABASE_URL", cfg.Database.URL)
 
 		factory, err := NewAdapterFactory(cfg)
 		assert.NoError(t, err, "Factory creation should succeed with invalid URL")
@@ -2607,7 +2608,7 @@ func TestGenerateFile_ValidTemplate(t *testing.T) {
 	env := setupTestEnv(t, "mink-gen-file-*")
 
 	testFile := filepath.Join(env.tmpDir, "test.txt")
-	err := generateFile(testFile, "Hello {{.Name}}", struct{ Name string }{Name: "World"}, true)
+	err := generateFile(env.tmpDir, testFile, "Hello {{.Name}}", struct{ Name string }{Name: "World"}, true)
 	assert.NoError(t, err)
 
 	content, _ := os.ReadFile(testFile)
@@ -2691,6 +2692,7 @@ func TestAdapterFactory_InvalidURL(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Database.Driver = "postgres"
 	cfg.Database.URL = "postgres://invalid:url@localhost:65535/test"
+	t.Setenv("DATABASE_URL", cfg.Database.URL)
 
 	_, err := NewAdapterFactory(cfg)
 	// Should succeed (factory creates, connection may fail later)
@@ -2844,6 +2846,7 @@ func TestAdapterFactory_Methods(t *testing.T) {
 		cfg := config.DefaultConfig()
 		cfg.Database.Driver = "postgres"
 		cfg.Database.URL = "postgres://test:test@localhost:5432/test"
+		t.Setenv("DATABASE_URL", cfg.Database.URL)
 
 		factory, err := NewAdapterFactory(cfg)
 		require.NoError(t, err)
@@ -2855,6 +2858,7 @@ func TestAdapterFactory_Methods(t *testing.T) {
 		cfg := config.DefaultConfig()
 		cfg.Database.Driver = "mysql" // Unsupported
 		cfg.Database.URL = "mysql://test:test@localhost:3306/test"
+		t.Setenv("DATABASE_URL", cfg.Database.URL)
 
 		factory, err := NewAdapterFactory(cfg)
 		require.NoError(t, err)
@@ -3599,6 +3603,7 @@ func TestAdapterFactory_PostgresWithInvalidURL(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Database.Driver = "postgres"
 	cfg.Database.URL = "not-a-valid-url"
+	t.Setenv("DATABASE_URL", cfg.Database.URL)
 
 	factory, err := NewAdapterFactory(cfg)
 	require.NoError(t, err)
@@ -3808,6 +3813,7 @@ func skipIfNoPostgres(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping PostgreSQL integration test in short mode")
 	}
+	t.Setenv("DATABASE_URL", getTestDatabaseURL())
 
 	db, err := sql.Open("pgx", getTestDatabaseURL())
 	if err != nil {
@@ -5433,7 +5439,7 @@ type {{.Name}} struct {}
 `
 	data := struct{ Name string }{"TestStruct"}
 
-	err := generateFile(testFile, testTemplate, data, true)
+	err := generateFile(env.tmpDir, testFile, testTemplate, data, true)
 	assert.NoError(t, err)
 	assert.FileExists(t, testFile)
 
@@ -5723,7 +5729,7 @@ func TestInitCommand_WithExistingConfig(t *testing.T) {
 func TestGenerateFile_InvalidPath_Coverage(t *testing.T) {
 	// Use invalid path with null character
 	invalidPath := string([]byte{0}) + "/test.go"
-	err := generateFile(invalidPath, "package test", struct{}{}, true)
+	err := generateFile(t.TempDir(), invalidPath, "package test", struct{}{}, true)
 	assert.Error(t, err)
 }
 

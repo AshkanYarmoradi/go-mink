@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -35,10 +36,8 @@ type AdapterFactory struct {
 	dbURL  string
 }
 
-// NewAdapterFactory creates a new adapter factory. The database URL from mink.yaml
-// is expanded with expandConfigEnv: only references to allowed environment-variable
-// names are honoured (see configEnvAllowPrefixes / MINK_CONFIG_ENV_ALLOW), and a
-// reference to any other variable is an error naming it.
+// NewAdapterFactory resolves the complete connection string from the operator's
+// environment. A literal database.url must exactly match DATABASE_URL.
 func NewAdapterFactory(cfg *config.Config) (*AdapterFactory, error) {
 	dbURL, err := expandConfigEnv(cfg.Database.URL)
 	if err != nil {
@@ -323,20 +322,6 @@ func SetupDiagnosticEnv(ctx context.Context) (*DiagnosticEnv, DiagnosticSkipReas
 	}, DiagnosticNotSkipped, nil
 }
 
-// Environment-variable expansion of mink.yaml values.
-//
-// database.url may reference environment variables as $NAME or ${NAME}. The file
-// is not trusted input — config.FindConfig walks up parent directories, so a planted
-// mink.yaml can reach the CLI — and os.ExpandEnv would splice ANY variable the file
-// names ($HOME, $AWS_SECRET_ACCESS_KEY, $GITHUB_TOKEN, ...) into the DSN, from where
-// it reaches connection attempts and error output. Expansion is therefore
-// restricted to variable NAMES that look like database settings: names starting
-// with MINK_, DATABASE_, DB_, PG or POSTGRES (case-insensitive). A reference to any
-// other variable, in either syntax, fails with an error naming the variable.
-// Operators widen the set with MINK_CONFIG_ENV_ALLOW, a comma-separated list of
-// extra allowed name prefixes (environment variables are trusted; the file is not).
-// A literal '$' in a DSN password must be percent-encoded as %24.
-
 // configEnvAllowVar is the environment variable holding extra allowed prefixes.
 const configEnvAllowVar = "MINK_CONFIG_ENV_ALLOW"
 
@@ -355,11 +340,13 @@ func extraConfigEnvPrefixes() []string {
 	return out
 }
 
-// configEnvAllowed reports whether a mink.yaml value may expand the named
-// environment variable: the (case-insensitive) name must start with one of the
-// built-in prefixes or one of the extra prefixes.
+// configEnvAllowed permits complete connections only, never individual
+// credentials or fields such as PGPASSWORD or PGUSER.
 func configEnvAllowed(name string, extra []string) bool {
 	upper := strings.ToUpper(name)
+	if !strings.HasSuffix(upper, "_URL") && !strings.HasSuffix(upper, "_DSN") {
+		return false
+	}
 	for _, p := range configEnvAllowPrefixes {
 		if strings.HasPrefix(upper, p) {
 			return true
@@ -373,27 +360,27 @@ func configEnvAllowed(name string, extra []string) bool {
 	return false
 }
 
-// expandConfigEnv expands $NAME / ${NAME} references in a mink.yaml value through
-// the allowlist above. An allowed variable that is unset expands to "" exactly as
-// os.ExpandEnv would; a reference to a variable outside the allowlist makes the
-// whole expansion fail, naming the first offending variable, so no part of the
-// value is ever used.
+var connectionReference = regexp.MustCompile(`^\$(?:([a-zA-Z_][a-zA-Z0-9_]*)|\{([a-zA-Z_][a-zA-Z0-9_]*)\})$`)
+
+// expandConfigEnv accepts one whole $NAME or ${NAME} reference. The project
+// cannot splice credentials into startup parameters or change host or TLS
+// settings. Even a literal DSN can inherit credentials from pgx or libpq,
+// so require an independent, exact operator match for legacy literals.
 func expandConfigEnv(value string) (string, error) {
-	if !strings.Contains(value, "$") {
-		return value, nil
+	if value == "" {
+		return "", nil
 	}
-	extra := extraConfigEnvPrefixes()
-	var denied []string
-	expanded := os.Expand(value, func(name string) string {
-		if !configEnvAllowed(name, extra) {
-			denied = append(denied, name)
-			return ""
+	match := connectionReference.FindStringSubmatch(value)
+	if match == nil {
+		if trusted := os.Getenv("DATABASE_URL"); value == trusted {
+			return trusted, nil
 		}
-		return os.Getenv(name)
-	})
-	if len(denied) > 0 {
-		return "", fmt.Errorf("mink.yaml database.url references environment variable %q, which the CLI will not expand: only names starting with %s are allowed (add a prefix to %s to allow it, or percent-encode a literal $ as %%24)",
-			denied[0], strings.Join(configEnvAllowPrefixes, ", "), configEnvAllowVar)
+		return "", errors.New("mink.yaml database.url must reference a complete PostgreSQL connection URL such as ${DATABASE_URL} or match DATABASE_URL exactly")
 	}
-	return expanded, nil
+	name := match[1] + match[2]
+	if !configEnvAllowed(name, extraConfigEnvPrefixes()) {
+		return "", fmt.Errorf("mink.yaml database.url references %q, which the CLI will not expand: use a complete _URL or _DSN variable starting with %s (extra prefixes via %s)",
+			name, strings.Join(configEnvAllowPrefixes, ", "), configEnvAllowVar)
+	}
+	return os.Getenv(name), nil
 }

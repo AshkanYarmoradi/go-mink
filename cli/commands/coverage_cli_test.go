@@ -24,9 +24,9 @@ func TestGenerateFile_RefusesOverwrite(t *testing.T) {
 	path := filepath.Join(dir, "x.go")
 	require.NoError(t, os.WriteFile(path, []byte("package p\n"), 0o600))
 
-	err := generateFile(path, "package p\n", struct{}{}, false)
+	err := generateFile(dir, path, "package p\n", struct{}{}, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "refusing to overwrite")
 
-	require.NoError(t, generateFile(path, "package p\n", struct{}{}, true), "--force overwrites")
+	require.NoError(t, generateFile(dir, path, "package p\n", struct{}{}, true), "--force overwrites")
 }

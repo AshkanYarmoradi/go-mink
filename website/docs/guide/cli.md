@@ -116,6 +116,9 @@ $ mink init my-project
 | `--driver` | Database driver: `postgres` or `memory` |
 | `--non-interactive` | Skip interactive prompts |
 
+Initialization creates missing `.gitkeep` files under the selected project
+directory and preserves existing entries, including links.
+
 **Generated `mink.yaml`:**
 
 ```yaml
@@ -150,8 +153,8 @@ Generate boilerplate code for aggregates, events, projections, and commands.
 
 **Aliases:** `gen`, `g`
 
-Every generator validates its inputs before touching the filesystem and writes nothing on
-failure: the configured output directory (`generation.aggregate_package` /
+Every generator validates names and directory settings before creating files.
+The configured output directory (`generation.aggregate_package` /
 `event_package` / `projection_package` / `command_package`) must resolve inside the project
 root (the directory holding `mink.yaml`, or the current directory without one), its last
 path element must be a lowercase Go package name (`^[a-z][a-z0-9_]*$`) that is neither a Go
@@ -164,9 +167,12 @@ The containment check resolves symbolic links before judging the path, so a dire
 looks contained but reaches outside the project through a link (`internal/link/domain` where
 `internal/link` points elsewhere) is rejected with `path "…" resolves outside "…"`, and a
 dangling link or link loop on the path is rejected rather than followed. The configured
-directory is cleaned (`filepath.Clean`) before it is checked and created, so the location
-that was checked is exactly the one written to. Windows junctions are not resolved by this
-check; directory symlinks are.
+directory is cleaned (`filepath.Clean`) before it is checked and created. Writes
+use a directory handle rooted in the project. Generators refuse to overwrite existing
+files by default. With `--force`, a generated file replaces a regular file through a
+temporary sibling. The command refuses symbolic links even with `--force` and leaves
+other hard links to the old file untouched. A multi-file generator can leave earlier
+files in place if a later file fails.
 
 #### Generate Aggregate
 
@@ -444,6 +450,12 @@ Created migrations/003_20260107120000_add_customer_index.sql
 Created migrations/003_20260107120000_add_customer_index.down.sql
 ```
 
+Supply a single filename stem. The CLI lowercases it and converts spaces and
+hyphens to underscores. Use ASCII letters, digits, underscores and single dots.
+Paths, repeated dots, a trailing dot and the reserved suffix `.down` are rejected.
+Both files must be new entries in the configured migrations directory within
+the project.
+
 **With SQL content:**
 
 ```bash
@@ -706,16 +718,18 @@ $ mink stream export Order-abc123 --output order_backup.json
 Exported 15 events to order_backup.json
 ```
 
-The export contains event payloads (field-encrypted data is written as stored — the CLI
-holds no keys), so the file is written with mode `0600` through `config.WriteSecureFile`, an
-atomic replace: the content goes to a fresh `0600` temporary file beside the destination
-(`.<name>.<random>.tmp`), is synced, and is then renamed over the output path, so the
-directory entry is swapped rather than the existing file opened for truncation. A
-pre-existing, more permissive output file ends up `0600` with the new content, a symlink or
-hard link planted at the output path is replaced rather than followed, readers see either
-the old file or the complete new one, and on failure the temporary file is removed and the
-old file is left untouched. This needs write permission on the output *directory*, not only
-on the file (mode bits are best-effort on Windows, where POSIX permissions are not enforced).
+Without `--output`, exports create a new file in the working directory. Simple
+IDs such as `Order-abc123` produce `Order-abc123.json`. Long IDs and IDs
+containing path separators or other unsupported characters produce
+`stream~<SHA-256 of the ID>.json`. The default refuses existing files and
+requires a filesystem that supports hard links. Supply `--output` to choose
+a path or replace an existing file.
+
+Exports contain event payloads and preserve field-encrypted data as stored.
+Both modes write a private temporary file beside the destination, with mode
+`0600` on POSIX and directory ACLs on Windows. Explicit output replaces
+the destination entry by renaming the completed file. Existing links at
+the output filename are replaced without modifying their targets.
 
 #### Stream Statistics
 
@@ -1071,16 +1085,19 @@ generation:
 | `DATABASE_URL` | PostgreSQL connection string (the default `database.url` reference) |
 | `MINK_CONFIG_ENV_ALLOW` | Comma-separated extra variable-name *prefixes* that `mink.yaml` may reference (see below) |
 
-**Environment-variable expansion is allow-listed.** `${NAME}` / `$NAME` references in
-`database.url` are expanded only when the variable name starts with `MINK_`, `DATABASE_`,
-`DB_`, `PG` or `POSTGRES` (case-insensitive). Any other reference — `$HOME`,
-`${AWS_SECRET_ACCESS_KEY}`, a shell special such as `$1` — makes the command fail with an
-error naming the variable instead of being silently expanded or blanked, so a `mink.yaml`
-planted on the config search path cannot route a secret from your environment into the DSN.
-Set `MINK_CONFIG_ENV_ALLOW=CUSTOM_,OTHER_` to widen the set. The rule applies to every
-driver, and a literal `$` in a DSN password must be percent-encoded as `%24`. There is no
-variable or flag for the config path itself: `mink.yaml` is discovered by walking up from
-the current directory to the nearest `go.mod`.
+**Set the complete connection string in the environment.** Use
+`url: "${DATABASE_URL}"` in `mink.yaml`. The CLI accepts a single `${NAME}`
+or `$NAME` reference as the entire field. The name must start with `MINK_`,
+`DATABASE_`, `DB_`, `PG` or `POSTGRES` and end in `_URL` or `_DSN`
+(case-insensitive). For example, `${DB_MAINTENANCE_URL}` is valid.
+`MINK_CONFIG_ENV_ALLOW=CUSTOM_,OTHER_` adds prefixes with the same suffix
+requirement. Expose only connections the current project may use.
+
+Include the host, database and TLS options in that environment variable.
+The CLI rejects embedded substitutions, appended parameters and credentials
+such as `$PGPASSWORD` in the YAML field. PostgreSQL clients may inherit
+credentials even for a literal URL, so an existing literal in `mink.yaml`
+must match the operator's `DATABASE_URL` exactly.
 
 **Example DATABASE_URL:**
 ```bash
@@ -1159,11 +1176,11 @@ Remember that the upward search stops at the nearest `go.mod`: a `mink.yaml` abo
 module is deliberately ignored — move it into the module (typically next to `go.mod`); there
 is no config-path flag or environment variable that overrides the search.
 
-### "references environment variable … which the CLI will not expand"
+### "which the CLI will not expand"
 
-`database.url` references a variable outside the allow-list (`MINK_`, `DATABASE_`, `DB_`,
-`PG`, `POSTGRES`). Reference an allowed name instead, add your prefix to
-`MINK_CONFIG_ENV_ALLOW`, or percent-encode a literal `$` as `%24`.
+Move the complete connection URL to `DATABASE_URL` and set
+`database.url` to `"${DATABASE_URL}"`. For a custom variable such as
+`SERVICE_DSN`, add `SERVICE_` to `MINK_CONFIG_ENV_ALLOW`.
 
 ### "Permission denied" on migrations
 
