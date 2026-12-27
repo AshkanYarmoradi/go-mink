@@ -111,14 +111,16 @@ Please follow these steps to have your contribution considered by the maintainer
 2.  Follow the [styleguides](#styleguides).
 3.  After you submit your pull request, verify that all status checks are passing.
 
-CodeRabbit reviews pull requests to `develop` and `main` when they are ready for review.
-Check the walkthrough and inline comments even if the checks pass. GitHub accepts
-skipped and rate-limited reviews. If a review is missing, comment `@coderabbitai review`
-after the limit resets. For a paused review, use `@coderabbitai resume`.
+CodeRabbit is configured to review every pull request, including drafts.
+It checks correctness, project conventions, API compatibility, and regression
+coverage. Read the walkthrough and inline comments alongside the compiler, test,
+and lint results. The separate `CodeRabbit Security` check reports verified
+security blockers. Push a fix for another review to clear a blocker.
 
-The [review configuration](.coderabbit.yaml) controls what CodeRabbit reviews.
-GitHub rulesets enforce required checks. The separate `CodeRabbit Security` check
-reports verified security blockers. Push a fix for another review to clear a blocker.
+GitHub accepts skipped and rate-limited CodeRabbit checks. If a review is missing,
+check the status comment and use `@coderabbitai review` when capacity returns.
+Use `@coderabbitai resume` for a paused review. The [review configuration](.coderabbit.yaml)
+controls the feedback. GitHub rulesets determine which checks block a merge.
 
 ## Styleguides
 
