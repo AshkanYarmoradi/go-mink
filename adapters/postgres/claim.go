@@ -69,8 +69,10 @@ func (r *PostgresRepository[T]) leaseFields(fields mink.LeaseFields) (mink.Lease
 	if !leaseDeadlineType.MatchString(strings.TrimSpace(mapping.SQLType)) {
 		return mink.LeaseFields{}, fmt.Errorf("%w: lease deadline %q requires microsecond precision timestamptz", mink.ErrInvalidQuery, until)
 	}
-	if token == r.columns[r.idIndex] || until == r.columns[r.idIndex] {
-		return mink.LeaseFields{}, fmt.Errorf("%w: a lease field cannot be the repository key", mink.ErrInvalidQuery)
+	for _, column := range r.tableSchema.Columns {
+		if column.PrimaryKey && (token == column.Name || until == column.Name) {
+			return mink.LeaseFields{}, fmt.Errorf("%w: a lease field cannot be a repository key", mink.ErrInvalidQuery)
+		}
 	}
 	return mink.LeaseFields{Token: token, Until: until}, nil
 }
@@ -84,7 +86,7 @@ type claimPlan struct {
 }
 
 func (r *PostgresRepository[T]) prepareClaim(opts mink.ClaimOptions) (claimPlan, error) {
-	key, err := r.mutationKey()
+	key, err := r.singleKey()
 	if err != nil {
 		return claimPlan{}, err
 	}

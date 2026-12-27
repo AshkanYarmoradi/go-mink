@@ -98,7 +98,7 @@ type PostgresRepository[T any] struct {
 	config      readModelConfig
 	tableSchema *TableSchema
 	columns     []string
-	idIndex     int
+	idIndex     int // -1 unless exactly one mapped key can address a row
 	// scanKinds and columnField are parallel to columns and precomputed once at
 	// construction (see buildScanPlan), so the per-row scan path does no field
 	// enumeration or column-name mapping — only indexed lookups.
@@ -162,6 +162,9 @@ func scalarKindForType(t reflect.Type) scalarScanKind {
 
 // NewPostgresRepository creates a new PostgreSQL-backed repository for read models.
 // The type T should be a struct with mink tags for column mapping.
+// Operations addressed by ID require one pk field, or, when no pk is
+// tagged, the configured ID field (default ID). The database must enforce
+// uniqueness. Use explicit conflict targets for composite keys.
 //
 // Supported struct tags:
 //   - `mink:"column_name"` - Column name (default: snake_case of field name)
@@ -257,13 +260,18 @@ func NewPostgresRepositoryContext[T any](ctx context.Context, db *sql.DB, opts .
 	}
 	repo.tableSchema = schema
 
-	// Build column list
+	// Scalar operations must never infer an ID from column order.
 	repo.columns = make([]string, len(schema.Columns))
+	var keyCount int
 	for i, col := range schema.Columns {
 		repo.columns[i] = col.Name
 		if col.PrimaryKey {
+			keyCount++
 			repo.idIndex = i
 		}
+	}
+	if keyCount != 1 {
+		repo.idIndex = -1
 	}
 
 	// Precompute the per-column read plan (field mapping + NULL-coalescing
@@ -341,17 +349,27 @@ func (r *PostgresRepository[T]) buildTableSchema() (*TableSchema, error) {
 	}
 
 	// Apply fallback PK logic AFTER processing all fields
-	if !hasPK {
-		if idFieldIdx >= 0 {
-			// Use the ID field as PK
-			schema.Columns[idFieldIdx].PrimaryKey = true
-		} else if len(schema.Columns) > 0 {
-			// Use first column as PK
-			schema.Columns[0].PrimaryKey = true
-		}
+	if !hasPK && idFieldIdx >= 0 {
+		schema.Columns[idFieldIdx].PrimaryKey = true
 	}
 
 	return schema, nil
+}
+
+// singleKey rejects partial keys before any query, including the initial
+// read in Update. A model without a key may still be used for projections
+// and explicit conflict targets on an externally managed table.
+func (r *PostgresRepository[T]) singleKey() (string, error) {
+	if r.idIndex < 0 {
+		return "", fmt.Errorf("%w: expected one read-model key, declare pk or configure WithIDField", mink.ErrInvalidQuery)
+	}
+	for i, column := range r.columns {
+		// Duplicate names leave one entry unmapped in the scan plan.
+		if !catalogName(column) || r.columnField[i] < 0 {
+			return "", fmt.Errorf("%w: invalid or duplicate column %q", mink.ErrInvalidQuery, column)
+		}
+	}
+	return r.columns[r.idIndex], nil
 }
 
 // parseFieldTag parses struct field tags and returns column configuration.
@@ -1389,8 +1407,11 @@ func defaultForType(sqlType string) string {
 
 // getWithExecutor retrieves a read model by ID using the provided executor.
 func (r *PostgresRepository[T]) getWithExecutor(ctx context.Context, exec dbExecutor, id string) (*T, error) {
+	pkCol, err := r.singleKey()
+	if err != nil {
+		return nil, err
+	}
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	pkCol := r.columns[r.idIndex]
 
 	selectCols := make([]string, len(r.columns))
 	for i, col := range r.columns {
@@ -1512,8 +1533,11 @@ func (r *PostgresRepository[T]) updateWithExecutor(ctx context.Context, exec dbE
 
 // upsertWithExecutor creates or updates a read model using the provided executor.
 func (r *PostgresRepository[T]) upsertWithExecutor(ctx context.Context, exec dbExecutor, model *T) error {
+	pkCol, err := r.singleKey()
+	if err != nil {
+		return err
+	}
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	pkCol := r.columns[r.idIndex]
 
 	cols := make([]string, len(r.columns))
 	placeholders := make([]string, len(r.columns))
@@ -1537,7 +1561,7 @@ func (r *PostgresRepository[T]) upsertWithExecutor(ctx context.Context, exec dbE
 		strings.Join(updateClauses, ", "),
 	)
 
-	_, err := exec.ExecContext(ctx, query, values...)
+	_, err = exec.ExecContext(ctx, query, values...)
 	if err != nil {
 		return fmt.Errorf("mink/postgres/readmodel: upsert failed: %w", err)
 	}
@@ -1547,8 +1571,11 @@ func (r *PostgresRepository[T]) upsertWithExecutor(ctx context.Context, exec dbE
 
 // deleteWithExecutor removes a read model by ID using the provided executor.
 func (r *PostgresRepository[T]) deleteWithExecutor(ctx context.Context, exec dbExecutor, id string) error {
+	pkCol, err := r.singleKey()
+	if err != nil {
+		return err
+	}
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	pkCol := r.columns[r.idIndex]
 
 	query := fmt.Sprintf(`DELETE FROM %s WHERE %s = $1`,
 		tableQ,
@@ -1574,8 +1601,11 @@ func (r *PostgresRepository[T]) getManyWithExecutor(ctx context.Context, exec db
 		return []*T{}, nil
 	}
 
+	pkCol, err := r.singleKey()
+	if err != nil {
+		return nil, err
+	}
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	pkCol := r.columns[r.idIndex]
 
 	selectCols := make([]string, len(r.columns))
 	for i, col := range r.columns {
@@ -1688,8 +1718,11 @@ func (r *PostgresRepository[T]) clearWithExecutor(ctx context.Context, exec dbEx
 
 // existsWithExecutor checks if a read model with the given ID exists using the provided executor.
 func (r *PostgresRepository[T]) existsWithExecutor(ctx context.Context, exec dbExecutor, id string) (bool, error) {
+	pkCol, err := r.singleKey()
+	if err != nil {
+		return false, err
+	}
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	pkCol := r.columns[r.idIndex]
 
 	var exists bool
 	query := fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM %s WHERE %s = $1)`,
@@ -1697,7 +1730,7 @@ func (r *PostgresRepository[T]) existsWithExecutor(ctx context.Context, exec dbE
 		quoteIdentifier(pkCol),
 	)
 
-	err := exec.QueryRowContext(ctx, query, id).Scan(&exists)
+	err = exec.QueryRowContext(ctx, query, id).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("mink/postgres/readmodel: exists check failed: %w", err)
 	}

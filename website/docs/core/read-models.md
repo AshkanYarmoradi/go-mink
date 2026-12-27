@@ -516,11 +516,14 @@ if err := repo.Insert(ctx, &OrderSummary{
 
 :::warning Single-key operations require a unique column
 Explicitly tag the key with `pk` and enforce uniqueness in the database.
-Without a tag, the constructor chooses the configured ID field (default
-`ID`), then the first mapped column. If several fields carry `pk`, base
-operations such as `Get`, `Update` and `Delete` use the **last** one
-alone. A delete can affect several rows. For composite keys use externally
-managed DDL and operations that take the whole key, such as
+Without a tag, the constructor uses the configured ID field (default
+`ID`). Applications relying on the old first-column fallback should add
+a `pk` tag or configure `postgres.WithIDField("SKU")` with the Go field
+name. If the key is missing or composite, `Get`, nonempty `GetMany`,
+`Exists`, `Update`, `Upsert` and `Delete` return `mink.ErrInvalidQuery`
+before execution. This also applies inside `WithTx`. The adapter trusts
+your model declaration, so the underlying table must enforce uniqueness.
+For composite keys use operations that take the whole key, such as
 [`InsertIfAbsent`](#insert-if-absent), [`UpsertReturning`](../guide/computed-writes.md)
 or [`UpdateKey`](../guide/ordered-claims.md).
 :::

@@ -32,7 +32,7 @@ func (r *PostgresRepository[T]) As(alias string) Relation {
 		queuePatch:   r.queuePatch,
 		prepareClaim: r.prepareClaim,
 		alias:        alias, table: quoteQualifiedTable(r.config.schema, r.config.tableName),
-		model: r.modelType, key: r.mutationKey, db: r.db, exec: r.db,
+		model: r.modelType, key: r.singleKey, db: r.db, exec: r.db,
 	}
 }
 
