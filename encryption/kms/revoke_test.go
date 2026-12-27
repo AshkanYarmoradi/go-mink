@@ -106,21 +106,52 @@ func (m *mockKMSRevocationClient) GenerateDataKey(ctx context.Context, params *k
 }
 
 func TestProvider_ResolveKeyIdentity(t *testing.T) {
-	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, canonicalID: "key-1"}
+	keyID, keyARN := "key-1", "arn:aws:kms:eu-west-1:123456789012:key/key-1"
+	rc := newRevocationMock()
+	rc.describeFunc = func(context.Context, *kms.DescribeKeyInput) (*kms.DescribeKeyOutput, error) {
+		return &kms.DescribeKeyOutput{KeyMetadata: &types.KeyMetadata{KeyId: &keyID, Arn: &keyARN}}, nil
+	}
 	p := New(WithKMSClient(rc))
-	for _, ref := range []string{"key-1", "arn:aws:kms:eu-west-1:123456789012:key/key-1"} {
+	for _, ref := range []string{keyID, keyARN} {
 		id, err := p.ResolveKeyIdentity(context.Background(), ref)
 		require.NoError(t, err)
-		assert.Equal(t, "key-1", id)
+		assert.Equal(t, keyARN, id)
 	}
-	_, err := p.ResolveKeyIdentity(context.Background(), "alias/mutable")
+	_, err := p.ResolveKeyIdentity(context.Background(), "arn:aws:kms:eu-west-1:999999999999:key/key-1")
 	require.Error(t, err)
+	_, err = p.ResolveKeyIdentity(context.Background(), "alias/mutable")
+	require.Error(t, err)
+	for _, invalid := range []string{"key-1", "arn:aws:kms:eu-west-1:123456789012:alias/key-1", "arn:aws:kms:eu-west-1:123456789012:key/other"} {
+		keyARN = invalid
+		_, err = p.ResolveKeyIdentity(context.Background(), keyID)
+		require.Error(t, err)
+	}
 	rc.describeFunc = func(context.Context, *kms.DescribeKeyInput) (*kms.DescribeKeyOutput, error) {
 		return &kms.DescribeKeyOutput{}, nil
 	}
 	_, err = p.ResolveKeyIdentity(context.Background(), "key-1")
 	require.Error(t, err)
 	assert.Zero(t, rc.scheduled)
+}
+
+func TestProvider_GuardedRevokePreservesKeyARN(t *testing.T) {
+	keyID, keyARN := "key-1", "arn:aws:kms:eu-west-1:123456789012:key/key-1"
+	rc := newRevocationMock()
+	rc.describeFunc = func(_ context.Context, in *kms.DescribeKeyInput) (*kms.DescribeKeyOutput, error) {
+		if derefString(in.KeyId) != keyARN {
+			return nil, &types.NotFoundException{}
+		}
+		return &kms.DescribeKeyOutput{KeyMetadata: &types.KeyMetadata{
+			KeyId: &keyID, Arn: &keyARN, KeyState: types.KeyStateEnabled,
+		}}, nil
+	}
+	p := New(WithKMSClient(rc))
+	defer func() { _ = p.Close() }()
+	id, err := p.ResolveKeyIdentity(context.Background(), keyARN)
+	require.NoError(t, err)
+	require.Equal(t, keyARN, id)
+	require.NoError(t, p.RevokeKey(id))
+	require.Equal(t, []string{keyARN}, rc.scheduledIDs)
 }
 
 func TestProvider_ResolveKeyIdentityAfterDeletion(t *testing.T) {

@@ -7,10 +7,8 @@
 // GenerateDataKey returns the key identity supplied by KMS for persistence
 // in event metadata. Use key ARNs or bare key IDs for administrative calls.
 // Guarded revocation rejects legacy aliases because they can be retargeted.
-// The revocation methods defensively resolve whatever id they are given through
-// DescribeKey and operate on the canonical KeyMetadata.KeyId (ScheduleKeyDeletion
-// and CancelKeyDeletion reject aliases outright), but the ARN recorded at write
-// time is the only id that is guaranteed to name the key the data was sealed under.
+// Revocation methods preserve the key ARN across lookups and administrative
+// calls so the account and region used for the ownership check cannot change.
 package kms
 
 import (
@@ -22,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"go-mink.dev/encryption"
@@ -100,7 +99,7 @@ type KMSClient interface {
 // and AWS destroys the key material permanently after the pending window.
 //
 // DescribeKey is also used to resolve the id the caller supplied (which may be an
-// alias or ARN) to the canonical KeyMetadata.KeyId before any mutating call, and
+// alias or ARN) to the immutable key before any mutating call, and
 // to read the key state. (*kms.Client) satisfies this interface.
 type KMSRevocationClient interface {
 	ScheduleKeyDeletion(ctx context.Context, params *kms.ScheduleKeyDeletionInput, optFns ...func(*kms.Options)) (*kms.ScheduleKeyDeletionOutput, error)
@@ -298,13 +297,9 @@ func (p *Provider) DecryptDataKey(ctx context.Context, keyID string, encryptedKe
 // revoked — RevokeKey schedules its deletion so the crypto-shred is actually
 // permanent.
 //
-// keyID may be a key id, ARN or alias; it is resolved through DescribeKey and the
-// canonical KeyMetadata.KeyId is what ScheduleKeyDeletion receives (it rejects
-// aliases). An alias is resolved AT CALL TIME: RevokeKey("alias/x") shreds whatever
-// key the alias points at when the call runs, and if the alias is later re-pointed
-// (or deleted), IsRevoked("alias/x") answers for the new target (or reports the
-// missing alias as revoked), not for the key the data was sealed under. Stamp and
-// revoke key ARNs (see WithDefaultKeyID) so the id in event metadata is immutable.
+// keyID may be a key ID, ARN or alias. DescribeKey resolves aliases at call
+// time. Use key ARNs for persistence and revocation so a later lookup always
+// targets the same key. A missing alias returns ErrAliasNotFound.
 // The call is bounded by the revocation timeout. Note that AWS keeps the key
 // recoverable for the pending window: RevocationState reports SoftRevoked until
 // the deletion completes.
@@ -426,7 +421,7 @@ func (p *Provider) RevocationState(keyID string) (encryption.RevocationState, er
 	return info.state, nil
 }
 
-// ResolveKeyIdentity resolves immutable KMS references to their key ID.
+// ResolveKeyIdentity resolves immutable KMS references to their full key ARN.
 // A permanently deleted key returns a *KeyPermanentlyDeletedError.
 // A historical alias may have moved since encryption. Its current target
 // cannot establish which key protected the original event.
@@ -448,10 +443,27 @@ func (p *Provider) ResolveKeyIdentity(ctx context.Context, keyID string) (string
 		}
 		return "", fmt.Errorf("mink/kms: resolve key identity: %w", err)
 	}
-	if out == nil || out.KeyMetadata == nil || out.KeyMetadata.KeyId == nil || *out.KeyMetadata.KeyId == "" || isAliasID(*out.KeyMetadata.KeyId) {
+	if out == nil {
 		return "", errors.New("mink/kms: missing immutable key identity")
 	}
-	return *out.KeyMetadata.KeyId, nil
+	return checkedKeyARN(keyID, out.KeyMetadata)
+}
+
+// checkedKeyARN prevents a subsequent lookup from silently switching accounts
+// or regions, including for multi-region keys with the same bare ID.
+func checkedKeyARN(ref string, meta *types.KeyMetadata) (string, error) {
+	if meta == nil || meta.Arn == nil || meta.KeyId == nil || *meta.KeyId == "" {
+		return "", errors.New("mink/kms: missing immutable key identity")
+	}
+	key, err := arn.Parse(*meta.Arn)
+	if err != nil || key.Partition == "" || key.Service != "kms" || key.Region == "" || key.AccountID == "" ||
+		key.Resource != "key/"+*meta.KeyId || strings.ContainsAny(*meta.KeyId, "/:") {
+		return "", errors.New("mink/kms: invalid key ARN")
+	}
+	if !isAliasID(ref) && ref != *meta.Arn && ref != *meta.KeyId {
+		return "", errors.New("mink/kms: key identity does not match request")
+	}
+	return *meta.Arn, nil
 }
 
 // scheduleDeletion is the shared body of RevokeKey and SoftRevokeKey.
@@ -489,9 +501,8 @@ type keyInfo struct {
 	keyState types.KeyState
 }
 
-// describe resolves keyID (id, ARN or alias) through DescribeKey to the canonical
-// KeyMetadata.KeyId — the only form ScheduleKeyDeletion / CancelKeyDeletion accept,
-// and the key the alias pointed at when the probe ran — and maps the key state to
+// describe resolves keyID (ID, ARN or alias) through DescribeKey to the key
+// ARN when available and maps the key state to
 // a RevocationState. A CMK whose deletion has completed no longer exists, so
 // DescribeKey returns NotFound: for a key id or ARN that is the terminal crypto-shred
 // state and is reported as Revoked, not as an error, so Verify and decryptError keep
@@ -515,7 +526,13 @@ func (p *Provider) describe(ctx context.Context, rc KMSRevocationClient, keyID s
 	if out == nil || out.KeyMetadata == nil {
 		return info, nil
 	}
-	if out.KeyMetadata.KeyId != nil && *out.KeyMetadata.KeyId != "" {
+	if out.KeyMetadata.Arn != nil || arn.IsARN(keyID) {
+		info.id, err = checkedKeyARN(keyID, out.KeyMetadata)
+		if err != nil {
+			return keyInfo{}, err
+		}
+	} else if out.KeyMetadata.KeyId != nil && *out.KeyMetadata.KeyId != "" {
+		// Older clients can return a bare ID for a bare ID or alias lookup.
 		info.id = *out.KeyMetadata.KeyId
 	}
 	info.keyState = out.KeyMetadata.KeyState
