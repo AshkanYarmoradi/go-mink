@@ -134,31 +134,16 @@ func runPollingLoop[P any](
 	}
 }
 
-// safePositionClause restricts a load-from-position query to the gapless "safe"
-// watermark: only rows whose inserting transaction is older than every transaction still
-// in flight. global_position (BIGSERIAL) is assigned at INSERT but a row becomes visible
-// only at COMMIT, so a naive `global_position > cursor` poll can advance past a lower
-// position whose transaction commits later, permanently skipping it (and, for async
-// projections/sagas, checkpointing past it). This clause holds the cursor back until such
-// a lower-positioned transaction commits or aborts, so subscriptions, projections, and
-// sagas never skip a committed event. At-least-once is preserved; only at-most-once loss
-// is removed.
-//
-// Robustness: age() makes the xid comparison wraparound-safe; a read-only transaction
-// never holds a real xid, so long reporting queries / pg_dump do NOT stall delivery — only
-// an in-flight *write* transaction does (append transactions are short). Known narrow
-// residual: a concurrent first-event of two *new* streams has a microsecond window where a
-// transaction's xid and global_position can be assigned out of order (existing-stream
-// appends assign both atomically at the events INSERT and are always safe). A long-running
-// unrelated *write* transaction in the same database can delay delivery until it ends.
+// safePositionClause delays rows whose current transaction ID is too recent
+// relative to the snapshot. Position allocation precedes commit, so visible
+// rows alone do not prove that earlier writers have finished. This filter is
+// per row. It does not establish a complete prefix when transaction IDs and
+// positions are allocated out of order or a rewrite changes an older row's
+// xmin. Coordinate rewrites with consumers before advancing checkpoints.
 const safePositionClause = ` AND age(xmin) > age(pg_snapshot_xmin(pg_current_snapshot())::text::xid)`
 
-// positionScanQuery builds the shared "load events after $1, up to the gapless safe watermark"
-// SELECT used by every position-based read path (SubscribeAll, categories, async projections,
-// the saga manager). Routing all callers through one builder guarantees none can omit
-// safePositionClause — dropping it silently reintroduces the at-most-once skip it exists to
-// prevent. extraWhere is appended inside the WHERE (e.g. " AND stream_id LIKE $2"); limitParam
-// is the LIMIT placeholder ("$2" with no extraWhere, "$3" with one).
+// positionScanQuery shares the transaction-age filter across position reads.
+// extraWhere adds predicates and limitParam names the bind parameter for LIMIT.
 func positionScanQuery(schemaQ, extraWhere, limitParam string) string {
 	return `
 		SELECT event_id, stream_id, version, event_type, data, metadata, global_position, timestamp
@@ -168,9 +153,8 @@ func positionScanQuery(schemaQ, extraWhere, limitParam string) string {
 		LIMIT ` + limitParam
 }
 
-// LoadFromPosition loads events starting from a global position, up to the gapless safe
-// watermark (see safePositionClause). This is the shared read path for SubscribeAll,
-// async projections, and the saga manager, so all three inherit the no-skip guarantee.
+// LoadFromPosition loads events after fromPosition in ascending order.
+// See safePositionClause for the limitations of the transaction-age filter.
 func (a *PostgresAdapter) LoadFromPosition(ctx context.Context, fromPosition uint64, limit int) ([]adapters.StoredEvent, error) {
 	if a.closed.Load() {
 		return nil, ErrAdapterClosed
@@ -189,12 +173,9 @@ func (a *PostgresAdapter) LoadFromPosition(ctx context.Context, fromPosition uin
 	return a.scanEvents(rows)
 }
 
-// LoadFromPositionFiltered is the filtered variant of LoadFromPosition: it pushes an
-// indexed FeedFilter (event type, stream id, category) into the shared position-scan
-// query, so a narrow read touches only matching rows via an index rather than
-// scanning the whole feed. Because it reuses positionScanQuery, it inherits the same
-// gapless safe watermark — a filtered read keeps the no-skip guarantee. An empty
-// filter produces exactly the LoadFromPosition query.
+// LoadFromPositionFiltered applies type, stream and category predicates before
+// the limit. It shares the visibility constraints of LoadFromPosition. An empty
+// filter produces the same query as LoadFromPosition.
 func (a *PostgresAdapter) LoadFromPositionFiltered(ctx context.Context, fromPosition uint64, limit int, filter adapters.FeedFilter) ([]adapters.StoredEvent, error) {
 	if a.closed.Load() {
 		return nil, ErrAdapterClosed

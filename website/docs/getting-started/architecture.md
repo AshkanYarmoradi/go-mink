@@ -5,258 +5,113 @@ sidebar_position: 3
 
 # Architecture
 
----
+The root package is `mink`, imported as `go-mink.dev`. Applications supply
+aggregates, handlers, stores and projections. Dependencies point from the
+application into a set of small contracts. A concrete adapter can depend on
+these contracts without making the core depend on its database driver.
 
-## High-Level Overview
+## High-level overview
 
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                              Application                                 │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                         │
-│  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐                 │
-│  │  Commands   │    │   Queries   │    │  Subscript  │                 │
-│  │  (Write)    │    │   (Read)    │    │   ions      │                 │
-│  └──────┬──────┘    └──────┬──────┘    └──────┬──────┘                 │
-│         │                  │                  │                         │
-├─────────▼──────────────────▼──────────────────▼─────────────────────────┤
-│                           go-mink CORE                                     │
-│  ┌─────────────────────────────────────────────────────────────────┐   │
-│  │                      Event Store Engine                          │   │
-│  │  ┌───────────┐  ┌───────────┐  ┌───────────┐  ┌───────────┐    │   │
-│  │  │ Aggregate │  │   Event   │  │ Snapshot  │  │  Outbox   │    │   │
-│  │  │  Manager  │  │  Streams  │  │  Manager  │  │  Manager  │    │   │
-│  │  └───────────┘  └───────────┘  └───────────┘  └───────────┘    │   │
-│  └─────────────────────────────────────────────────────────────────┘   │
-│                                                                         │
-│  ┌─────────────────────────────────────────────────────────────────┐   │
-│  │                     Projection Engine                            │   │
-│  │  ┌───────────┐  ┌───────────┐  ┌───────────┐  ┌───────────┐    │   │
-│  │  │  Inline   │  │   Async   │  │   Live    │  │  Rebuild  │    │   │
-│  │  │Projection │  │Projection │  │Projection │  │  Manager  │    │   │
-│  │  └───────────┘  └───────────┘  └───────────┘  └───────────┘    │   │
-│  └─────────────────────────────────────────────────────────────────┘   │
-│                                                                         │
-│  ┌─────────────────────────────────────────────────────────────────┐   │
-│  │                      Saga Manager                                 │   │
-│  │  ┌───────────┐  ┌───────────┐  ┌───────────┐  ┌───────────┐    │   │
-│  │  │   Saga    │  │   Saga    │  │Compensate │  │   Saga    │    │   │
-│  │  │  Store    │  │  Factory  │  │  Handler  │  │  Worker   │    │   │
-│  │  └───────────┘  └───────────┘  └───────────┘  └───────────┘    │   │
-│  └─────────────────────────────────────────────────────────────────┘   │
-│                                                                         │
-│  ┌─────────────────────────────────────────────────────────────────┐   │
-│  │                     Outbox System                                  │   │
-│  │  ┌───────────┐  ┌───────────┐  ┌───────────┐  ┌───────────┐    │   │
-│  │  │  Outbox   │  │  Outbox   │  │ Publishers│  │Dead Letter│    │   │
-│  │  │  Store    │  │ Processor │  │(WH/K/SNS) │  │  Queue    │    │   │
-│  │  └───────────┘  └───────────┘  └───────────┘  └───────────┘    │   │
-│  └─────────────────────────────────────────────────────────────────┘   │
-│                                                                         │
-│  ┌─────────────────────────────────────────────────────────────────┐   │
-│  │                   Encryption Layer                                 │   │
-│  │  ┌───────────┐  ┌───────────┐  ┌───────────┐  ┌───────────┐    │   │
-│  │  │  Local    │  │  AWS KMS  │  │   Vault   │  │  Envelope │    │   │
-│  │  │ AES-GCM  │  │ Provider  │  │  Transit  │  │ Encryption│    │   │
-│  │  └───────────┘  └───────────┘  └───────────┘  └───────────┘    │   │
-│  └─────────────────────────────────────────────────────────────────┘   │
-│                                                                         │
-├─────────────────────────────────────────────────────────────────────────┤
-│                        ADAPTER LAYER                                    │
-│  ┌────────────┐  ┌────────────┐  ┌────────────┐  ┌────────────┐       │
-│  │ PostgreSQL │  │  MongoDB   │  │   Redis    │  │   Memory   │       │
-│  │  Adapter   │  │  Adapter   │  │  Adapter   │  │  Adapter   │       │
-│  └────────────┘  └────────────┘  └────────────┘  └────────────┘       │
-└─────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    App[Application] --> Bus[Command bus and handlers]
+    Bus --> Store[Event store]
+    App --> Engine[Projection engine]
+    Engine -->|catch up| Store
+    Engine --> Models[Read model repository]
+    Store -->|serialized records| Log[EventStoreAdapter]
+    Store -->|optional| Crypto[Encryption provider]
+    PG[PostgreSQL] -. implements .-> Log
+    Mem[Memory] -. implements .-> Log
+    PG -. implements .-> Models
+    Local[InMemoryRepository] -. implements .-> Models
 ```
 
-## Core Components
+The arrows show callers and implementations. Appending a record does not
+implicitly notify the projection engine, dispatch a saga or publish a message.
 
-### 1. Event Store Engine
+## Core components
 
-The heart of go-mink - manages event persistence and retrieval.
+| When you need to… | Start here | Responsibility |
+|---|---|---|
+| Decide whether an action is allowed | Your command handler and aggregate | Authorization, invariants, business events and their application to state |
+| Dispatch work | `bus.go`, `handler.go`, `middleware.go`, `idempotency.go` | Dispatch, middleware order and optional reservation of request keys |
+| Save or replay events | `aggregate.go`, `store.go`, `serializer.go` | Expected version, serialization and the read pipeline |
+| Select a storage backend | `adapters/adapter.go` and the focused files in `adapters/` | Shared events, errors and capability interfaces |
+| Populate a view | `projection.go`, `projection_engine.go`, `rebuilder.go` | Explicit inline/live delivery and asynchronous catch-up |
+| Query or change a view | `repository*.go`, `predicate.go`, `claim.go`, `backfill.go` | Public repository types, optional mutations and memory behavior |
+| Coordinate work | `saga_manager.go`, `outbox.go`, `outbox_processor.go` | Saga transitions, route selection and delivery attempts |
+| Evolve or inspect data | `versioning.go`, `schema_registry.go`, `replay_safety.go` | Event schema compatibility, upcasting and type discovery |
+| Apply a governance policy | `subject*.go`, `inventory.go`, `eraser.go`, `retention.go`, `verify.go` | Discovery, scoped actions and verification. Applications provide policy, identity and evidence. |
 
-```go
-// Core interface - adapters implement this
-type EventStoreAdapter interface {
-    // Append events to a stream
-    Append(ctx context.Context, streamID string, events []EventRecord,
-           expectedVersion int64) ([]StoredEvent, error)
+## Data flow
 
-    // Load events from a stream
-    Load(ctx context.Context, streamID string,
-         fromVersion int64) ([]StoredEvent, error)
+### Write path (commands)
 
-    // Get stream metadata
-    GetStreamInfo(ctx context.Context, streamID string) (*StreamInfo, error)
+1. The application configures a command bus and registers handlers. A handler can load an aggregate and apply domain events. The bus alone performs no persistence.
+2. `EventStore.SaveAggregate` prepares pending events and uses an expected stream version. `Append` also supports direct writes. The standard path serializes, attaches configured version metadata and applies configured field encryption.
+3. The adapter checks concurrency and persists the batch. It owns backend errors, constraints, ordering and rollback. A successful write means the events were stored. Other effects have their own completion boundaries.
+4. For a routed outbox write, `EventStoreWithOutbox` uses `adapters.OutboxAppender` when available. Otherwise the event append and message scheduling are separate operations. The publisher runs later and can be called more than once.
 
-    // Get global position
-    GetLastPosition(ctx context.Context) (uint64, error)
+### Read path (queries)
 
-    // Initialize schema
-    Initialize(ctx context.Context) error
+`Load` retrieves stream records after an exclusive version. A consumer of raw
+adapter records can use `ProcessStoredEvent` to apply the store's configured
+read processing, including decryption and upcasting before deserialization.
+Register historical event types before replaying a cold store.
 
-    // Close releases resources
-    Close() error
-}
+Applications choose between synchronous `ProcessInlineProjections`,
+asynchronous catch-up from positions and `NotifyLiveProjections`. Calling
+the inline method after an append cannot roll the append back. Keep handlers
+idempotent and distinguish a stored checkpoint from progress held in memory.
+Read the [known cursor and replay limitations](/docs/advanced/architecture-review)
+before depending on unattended catch-up or in-place rewrites.
 
-// SubscriptionAdapter provides event subscription capabilities (optional)
-type SubscriptionAdapter interface {
-    // LoadFromPosition loads events starting from a global position
-    LoadFromPosition(ctx context.Context, fromPosition uint64, limit int) ([]StoredEvent, error)
+## Adapter architecture
 
-    // Subscribe to all events (for projections)
-    SubscribeAll(ctx context.Context, fromPosition uint64, opts ...SubscriptionOptions) (<-chan StoredEvent, error)
+The mandatory interface is `adapters.EventStoreAdapter`. A read model, a saga
+store and a publisher are separate dependencies. A PostgreSQL read-model
+transaction created through `WithTx` does not enlist the event store. A
+`*sql.Tx` must stay on the transaction-bound path until its owner commits or
+rolls back. See [Go transaction guidance](https://go.dev/doc/database/execute-transactions).
 
-    // Subscribe to a specific stream
-    SubscribeStream(ctx context.Context, streamID string, fromVersion int64, opts ...SubscriptionOptions) (<-chan StoredEvent, error)
+The memory event log lives in `adapters/memory`. Its companion checkpoint,
+audit, idempotency, saga and outbox stores are separate values. The in-memory
+read-model implementation lives in the root package. PostgreSQL uses
+`database/sql` with pgx's standard-library driver by default, plus native
+PostgreSQL query and administration helpers in `adapters/postgres`. It polls
+for events. Storage, server operations and CLI commands have separate support
+requirements.
 
-    // Subscribe to a stream category
-    SubscribeCategory(ctx context.Context, category string, fromPosition uint64, opts ...SubscriptionOptions) (<-chan StoredEvent, error)
-}
-```
+See the [capability matrix](/docs/core/adapters), [new adapter checklist](/docs/guide/implementing-an-adapter)
+and [architecture review](/docs/advanced/architecture-review).
 
-### 2. Projection Engine
+## Package structure
 
-Transforms events into read models automatically.
+| Location | Ownership and dependencies |
+|---|---|
+| `go-mink.dev` | Public API and orchestration. Imports shared adapters, encryption contracts and internal mapping helpers. |
+| `adapters/` | Common records, error classification, inventory, audit, schema inspection and migration contracts. Some optional interfaces are SQL-specific. |
+| `adapters/memory` | Process-local event store and companion stores for tests. No durability across restarts. |
+| `adapters/postgres` | SQL and driver behavior, schema, projections' repositories, feeds, jobs, diagnostics, administration, claims and migrations. |
+| `internal/readmodel` | Shared field/column naming logic private to this module. |
+| `encryption/`, `serializer/` | Provider contracts and implementations under `encryption`. The serializer contract is in the root, with extra implementations under `serializer/msgpack` and `serializer/protobuf`. |
+| `middleware/`, `outbox/` | Prometheus and tracing integrations, plus Kafka, SNS and webhook transports. The processors remain in the root. |
+| `cmd/mink`, `cli/` | Executable, command assembly, adapter selection, configuration and presentation. |
+| `testing/`, `examples/` | Reusable tests and runnable programs. Infrastructure helpers belong here or in backend-specific tests. |
 
-```go
-// Projections define how events become read models
-type Projection interface {
-    // Which events this projection handles
-    HandledEvents() []string
+When adding code, start from the caller that needs the behavior. Put
+single-engine syntax and coordination near the driver. If multiple callers
+need the same observable guarantee, specify the behavior in a small interface
+and reuse a black-box test. Keep compatibility exports in place during any
+later extraction. The [Go module layout guide](https://go.dev/doc/modules/layout)
+explains when a helper can remain private.
 
-    // Transform event into read model update
-    Apply(ctx context.Context, event StoredEvent) error
+## Thread safety
 
-    // Projection identity
-    Name() string
-}
-```
-
-### 3. Aggregate Manager
-
-Implements the Aggregate Root pattern for domain modeling.
-
-```go
-// Aggregates encapsulate business logic
-type Aggregate interface {
-    // Unique identifier
-    AggregateID() string
-
-    // Apply event to update state
-    ApplyEvent(event Event) error
-
-    // Get uncommitted events
-    UncommittedEvents() []Event
-
-    // Current version
-    Version() int64
-}
-```
-
-## Data Flow
-
-### Write Path (Commands)
-
-```
-Command → Aggregate → Events → Serialize → Encrypt → Event Store → Outbox → Projections
-    │         │          │         │          │           │           │          │
-    ▼         ▼          ▼         ▼          ▼           ▼           ▼          ▼
- Validate  Business   Generate  JSON +    Envelope    Persist    Publish    Update
-  Input    Logic      Events    Schema    Encrypt    Atomic    External   Read Models
-                                Stamp     PII Fields
-```
-
-### Read Path (Queries)
-
-```
-Query → Read Model Repository → Database → Response
-    │            │                  │          │
-    ▼            ▼                  ▼          ▼
- Validate    Select           Optimized    Return
-  Input     Adapter           Query        DTO
-```
-
-## Adapter Architecture
-
-```go
-// Adapters are registered at startup
-type AdapterRegistry struct {
-    eventStore  EventStoreAdapter
-    readModels  ReadModelAdapter
-    outbox      OutboxAdapter
-    snapshots   SnapshotAdapter
-}
-
-// Configuration allows mixing adapters
-config := go-mink.Config{
-    EventStore: postgres.NewAdapter(pgConn),    // Events in PostgreSQL
-    ReadModels: mongodb.NewAdapter(mongoConn),  // Read models in MongoDB
-    Snapshots:  redis.NewAdapter(redisConn),    // Snapshots in Redis
-}
-```
-
-## Package Structure
-
-```
-go-mink.dev/
-├── go-mink.go                 # Public API entry point
-├── event.go                # Event types and interfaces
-├── aggregate.go            # Aggregate base implementation
-├── projection.go           # Projection interfaces
-├── store.go                # Event store implementation
-│
-├── adapters/               # Storage adapters
-│   ├── adapter.go          # Adapter interfaces
-│   ├── postgres/           # PostgreSQL implementation
-│   ├── mongodb/            # MongoDB implementation
-│   ├── redis/              # Redis implementation
-│   └── memory/             # In-memory (testing)
-│
-├── projection/             # Projection engine
-│   ├── engine.go           # Core projection runner
-│   ├── inline.go           # Same-transaction projections
-│   ├── async.go            # Background projections
-│   └── rebuild.go          # Projection rebuilder
-│
-├── encryption/             # Encryption providers
-│   ├── provider.go         # Provider interface, types, errors
-│   ├── local/              # AES-256-GCM (testing/dev)
-│   ├── kms/                # AWS KMS (production)
-│   └── vault/              # HashiCorp Vault Transit (production)
-│
-├── outbox/                 # Outbox publishers
-│   ├── webhook/            # HTTP webhook publisher
-│   ├── kafka/              # Apache Kafka publisher
-│   └── sns/                # AWS SNS publisher
-│
-├── middleware/             # Cross-cutting concerns
-│   ├── logging.go
-│   ├── metrics.go
-│   ├── tracing.go
-│   └── retry.go
-│
-├── cli/                    # CLI tool
-│   └── go-mink/
-│       └── main.go
-│
-└── testing/                # Test utilities
-    ├── inmemory.go
-    └── assertions.go
-```
-
-## Thread Safety
-
-All go-mink components are designed for concurrent use:
-
-| Component | Concurrency Model |
-|-----------|-------------------|
-| Event Store | Optimistic locking per stream |
-| Projections | Worker pool with ordering guarantees |
-| Aggregates | Single-writer per aggregate |
-| Adapters | Connection pooling |
-
----
-
-Next: [Event Store →](../core/event-store)
+Treat an aggregate instance and mutable query builder as caller-owned.
+Configure registries and middleware before starting workers. A concurrency-safe
+store cannot protect a shared aggregate from concurrent edits. A database
+version check coordinates separate writers. A process-local mutex does not
+coordinate replicas. Stop consumers before closing stores and follow the
+constructor's ownership rules for injected resources.

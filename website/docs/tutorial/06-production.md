@@ -1,12 +1,12 @@
 ---
 id: production
-title: "Part 6: Production Ready"
+title: "Part 6: Deployment and operations"
 sidebar_position: 6
 ---
 
-# Part 6: Production Ready
+# Part 6: Deployment and operations
 
-Deploy your event-sourced application with confidence.
+Use these excerpts to plan and test the deployment of your own service.
 
 
 
@@ -25,6 +25,15 @@ In this part, you'll:
 
 ---
 
+### Storage checks before deployment
+
+Run the [storage contract](/docs/guide/implementing-an-adapter) with your
+server settings. Assert required capabilities on the final adapter, including
+any instrumentation wrappers. If commands depend on atomic event and outbox
+writes, check that `adapters.OutboxAppender` remains available. Test replay,
+stale worker recovery and idempotent downstream effects under failure.
+See the [current implementation limits](/docs/advanced/architecture-review).
+
 ## Part 1: Prometheus Metrics
 
 Add observability with the `middleware/metrics` package.
@@ -36,6 +45,7 @@ package observability
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go-mink.dev"
@@ -243,11 +253,11 @@ func (m *MinkMetrics) RecordOrderShipped() {
 
 func errorType(err error) string {
 	switch {
-	case mink.IsConcurrencyError(err):
+	case errors.Is(err, mink.ErrConcurrencyConflict):
 		return "concurrency"
-	case mink.IsNotFoundError(err):
+	case errors.Is(err, mink.ErrStreamNotFound) || errors.Is(err, mink.ErrNotFound):
 		return "not_found"
-	case mink.IsValidationError(err):
+	case errors.Is(err, mink.ErrValidationFailed):
 		return "validation"
 	default:
 		return "unknown"
@@ -709,11 +719,11 @@ func FromError(err error) *AppError {
 	}
 
 	// Check for mink errors
-	if mink.IsConcurrencyError(err) {
+	if errors.Is(err, mink.ErrConcurrencyConflict) {
 		return NewConflictError("Resource was modified by another request", err)
 	}
 
-	if mink.IsNotFoundError(err) {
+	if errors.Is(err, mink.ErrStreamNotFound) || errors.Is(err, mink.ErrNotFound) {
 		return &AppError{
 			Code:       ErrCodeNotFound,
 			Message:    "Resource not found",
@@ -722,7 +732,7 @@ func FromError(err error) *AppError {
 		}
 	}
 
-	if mink.IsValidationError(err) {
+	if errors.Is(err, mink.ErrValidationFailed) {
 		return &AppError{
 			Code:       ErrCodeValidation,
 			Message:    err.Error(),
@@ -930,7 +940,7 @@ func (h *HealthHandler) checkProjections(ctx context.Context) HealthCheck {
 
 ## Part 5: Docker Deployment
 
-Create production-ready Docker configuration.
+Adapt this example to your application entry point, network and infrastructure.
 
 Create `Dockerfile`:
 
@@ -1160,7 +1170,7 @@ export DATABASE_URL="postgres://postgres:${POSTGRES_PASSWORD}@postgres:5432/mink
 # export DATABASE_URL="postgres://postgres:${POSTGRES_PASSWORD}@localhost:5432/minkshop?sslmode=verify-ca&sslrootcert=./certs/ca.crt"
 
 # Start services
-docker-compose -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.prod.yml up -d
 
 # Run migrations using CLI
 mink migrate up
@@ -1195,10 +1205,10 @@ mink diagnose
 # View projection status and lag
 mink projection status OrderSummary
 
-# Rebuild a projection after schema changes
+# After stopping the workers and preparing the view, reset its checkpoint
 mink projection rebuild OrderSummary --yes
 
-# Pause projection for maintenance
+# Mark the stored status as paused. Stop live workers separately.
 mink projection pause OrderSummary
 
 # Check migration status
@@ -1211,43 +1221,17 @@ mink stream stats
 mink stream export Order-12345 --output debug_order.json
 ```
 
-:::tip
-For CI/CD pipelines, use `--non-interactive` flags and exit codes to automate deployments.
-:::
+Use `--non-interactive` only on commands that offer it. Confirm the selected
+configuration, database, schema and permissions before running migrations.
+Keep exported events in a location appropriate for their data sensitivity.
 
----
+## Before handling real traffic
 
-## Congratulations! 🎉
+Test backup restoration, replay and restart under the intended load. Reconcile
+a view after an interrupted deployment. Check that the selected publishers
+handle duplicate deliveries. Confirm who can access traces, logs and metrics.
+The application owns the deployment configuration and recovery procedures.
 
-You've built a production-ready e-commerce system with:
-
-- ✅ Event-sourced domain model
-- ✅ CQRS command and query separation
-- ✅ Optimized read models with projections
-- ✅ Comprehensive testing
-- ✅ Prometheus metrics
-- ✅ OpenTelemetry tracing
-- ✅ Docker deployment
-
-### What's Next?
-
-Explore advanced go-mink features:
-
-- **Sagas**: Coordinate multi-aggregate workflows
-- **Outbox Pattern**: Reliable event publishing
-- **Event Versioning**: Upcasting and schema evolution
-- **Multi-Tenancy**: Isolated tenant data
-
-Check the [documentation](/docs/getting-started/introduction) for more advanced topics!
-
----
-
-
-**Back to**: [Tutorial Index →](/docs/tutorial/setup)
-
-
----
-
-:::tip
-💡 **Production Tip**: Start with simple deployments and add complexity as needed. Monitor your metrics to understand your application's behavior before optimizing.
-:::
+See [the architecture review](/docs/advanced/architecture-review) for known
+storage and delivery limitations and [the tutorial index](/docs/tutorial/)
+for the other chapters.

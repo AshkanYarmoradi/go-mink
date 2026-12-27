@@ -117,7 +117,8 @@ $ mink init my-project
 | `--non-interactive` | Skip interactive prompts |
 
 Initialization creates missing `.gitkeep` files under the selected project
-directory and preserves existing entries, including links.
+directory and preserves existing entries, including links. A directory link
+must resolve inside the project. This applies to absolute and relative links.
 
 **Generated `mink.yaml`:**
 
@@ -172,7 +173,9 @@ use a directory handle rooted in the project. Generators refuse to overwrite exi
 files by default. With `--force`, a generated file replaces a regular file through a
 temporary sibling. The command refuses symbolic links even with `--force` and leaves
 other hard links to the old file untouched. A multi-file generator can leave earlier
-files in place if a later file fails.
+files in place if a later file fails. On Unix a replacement source file is
+created with mode `0644` filtered by the current umask. Check permissions
+before sharing a generated tree with other build users.
 
 #### Generate Aggregate
 
@@ -633,6 +636,11 @@ Projection: OrderSummary
 
 #### Rebuild Projection
 
+Stop the relevant workers before resetting a checkpoint. This command resets
+stored progress. The application must run the projection again and decide how
+to clear or reconcile existing rows. The CLI has no access to the application's
+projection handlers.
+
 ```bash
 $ mink projection rebuild OrderSummary
 
@@ -649,6 +657,11 @@ $ mink projection rebuild OrderSummary --yes
 ```
 
 #### Pause/Resume Projections
+
+On PostgreSQL these commands change the status on an existing checkpoint row.
+The projection engine does not poll this status. To stop work, coordinate
+each application instance through `ProjectionEngine.Pause` or shut down the
+workers. Wait for in-flight work to finish before changing stored progress.
 
 ```bash
 # Pause
@@ -862,7 +875,11 @@ Recommendations:
 
 ### `mink schema`
 
-Schema management commands.
+When configuration or adapter setup fails, schema generation can fall back
+to PostgreSQL DDL. A generated script does not confirm connectivity, the
+selected engine or the installed schema. Check the target schema and table
+names before applying it. Event-store initialization uses `events` and
+`snapshots` even if the CLI has custom output names.
 
 #### Generate Schema
 

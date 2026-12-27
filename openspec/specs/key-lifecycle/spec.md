@@ -1,7 +1,8 @@
 # key-lifecycle Specification
 
 ## Purpose
-TBD - created by archiving change gdpr-erasure-and-retention. Update Purpose after archive.
+Coordinate migration and retirement of keys referenced by historical events.
+
 ## Requirements
 ### Requirement: Master-key rotation
 The encryption configuration SHALL support master-key rotation in which the provider re-wraps data keys under a new master key without rewriting event rows; rotation SHALL be transparent to decrypt — events wrapped under the previous master keep decrypting until that master is retired.

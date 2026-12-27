@@ -5,18 +5,12 @@ sidebar_position: 10
 
 # Audit Logging
 
-Persist an immutable, queryable **audit trail** of every command processed by the
-command bus — who did what, when, and with what outcome. Audit logging is a
-[command bus middleware](/docs/adr/command-bus-middleware), so it composes with
-the rest of the pipeline and requires no changes to your aggregates or handlers.
-
-Use it for:
-
-- **Compliance** — GDPR (Article 30, records of processing), HIPAA, SOC 2, and
-  similar regimes that require a record of who accessed or changed data.
-- **Forensics** — reconstruct exactly which commands ran during an incident.
-- **Accountability** — prove (or disprove) that a given actor performed an action.
-- **Debugging** — answer "who changed this aggregate, and when?"
+Record the actor, command, tenant, timing and outcome of each attempt
+that reaches the configured [command bus middleware](/docs/adr/command-bus-middleware).
+This history helps operators investigate failures and reconstruct recorded
+activity. Its completeness depends on wrapper ordering, store availability,
+retention and access controls. A command record alone cannot prove which
+data a principal read or establish that a workflow satisfies a regulation.
 
 ---
 
@@ -42,8 +36,8 @@ for _, e := range entries {
 }
 ```
 
-One entry is written per dispatched command, capturing **both successful and
-failed** executions.
+The middleware attempts one entry for each included execution that
+returns through it, including failed results.
 
 ---
 
@@ -165,7 +159,11 @@ type ActorFunc func(ctx context.Context, cmd Command) string
 
 ## Failure semantics
 
-The audit write happens **after** the command runs. The `FailClosed` flag controls
+Only commands that reach the wrapper and return through it are eligible
+for an entry. Nil commands, a closed bus and missing handlers fail before
+the middleware runs. A preceding wrapper can also stop dispatch early.
+
+The audit write happens **after** downstream processing. The `FailClosed` flag controls
 what happens if that write fails:
 
 - **Fail-open (default)** — the original command result is returned, so auditing
@@ -174,7 +172,7 @@ what happens if that write fails:
   command type/id, aggregate, tenant and error) is written to `AuditConfig.Logger`,
   or to `log/slog`'s default logger when `Logger` is nil.
 - **Fail-closed** (`FailClosed: true`) — a store error is surfaced as the command
-  result/error, so callers can react (e.g. reject the request for compliance).
+  result/error. Inspect the handler outcome before deciding whether to retry.
 
 In both modes `AuditConfig.OnError` (if set) is invoked with the entry that could not be
 persisted — count drops, raise an alert, or spool the entry elsewhere; it runs inline on

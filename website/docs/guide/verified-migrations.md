@@ -10,6 +10,14 @@ adapter has no transactional DDL. Keep using the existing single-file API and
 CLI for their own `migrations` history. They do not participate in this lock or
 checksum journal.
 
+Keep this capability separate from ordinary event storage.
+`MigrationQuerier.QueryRowContext` returns a `*sql.Row`, and the caller
+supplies SQL for the target engine. Verification code therefore depends
+on `database/sql` and that dialect. A backend must prove rollback of
+earlier DDL and journal updates when a later verification fails. MySQL
+8.4 implicitly ends the current transaction for DDL, so its atomic DDL
+cannot satisfy this batch contract. [MySQL atomic DDL](https://dev.mysql.com/doc/refman/8.4/en/atomic-ddl.html)
+
 ## Apply embedded files
 
 Suppose `migrations/001_items.sql` creates a table and

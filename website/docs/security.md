@@ -6,10 +6,12 @@ sidebar_position: 11
 
 # GDPR & Data Governance
 
-go-mink treats personal data as a first-class concern. This guide covers the full
-data-governance lifecycle: **encryption → subject discovery → export → erasure →
-retention**, all built to preserve the append-only event log (no row is ever
-deleted or mutated).
+This guide covers encryption, subject discovery, export, erasure and retention.
+Ordinary writes append events. Revoking a key leaves the encrypted payload in
+the log. In-place re-encryption deliberately rewrites stored rows, and erasure
+can delete derived records. [Coordinate readers and writers](/docs/advanced/architecture-review)
+before rewriting history. Applications decide which records and external copies
+fall within a request.
 
 > This is the task-oriented guide to the data-subject rights (Articles 15, 17, 20)
 > and retention. For the field-level encryption reference (providers, configuration,
@@ -47,8 +49,8 @@ cfg := mink.NewFieldEncryptionConfig(
 store := mink.New(adapter, mink.WithFieldEncryption(cfg))
 ```
 
-Encryption metadata lives in `Metadata.Custom` (no DB schema changes). It is
-zero-overhead when unconfigured.
+Encryption metadata lives in `Metadata.Custom`. With encryption disabled the
+store skips provider calls and still sanitizes reserved metadata.
 
 > **Security note — the envelope is library-owned.** `Append` / `SaveAggregate` (and the
 > outbox wrapper) strip the four envelope keys (`$encrypted_fields`, `$encryption_key_id`,
@@ -328,13 +330,29 @@ mgr := mink.NewRetentionManager(store, []mink.RetentionPolicy{
             return analytics.Pseudonymize(ctx, e, anonymizer) // you own the read-side write
         }},
 })
-report, _ := mgr.DryRun(ctx) // preview: report.KeysToRevoke, report.SharedKeysSkipped, report.UnencryptedMatches
-report, _ = mgr.Apply(ctx)   // report.Matched, report.Acted, report.Skipped, report.KeysRevoked, report.Errors
+preview, err := mgr.DryRun(ctx)
+if err != nil {
+    return err
+}
+if preview.Failed() {
+    return errors.New("retention preview needs review")
+}
+// Review preview.KeysToRevoke, SharedKeysSkipped and UnencryptedMatches
+// against application policy before running the separate write operation.
+report, err := mgr.Apply(ctx)
+if err != nil {
+    return err
+}
+if report.Failed() {
+    return errors.New("retention incomplete")
+}
 ```
 
 Actions preserve the append-only log: `ActionShred` revokes keys; `ActionRedactFields`
 and `ActionAnonymize` **cannot** mutate event rows, so they delegate to the policy's
-`Apply` hook (applied to read models / external stores).
+`Apply` hook. The hook receives the matched stored event. The application
+must choose the destination, apply the requested field changes and handle
+a retry safely. A dry run and a later apply are separate scans.
 
 **Shred guard (on by default).** `ActionShred` revokes a *master* key, which erases every
 event encrypted under it — not only the events the policy matched. Before any irreversible
@@ -437,13 +455,13 @@ guessing the input, so call `Validate()` at startup — `NewAnonymizer` itself n
   `store.ReEncryptStreamInPlace(ctx, streamID) (reEncrypted int, keyIDs []string, err error)`.
   It seals each not-yet-encrypted event's configured fields under the current key and
   **rewrites the same rows**, preserving id/type/stream/version/global-position/timestamp
-  — only the at-rest encoding changes, so history is not rewritten (the same category of
-  consumer-owned mutation as retention `RedactFields`). Use it when your aggregates read
+  while changing the at-rest representation. On PostgreSQL, this changes the row version
+  that the feed filter observes. Use it when your aggregates read
   **fixed** stream ids (`ReEncryptStream`'s copy-to-new-stream doesn't fit those). It is:
   - **idempotent / resumable** — already-encrypted events are skipped, so a re-run or a
     resume after a mid-stream failure is safe;
   - **opt-in** — requires an adapter implementing `adapters.EventRewriteAdapter` (postgres
-    + memory ship it), else `ErrRewriteNotSupported`; a no-op with zero overhead when no
+    + memory ship it), else `ErrRewriteNotSupported`. It skips rewriting when no
     encryption is configured;
   - the historical counterpart to crypto-shredding: once backfilled, revoking a subject's
     key shreds their previously-plaintext events too.

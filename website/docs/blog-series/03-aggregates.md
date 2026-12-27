@@ -159,9 +159,11 @@ Key points:
 
 The `ApplyEvent` method rebuilds state from a single event. It's called:
 - During loading (replay)
-- Immediately after recording a new event
+- By our `record` helper before queuing a new event
 
 ```go
+package cart
+
 // ApplyEvent updates state based on a single event
 func (c *Cart) ApplyEvent(event interface{}) error {
     switch e := event.(type) {
@@ -188,7 +190,6 @@ func (c *Cart) ApplyEvent(event interface{}) error {
         c.OrderID = e.OrderID
     }
 
-    c.IncrementVersion()
     return nil
 }
 ```
@@ -197,7 +198,7 @@ func (c *Cart) ApplyEvent(event interface{}) error {
 **Critical rule**: `ApplyEvent` must be:
 - **Deterministic**: Same event always produces same state change
 - **Side-effect free**: No I/O, no external calls
-- **Idempotent**: Can be called multiple times safely
+- **Applied once per event during replay**. Repeating an `ItemAdded` event would double its quantity.
 :::
 
 ### Step 4: Implement Business Methods
@@ -205,6 +206,8 @@ func (c *Cart) ApplyEvent(event interface{}) error {
 Now the interesting part--business operations that produce events:
 
 ```go
+package cart
+
 import (
     "errors"
     "fmt"
@@ -218,20 +221,26 @@ var (
     ErrItemNotFound      = errors.New("item not found in cart")
 )
 
+func (c *Cart) record(event any) error {
+    if err := c.ApplyEvent(event); err != nil {
+        return err
+    }
+    c.Apply(event)
+    return nil
+}
+
 // Create initializes a new cart
 func (c *Cart) Create(customerID string) error {
     // Invariant: Can only create once
-    if c.Version() > 0 {
+    if c.Version() > 0 || len(c.UncommittedEvents()) > 0 {
         return ErrCartAlreadyExists
     }
 
     // Record the event
-    c.Apply(CartCreated{
+    return c.record(CartCreated{
         CartID:     c.AggregateID(),
         CustomerID: customerID,
     })
-
-    return nil
 }
 
 // AddItem adds an item to the cart
@@ -250,14 +259,12 @@ func (c *Cart) AddItem(sku, name string, quantity int, price float64) error {
     }
 
     // Record the event
-    c.Apply(ItemAdded{
+    return c.record(ItemAdded{
         SKU:      sku,
         Name:     name,
         Quantity: quantity,
         Price:    price,
     })
-
-    return nil
 }
 
 // RemoveItem removes an item from the cart
@@ -271,9 +278,7 @@ func (c *Cart) RemoveItem(sku string) error {
         return ErrItemNotFound
     }
 
-    c.Apply(ItemRemoved{SKU: sku})
-
-    return nil
+    return c.record(ItemRemoved{SKU: sku})
 }
 
 // Checkout converts the cart to an order
@@ -287,12 +292,10 @@ func (c *Cart) Checkout(orderID string) error {
         return ErrCartEmpty
     }
 
-    c.Apply(CartCheckedOut{
+    return c.record(CartCheckedOut{
         OrderID:    orderID,
         CheckedOut: time.Now(),
     })
-
-    return nil
 }
 
 // Total calculates the cart total
@@ -311,9 +314,7 @@ Notice the pattern in each method:
 3. **Apply event** -- Record what happened
 4. **Return** -- Success or error
 
-The `Apply()` method (from `AggregateBase`) does two things:
-- Adds the event to uncommitted events
-- Calls `ApplyEvent()` to update state immediately
+`AggregateBase.Apply` only queues an event. Our `record` helper also updates the cart so the next business method sees the change.
 
 ---
 
@@ -323,9 +324,10 @@ The `Apply()` method (from `AggregateBase`) does two things:
 
 ```go
 ctx := context.Background()
+store.RegisterEvents(CartCreated{}, ItemAdded{}, ItemRemoved{}, CartCheckedOut{})
 
 // Create a new cart
-cart := cart.NewCart("cart-001")
+cart := NewCart("cart-001")
 if err := cart.Create("customer-123"); err != nil {
     log.Fatal(err)
 }
@@ -334,20 +336,21 @@ if err := cart.Create("customer-123"); err != nil {
 cart.AddItem("LAPTOP-01", "MacBook Pro", 1, 2499.00)
 cart.AddItem("MOUSE-01", "Magic Mouse", 2, 99.00)
 
-// Save to the store
+// Save clears the pending events on success
+pending := len(cart.UncommittedEvents())
 if err := store.SaveAggregate(ctx, cart); err != nil {
     log.Fatal(err)
 }
 
 fmt.Printf("Cart saved with %d events, version %d\n",
-    len(cart.UncommittedEvents()), cart.Version())
+    pending, cart.Version())
 ```
 
 ### Loading and Modifying
 
 ```go
 // Create an empty cart with the same ID
-cart := cart.NewCart("cart-001")
+cart := NewCart("cart-001")
 
 // Load replays all events to rebuild state
 if err := store.LoadAggregate(ctx, cart); err != nil {
@@ -371,41 +374,7 @@ if err := store.SaveAggregate(ctx, cart); err != nil {
 
 ## The Apply Pattern
 
-A key pattern in event-sourced aggregates is the separation between:
-
-1. **Business methods** -- Validate, enforce invariants, call `Apply()`
-2. **ApplyEvent** -- Update state based on events
-
-```
-┌────────────────────────────────────────────────────────┐
-│                   Business Method                       │
-│  1. Validate input                                      │
-│  2. Check invariants                                    │
-│  3. Call Apply(event) ──────────────┐                  │
-│  4. Return success/error            │                  │
-└─────────────────────────────────────│──────────────────┘
-                                      │
-                                      ▼
-┌────────────────────────────────────────────────────────┐
-│                     Apply()                             │
-│  1. Add event to uncommittedEvents                      │
-│  2. Call ApplyEvent(event) ─────────┐                  │
-└─────────────────────────────────────│──────────────────┘
-                                      │
-                                      ▼
-┌────────────────────────────────────────────────────────┐
-│                   ApplyEvent()                          │
-│  1. Switch on event type                                │
-│  2. Update internal state                               │
-│  3. Increment version                                   │
-└────────────────────────────────────────────────────────┘
-```
-
-Why this separation?
-
-- `ApplyEvent` is also called during **loading** to replay history
-- Business methods are only called for **new** operations
-- Invariants are checked in business methods, not `ApplyEvent`
+Business methods validate new operations and call `record`. Replay calls `ApplyEvent` directly so historical events only change state and never enter the pending list. The store sets the version on `AggregateBase` after a successful load or save. Keep that version unchanged while recording new events so the store can detect concurrent changes.
 
 ---
 
@@ -414,7 +383,7 @@ Why this separation?
 When you save an aggregate, go-mink uses the version for optimistic concurrency:
 
 ```go
-cart := cart.NewCart("cart-001")
+cart := NewCart("cart-001")
 store.LoadAggregate(ctx, cart)  // Version is now 3
 
 cart.AddItem("GADGET-01", "Widget", 1, 50.00)
@@ -424,7 +393,7 @@ cart.AddItem("GADGET-01", "Widget", 1, 50.00)
 err := store.SaveAggregate(ctx, cart)
 if errors.Is(err, mink.ErrConcurrencyConflict) {
     // Reload and retry
-    cart = cart.NewCart("cart-001")
+    cart = NewCart("cart-001")
     store.LoadAggregate(ctx, cart)
     // Try the operation again
 }
@@ -473,24 +442,22 @@ func TestCart_CannotCheckoutEmpty(t *testing.T) {
 go-mink provides helpers for behavior-driven testing:
 
 ```go
+import "go-mink.dev/testing/bdd"
+
 func TestCart_Checkout(t *testing.T) {
-    mink.Given(t, NewCart("cart-1"),
+    c := NewCart("cart-1")
+    bdd.Given(t, c,
         CartCreated{CartID: "cart-1", CustomerID: "cust-1"},
-        ItemAdded{SKU: "SKU-1", Name: "Widget", Quantity: 1, Price: 10.00},
-    ).
-    When(func(c *Cart) error {
+    ).When(func() error {
         return c.Checkout("order-1")
-    }).
-    Then(
-        CartCheckedOut{OrderID: "order-1"},
-    )
+    }).ThenError(ErrCartEmpty)
 }
 ```
 
 This reads naturally:
 - **Given** this history of events...
 - **When** we perform this action...
-- **Then** expect these events to be produced
+- **Then** expect the empty cart to reject checkout
 
 ---
 
@@ -512,7 +479,7 @@ In **Part 4**, we'll dive deeper into the **Event Store**, exploring advanced fe
 
 :::tip
 1. **Aggregates encapsulate logic**: State + behavior + invariants
-2. **Business methods produce events**: Validate, then Apply()
+2. **Business methods produce events**: Validate, then call `record`
 3. **ApplyEvent rebuilds state**: Pure, deterministic, no I/O
 4. **Version enables concurrency**: Optimistic locking built-in
 5. **Test business logic directly**: Aggregates are pure and testable

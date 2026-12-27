@@ -837,7 +837,7 @@ func (e *ProjectionEngine) GetAllStatuses() []*ProjectionStatus {
 }
 
 // ProcessInlineProjections processes all inline projections for the given events.
-// This is called by the event store after appending events.
+// The application invokes it explicitly. An error cannot undo a prior append.
 func (e *ProjectionEngine) ProcessInlineProjections(ctx context.Context, events []StoredEvent) error {
 	e.inlineMu.RLock()
 	projections := make([]InlineProjection, len(e.inlineProjections))

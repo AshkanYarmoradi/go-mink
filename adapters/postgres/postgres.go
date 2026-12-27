@@ -159,6 +159,7 @@ func WithConnectionMaxIdleTime(d time.Duration) Option {
 }
 
 // WithHealthCheck enables periodic connection pool health checking.
+// Apply this option once and supply a strictly positive interval.
 // The health check runs at the specified interval and validates connections.
 func WithHealthCheck(interval time.Duration) Option {
 	return func(a *PostgresAdapter) {
@@ -184,7 +185,8 @@ func NewAdapter(connStr string, opts ...Option) (*PostgresAdapter, error) {
 	return adapter, nil
 }
 
-// NewAdapterWithDB creates a new adapter with an existing database connection.
+// NewAdapterWithDB creates a new adapter using the supplied connection pool.
+// Closing the adapter also closes db.
 // Returns an error if the schema name is invalid.
 func NewAdapterWithDB(db *sql.DB, opts ...Option) (*PostgresAdapter, error) {
 	if db == nil {

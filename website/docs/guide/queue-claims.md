@@ -55,6 +55,9 @@ One statement selects candidates, locks only queue rows with
 models in selection order. The order must end in the repository key to
 break ties. Locked candidates are skipped, so a worker can receive a
 later job or an empty result without an error. The limit must be positive.
+Treat this as a work queue, never as proof that no eligible rows exist.
+PostgreSQL still acquires table-level locks, so set a deadline even with
+`SKIP LOCKED`. [PostgreSQL locking clauses](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE)
 
 Use a consistent application clock across workers. Supply a fresh `Now`
 for each operation. The adapter truncates it to microseconds and accepts

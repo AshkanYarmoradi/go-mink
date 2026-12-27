@@ -9,7 +9,7 @@ go-mink is an Event Sourcing and CQRS library for Go. Think of it as "MartenDB f
 ### Event Sourcing
 - Store all changes as immutable events, not current state
 - Rebuild state by replaying events
-- Events are facts that happened - never delete or modify them
+- Ordinary writes append events. Isolate explicitly authorized maintenance rewrites and verify replay afterward.
 
 ### CQRS
 - Separate write model (aggregates) from read model (projections)
@@ -54,7 +54,7 @@ type Aggregate interface {
 
 ### Projection (read models implement)
 ```go
-type Projection interface {
+type InlineProjection interface {
     Name() string
     HandledEvents() []string
     Apply(ctx context.Context, event StoredEvent) error
@@ -63,9 +63,10 @@ type Projection interface {
 
 ## Development Priorities
 
-### Current Version: v1.0.0 (Stable)
-
-All core features are complete: Event Store, Command Bus, Projection Engine, Saga Manager, Outbox Pattern, Event Versioning & Upcasting, Field-Level Encryption, GDPR Compliance, Observability, Testing Utilities, CLI Tool.
+Use the [implementation review](../website/docs/advanced/architecture-review.md)
+and [roadmap](../website/docs/roadmap.md). Verify the target commit and code
+before treating a design proposal as implemented behavior. Inline and live
+projections require explicit invocation.
 
 ## Coding Standards
 
@@ -124,68 +125,25 @@ bdd.Given(t, aggregate, previousEvents...).
 
 ## Package Structure
 
-```
-mink/
-├── *.go                 # Core types (root mink package), including:
-│                        #   store.go, bus.go, projection_engine.go,
-│                        #   saga_manager.go, outbox_processor.go,
-│                        #   export.go (DataExporter), export_errors.go,
-│                        #   encryption.go, versioning.go, errors.go
-├── adapters/
-│   ├── adapter.go       # All adapter interfaces and shared types
-│   ├── postgres/        # PostgreSQL adapter (production)
-│   └── memory/          # In-memory adapter (testing)
-├── encryption/          # Provider interface, types, errors
-│   ├── local/           # AES-256-GCM provider (testing/development)
-│   ├── kms/             # AWS KMS provider (production)
-│   └── vault/           # HashiCorp Vault Transit provider (production)
-├── outbox/
-│   ├── webhook/         # Webhook publisher
-│   ├── kafka/           # Kafka publisher
-│   └── sns/             # SNS publisher
-├── middleware/
-│   ├── metrics/         # Prometheus metrics
-│   └── tracing/         # OpenTelemetry tracing
-├── serializer/
-│   ├── msgpack/         # MessagePack serializer
-│   └── protobuf/        # Protocol Buffers serializer
-├── testing/
-│   ├── bdd/             # BDD test fixtures (Given-When-Then)
-│   ├── assertions/      # Event assertions
-│   ├── projections/     # Projection testing
-│   ├── sagas/           # Saga testing
-│   └── containers/      # PostgreSQL test containers
-├── cli/commands/        # CLI tool
-└── examples/            # Example projects
-```
+Use the [package map](../website/docs/getting-started/architecture.md).
+Keep driver behavior and administration in the relevant adapter. Define
+small optional interfaces around callers' needs.
 
 ## PostgreSQL Schema
 
-Events table uses JSONB for flexible event data:
-```sql
-CREATE TABLE mink_events (
-    id UUID PRIMARY KEY,
-    stream_id VARCHAR(255) NOT NULL,
-    version BIGINT NOT NULL,
-    type VARCHAR(255) NOT NULL,
-    data JSONB NOT NULL,
-    metadata JSONB DEFAULT '{}',
-    global_position BIGSERIAL,
-    timestamp TIMESTAMPTZ DEFAULT NOW(),
-    UNIQUE(stream_id, version)
-);
-```
+Check `eventStoreSchemaStatements` in `adapters/postgres/postgres.go`.
+Compare runtime initialization and schema generation in tests.
 
 ## Common Tasks
 
 ### Adding a new adapter
-1. Create package in `adapters/mydb/`
-2. Implement `EventStoreAdapter` interface
-3. Add `_test.go` with integration tests
-4. Document in `docs/adapters.md`
+
+Start with `adapters.EventStoreAdapter` and `testing/adaptertest.AssertEventStore`.
+Follow the [implementation guide](../website/docs/guide/implementing-an-adapter.md).
+Test optional support separately on the real backend.
 
 ### Adding a new feature
-1. Check roadmap in `docs/roadmap.md` for phase alignment
+1. Check roadmap in `website/docs/roadmap.md` for phase alignment
 2. Write tests first (TDD approach)
 3. Implement feature
 4. Add documentation
@@ -208,13 +166,8 @@ CREATE TABLE mink_events (
 
 ## Reference Documentation
 
-See `/docs` folder for detailed documentation:
-- `introduction.md` - Project goals
-- `architecture.md` - System design
-- `event-store.md` - Event storage
-- `advanced-patterns.md` - Commands, Sagas
-- `testing.md` - Test utilities
-- `roadmap.md` - Development phases
+See [the documentation tree](../website/docs/) and
+[testing guide](../website/docs/guide/testing.md).
 
 ## For Full Developer Instructions
 

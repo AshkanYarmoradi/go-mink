@@ -6,10 +6,9 @@ We take the security of **go-mink** seriously. Thank you for helping keep the pr
 
 go-mink follows [Semantic Versioning](https://semver.org/). Security fixes are applied to the latest stable release line.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.0.x   | :white_check_mark: |
-| < 1.0.0 (pre-release / RC) | :x: |
+The latest stable line is [published on GitHub](https://github.com/AshkanYarmoradi/go-mink/releases/latest).
+Use `go list -m go-mink.dev` in the affected application to identify the installed
+module version. The library's default build label may differ from its module tag.
 
 Because go-mink is a library, the most effective way to receive security fixes is to stay on the latest tagged release (`go get go-mink.dev@latest`).
 

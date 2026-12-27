@@ -1,7 +1,8 @@
 # subject-discovery Specification
 
 ## Purpose
-TBD - created by archiving change gdpr-erasure-and-retention. Update Purpose after archive.
+Locate a subject's event footprint and distinguish complete evidence from partial or ambiguous matches.
+
 ## Requirements
 ### Requirement: Subject tagging at append time
 go-mink SHALL provide an optional way to tag events with the data subject(s) they concern, so a subject's footprint is discoverable later without a full-store scan. A `WithSubjectTagger(func(eventType string, data any, md Metadata) []string)` option SHALL derive zero or more subject ids per appended event and record them in `Metadata.Custom` (no DB-schema change, consistent with how crypto metadata is stored). When no tagger is configured there SHALL be zero overhead and no subject metadata is written.

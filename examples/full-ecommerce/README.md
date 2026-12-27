@@ -20,7 +20,7 @@ This comprehensive example demonstrates all major go-mink features working toget
 - **Validation Middleware**: Validates command data before execution
 - **Correlation ID Middleware**: Propagates correlation IDs for distributed tracing
 - **Causation ID Middleware**: Tracks command causation chains
-- **Idempotency Middleware**: Ensures exactly-once command processing
+- **Idempotency Middleware**: Reuses recorded outcomes for repeated keys within the configured lifetime
 
 ### 4. Projections (Read Models)
 - **OrderSummaryProjection**: Builds queryable read model from events

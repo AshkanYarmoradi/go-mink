@@ -1,7 +1,8 @@
 # subject-key-resolver-alias Specification
 
 ## Purpose
-TBD - created by archiving change subject-scoped-field-keys. Update Purpose after archive.
+Make subject-aware key selection explicit when configuring field protection.
+
 ## Requirements
 ### Requirement: WithSubjectKeyResolver option
 `FieldEncryptionConfig` SHALL accept a `WithSubjectKeyResolver(func(subjectID string) string) EncryptionOption` (options-pattern, consistent with the existing `WithX(...)` style) that configures the same resolver as `WithTenantKeyResolver`. It exists for legibility where keys are per data-subject rather than per tenant; it MUST NOT introduce a second, separately-tracked resolver.

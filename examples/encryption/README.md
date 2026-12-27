@@ -2,7 +2,9 @@
 
 > Encrypt PII at rest, decrypt transparently on load, and crypto-shred per tenant for GDPR erasure.
 
-Event stores keep every change forever, so any PII written today lives in your history indefinitely — that is a compliance liability unless it is protected. go-mink encrypts individual event fields (email, phone) with envelope encryption while leaving other fields (name, country) as plaintext so they stay queryable. Because each tenant has its own key, revoking a key makes that tenant's *encrypted fields* unrecoverable — satisfying the GDPR "right to erasure" for those fields without rewriting immutable events.
+This example encrypts email and phone with a key per tenant. Name and country
+remain readable. Revocation affects all subjects sharing a key. Check plaintext,
+derived views, other copies of keys and provider recovery windows separately.
 
 > **Development provider.** This example uses `encryption/local`, an in-memory AES-256-GCM provider meant for development and tests: keys are generated at startup, live in process memory, and are gone when the process exits — no HSM, no key-usage audit trail, no rotation, no durable revocation record. Production deployments inject [`encryption/kms`](https://pkg.go.dev/go-mink.dev/encryption/kms) (AWS KMS) or [`encryption/vault`](https://pkg.go.dev/go-mink.dev/encryption/vault) (Vault Transit); the rest of the configuration is unchanged because every provider implements `encryption.Provider`.
 
@@ -10,7 +12,7 @@ Event stores keep every change forever, so any PII written today lives in your h
 - **Field-level encryption** — `WithEncryptedFields("CustomerCreated", "email", "phone")` encrypts only the named fields; `name` and `country` remain plaintext and queryable.
 - **Transparent decryption** — `LoadAggregate` / `Load` decrypt automatically, so domain code never sees ciphertext.
 - **Per-tenant keys** — `WithTenantKeyResolver` maps each event's `Metadata.TenantID` to a key ID, isolating tenants cryptographically.
-- **Crypto-shredding** — `provider.RevokeKey("tenant-B")` makes that tenant's *encrypted* fields unrecoverable (GDPR right to erasure), while other tenants stay readable.
+- **Key revocation** — after `provider.RevokeKey("tenant-B")` the local provider can no longer decrypt tenant B's protected fields. Tenant A remains readable.
 - **What shredding does not cover** — after revocation the demo prints `name` and `country` in the clear: fields outside `WithEncryptedFields` are never erased by key revocation.
 - **Graceful degradation** — `WithDecryptionErrorHandler` catches `encryption.ErrKeyRevoked` and returns the still-encrypted payload instead of failing the load.
 

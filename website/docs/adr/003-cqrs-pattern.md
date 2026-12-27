@@ -43,8 +43,8 @@ We will implement **CQRS** with clear separation between command and query sides
 **Characteristics**:
 - Optimized for consistency
 - Domain logic in aggregates
-- Commands validated before execution
-- Events stored atomically
+- Validation runs when installed as middleware
+- Atomicity applies to one adapter append, separate from read-model updates
 
 ### Query Side (Read Model)
 
@@ -69,44 +69,26 @@ We will implement **CQRS** with clear separation between command and query sides
 
 ### Implementation
 
+The application registers a command handler that invokes domain methods,
+calls `store.SaveAggregate(ctx, order)` and returns
+`mink.NewSuccessResult(order.AggregateID(), order.Version())` after a successful
+save. `SaveAggregate` returns an error. Application code chooses how to
+translate that error for callers.
+
+A projection reads stored events and updates a view. For example, a query
+side that receives a `mink.ReadModelRepository[OrderSummary]` can filter
+without constructing an aggregate.
+
 ```go
-// Command Side
-type CreateOrderCommand struct {
-    CustomerID string
-    Items      []OrderItem
-}
-
-func (h *OrderHandler) Handle(ctx context.Context, cmd CreateOrderCommand) (CommandResult, error) {
-    order := NewOrder(uuid.New().String())
-    if err := order.Create(cmd.CustomerID, cmd.Items); err != nil {
-        return CommandResult{}, err
-    }
-    return h.store.SaveAggregate(ctx, order)
-}
-
-// Query Side
-type OrderSummaryView struct {
-    OrderID     string
-    CustomerID  string
-    TotalAmount float64
-    Status      string
-}
-
-func (p *OrderSummaryProjection) Apply(ctx context.Context, event StoredEvent) error {
-    switch event.Type {
-    case "OrderCreated":
-        // Create read model
-    case "OrderShipped":
-        // Update read model
-    }
-    return nil
-}
-
-// Query
-orders, _ := orderRepo.Query(ctx, NewQuery().
-    Where("CustomerID", Eq, customerId).
-    Where("Status", Eq, "Pending"))
+query := mink.NewQuery().
+    Where("CustomerID", mink.FilterOpEq, customerID).
+    Where("Status", mink.FilterOpEq, "Pending").
+    Build()
+orders, err := orderRepo.Find(ctx, query)
 ```
+
+Include the verified tenant and other access controls when the repository
+is shared across principals.
 
 ## Consequences
 
@@ -134,40 +116,26 @@ orders, _ := orderRepo.Query(ctx, NewQuery().
 
 ### 1. Commands Return Results, Not Entities
 
-Commands return a result indicating success/failure, not the updated entity:
-
-```go
-type CommandResult struct {
-    AggregateID string
-    Version     int64
-    Error       error
-}
-```
-
-**Rationale**: Returning entities would bypass the query side and couple commands to specific read models.
+The built-in aggregate handler returns an ID and version on success.
+`CommandResult` also carries `Success`, `Data` and `Error`. Keeping read models
+outside the handler lets consumers choose their own query shape. A returned
+stream version alone cannot demonstrate that a projection has caught up.
 
 ### 2. Queries Use Dedicated Repositories
 
-Queries go through read model repositories, not the event store:
-
-```go
-// Good: Query read model
-orders, _ := orderRepo.Query(ctx, query)
-
-// Avoid: Loading aggregate for queries
-order := NewOrder(id)
-store.LoadAggregate(ctx, order) // Only for commands
-```
+A projection can write multiple views from the same feed. The application
+supplies filters and controls when to rebuild. Historical event queries
+and command-side replay still use the event store directly.
 
 ### 3. Projection Consistency Levels
 
-We support three consistency levels via projection types:
+| Type | Delivery | Limitation |
+| --- | --- | --- |
+| Inline | Explicit synchronous call | No shared transaction with a normal append |
+| Async | Background polling | Read lag and possible replay |
+| Live | Explicit notification | No durable replay |
 
-| Type | Consistency | Use Case |
-|------|-------------|----------|
-| Inline | Strong | Financial transactions |
-| Async | Eventual | Reports, analytics |
-| Live | Real-time | Dashboards, notifications |
+See [ADR-005](projection-types) for the execution boundaries.
 
 ## Alternatives Considered
 

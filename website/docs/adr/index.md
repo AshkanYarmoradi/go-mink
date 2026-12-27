@@ -5,7 +5,7 @@ sidebar_position: 12
 
 # Architecture Decision Records
 
-Documenting significant architectural decisions in go-mink.
+These records explain the problems and alternatives considered when a design was proposed. Status records a decision at the time. For the shipped API and known gaps, check the [package map](/docs/getting-started/architecture), [adapter matrix](/docs/core/adapters) and [implementation review](/docs/advanced/architecture-review).
 
 ---
 

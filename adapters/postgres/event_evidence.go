@@ -9,7 +9,7 @@ import (
 )
 
 // EvidenceQuery selects events visible to one PostgreSQL statement, including
-// the caller's own writes. It bypasses the gapless feed watermark. Never
+// the caller's own writes. It bypasses the feed transaction-age filter. Never
 // advance a subscription checkpoint from these results.
 //
 // Schema is one SQL identifier spelling. Specify event types, literal prefixes

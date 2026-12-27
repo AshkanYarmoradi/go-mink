@@ -9,46 +9,27 @@ sidebar_position: 8
 
 ## Command Bus & CQRS
 
-Complete CQRS pattern implementation with first-class Command support.
+The bus routes a command to one handler by the string returned from
+`CommandType()`. Registering a second handler for the same name replaces the
+first. Keep that method independent of instance fields because generic handlers
+call it on the zero value of their command type.
 
 ### Command Definition
 
+`mink.Command` requires `CommandType() string` and `Validate() error`.
+Install `mink.ValidationMiddleware()` to run validation during dispatch.
+`CommandBase` supplies optional correlation, causation, command ID and metadata fields.
+
 ```go
-// Command represents intent to change state
-type Command interface {
-    CommandType() string
-    Validate() error
-}
-
-// CommandBase provides common functionality (embed in your commands)
-type CommandBase struct {
-    id            string
-    correlationID string
-    causationID   string
-    tenantID      string
-    metadata      map[string]string
-}
-
-// CommandBase methods
-func (c *CommandBase) GetID() string                   { return c.id }
-func (c *CommandBase) SetID(id string)                 { c.id = id }
-func (c *CommandBase) GetCorrelationID() string        { return c.correlationID }
-func (c *CommandBase) SetCorrelationID(id string)      { c.correlationID = id }
-func (c *CommandBase) GetCausationID() string          { return c.causationID }
-func (c *CommandBase) SetCausationID(id string)        { c.causationID = id }
-func (c *CommandBase) GetTenantID() string             { return c.tenantID }
-func (c *CommandBase) SetTenantID(id string)           { c.tenantID = id }
-func (c *CommandBase) GetMetadata() map[string]string  { return c.metadata }
-func (c *CommandBase) SetMetadata(m map[string]string) { c.metadata = m }
-
-// Example command with validation
 type CreateOrder struct {
     mink.CommandBase
     CustomerID string `json:"customerId"`
     Items      []Item `json:"items"`
+    RequestID  string `json:"requestId,omitempty"`
 }
 
-func (c CreateOrder) CommandType() string { return "CreateOrder" }
+func (CreateOrder) CommandType() string { return "CreateOrder" }
+func (CreateOrder) AggregateID() string { return "" } // Request a new ID.
 func (c CreateOrder) Validate() error {
     if c.CustomerID == "" {
         return mink.NewValidationError("CreateOrder", "CustomerID", "required")
@@ -76,86 +57,74 @@ handler := mink.NewGenericHandler[CreateOrder](func(ctx context.Context, cmd Cre
     return mink.NewSuccessResult(order.AggregateID(), order.Version()), nil
 })
 
-// Or use struct-based handler implementing CommandHandler interface
-type CreateOrderHandler struct {
-    store *mink.EventStore
-}
-
-func (h *CreateOrderHandler) CommandType() string { return "CreateOrder" }
-
-func (h *CreateOrderHandler) Handle(ctx context.Context, cmd mink.Command) (mink.CommandResult, error) {
-    c := cmd.(CreateOrder)
-    // ... implementation
-    return mink.NewSuccessResult("order-123", 1), nil
-}
 ```
 
 ### AggregateHandler (Combined Load/Save)
 
+As an alternative, supply an `AggregateHandlerConfig`. An empty
+`AggregateID()` requests a new ID via `NewIDFunc`. A nonempty ID loads the
+existing aggregate before calling `Executor`. A successful executor leads to
+`SaveAggregate`. Both examples assume the application's `NewOrder` and `Item` types.
+
 ```go
-// AggregateHandler automatically loads/saves aggregates
-handler := mink.NewAggregateHandler[CreateOrder, *Order](
-    store,
-    func(cmd CreateOrder) string {
-        return cmd.OrderID // Aggregate ID from command
-    },
-    func() *Order {
-        return NewOrder("") // Aggregate factory
-    },
-    func(ctx context.Context, agg *Order, cmd CreateOrder) error {
+handler := mink.NewAggregateHandler(mink.AggregateHandlerConfig[CreateOrder, *Order]{
+    Store: store,
+    Factory: NewOrder,
+    NewIDFunc: uuid.NewString,
+    Executor: func(ctx context.Context, agg *Order, cmd CreateOrder) error {
         return agg.Create(cmd.CustomerID, cmd.Items)
     },
-)
+})
 ```
 
 ### Command Bus
 
+Check both return values. An aggregate handler can report a failed result
+with a nil Go error. A duplicate in progress also follows that path.
+
 ```go
-// Create command bus
-bus := mink.NewCommandBus()
-
-// Register handlers
-bus.Register(handler)                                    // Struct handler
-bus.RegisterFunc("CreateOrder", handleFunc)             // Function handler
-
-// Dispatch command
+bus := mink.NewCommandBus(mink.WithMiddleware(mink.ValidationMiddleware()))
+bus.Register(handler)
 result, err := bus.Dispatch(ctx, CreateOrder{
     CustomerID: "cust-123",
     Items:      []Item{{SKU: "WIDGET-01", Qty: 2}},
 })
-
-// CommandResult contains execution results
-type CommandResult struct {
-    AggregateID string          // ID of affected aggregate
-    Version     int64           // New version after command
-    Events      []interface{}   // Events produced
-    Data        interface{}     // Optional return data
+if err != nil {
+    return err
 }
-
-// Helper constructor
-result := mink.NewSuccessResult("order-123", 1)
+if !result.IsSuccess() {
+    if result.Error != nil {
+        return result.Error
+    }
+    return errors.New("order command failed")
+}
 ```
 
 ### Command Middleware Pipeline
 
+Install middleware at setup time. The first wrapper runs outermost. Reject
+unauthenticated requests in the application and set a verified tenant on
+the context with `mink.WithTenantID` before dispatch. The tenant middleware
+below rejects a missing tenant. An extractor that reads from the command
+should only be used with trusted input.
+
 ```go
 bus := mink.NewCommandBus()
-
-// Add middleware (executed in order)
-bus.Use(mink.ValidationMiddleware())      // Validate commands
-bus.Use(mink.RecoveryMiddleware())        // Panic recovery
-bus.Use(mink.LoggingMiddleware(logger))   // Log commands
-bus.Use(mink.MetricsMiddleware(metrics))  // Record metrics
-bus.Use(mink.TimeoutMiddleware(5*time.Second))  // Timeout
-bus.Use(mink.RetryMiddleware(3, time.Second))   // Retry on failure
-bus.Use(mink.CorrelationIDMiddleware(nil))      // Auto-generate correlation ID
-bus.Use(mink.CausationIDMiddleware())           // Track causation chain
-// Multi-tenancy: the tenant must already be on the context, put there by your auth
-// layer via mink.WithTenantID AFTER verifying the principal — never copied from a client
-// header. required=true rejects the command when no tenant is known. (The extractor
-// argument reads a tenant from the command itself; use it only for trusted callers.)
-bus.Use(mink.TenantMiddleware(nil, true))
+bus.Use(
+    mink.RecoveryMiddleware(),
+    mink.TenantMiddleware(nil, true),
+    mink.ValidationMiddleware(),
+    mink.CorrelationIDMiddleware(nil),
+    mink.CausationIDMiddleware(),
+    mink.NewLoggingMiddleware(logger).Middleware(),
+    mink.MetricsMiddleware(metrics),
+    mink.TimeoutMiddleware(5*time.Second),
+)
 ```
+
+Only install `mink.RetryMiddleware(config)` around operations that are
+safe to repeat. Use `RetryConfig.ShouldRetry` to classify failures. A timeout
+signals cancellation through the context. The handler must observe it.
 
 ### Built-in Middleware Reference
 
@@ -163,14 +132,14 @@ bus.Use(mink.TenantMiddleware(nil, true))
 |-----------|-------------|
 | `ValidationMiddleware()` | Calls `cmd.Validate()` before handling |
 | `RecoveryMiddleware()` / `RecoveryMiddlewareWithOptions(opts...)` | Catches panics and returns `PanicError`; `Value` holds only a `PanicValueSummary` (the panic value's type, plus its message for a Go runtime error) and `CommandData` holds only the command type and aggregate id — `RecoveryMiddlewareWithOptions(mink.WithPanicValueCapture())` / `(mink.WithPanicCommandCapture())` opt into the raw value / full command JSON |
-| `LoggingMiddleware(logger)` | Logs command start/end with timing |
+| `NewLoggingMiddleware(logger).Middleware()` | Logs command start/end with timing |
 | `MetricsMiddleware(metrics)` | Records command count, duration, errors |
 | `TimeoutMiddleware(duration)` | Adds context timeout |
-| `RetryMiddleware(attempts, delay)` | Retries on transient failures |
+| `RetryMiddleware(config)` | Retries failures using the configured attempt limit, backoff and optional predicate |
 | `CorrelationIDMiddleware(generator)` | Sets/generates correlation ID (a random v4 UUID when `generator` is nil) |
 | `CausationIDMiddleware()` | Tracks event causation chain |
 | `TenantMiddleware(extractor, required)` | Uses the tenant already on the context (set server-side by your auth layer via `WithTenantID`); otherwise reads it from the command via `extractor`; fails validation when `required` and none is found |
-| `IdempotencyMiddleware(config)` | Prevents duplicate processing (keys scoped per tenant by default) |
+| `IdempotencyMiddleware(config)` | Reserves keys and replays stored results within the configured scope and lifetime |
 
 :::note Security note
 `RecoveryMiddleware()` keeps its `func() Middleware` signature; the options below are taken
@@ -196,23 +165,15 @@ being called, so the middleware returns a `PanicError` instead of unwinding a se
 
 ## Idempotency
 
-Prevent duplicate command processing - essential for reliability.
+The middleware reserves a key before dispatch and caches selected outcomes.
+The reservation and the handler's side effects are separate operations.
 
 ### Idempotency Store Interface
 
-```go
-// IdempotencyStore tracks processed commands
-type IdempotencyStore interface {
-    // Store records a command execution result
-    Store(ctx context.Context, key string, response []byte, expiration time.Duration) error
-
-    // Get retrieves a previously stored result
-    Get(ctx context.Context, key string) ([]byte, error)
-
-    // Close releases resources
-    Close() error
-}
-```
+`mink.IdempotencyStore` aliases [`adapters.IdempotencyStore`](https://pkg.go.dev/go-mink.dev/adapters#IdempotencyStore).
+Implement `Exists`, `Get`, `Store`, `StoreIfAbsent`, `Delete` and `Cleanup`.
+A missing `Get` returns `nil, nil`. Implement the optional
+`IdempotencyReservationStore` for ownership checks at finalization.
 
 ### In-Memory Store (Testing)
 
@@ -231,11 +192,8 @@ bus.Use(mink.IdempotencyMiddleware(mink.DefaultIdempotencyConfig(store)))
 ```go
 import "go-mink.dev/adapters/postgres"
 
-store, err := postgres.NewIdempotencyStore(connStr)
-if err != nil {
-    log.Fatal(err)
-}
-defer store.Close()
+// db is an application-owned *sql.DB.
+store := postgres.NewIdempotencyStore(db)
 
 // Initialize schema (run once)
 if err := store.Initialize(ctx); err != nil {
@@ -249,24 +207,13 @@ bus.Use(mink.IdempotencyMiddleware(mink.DefaultIdempotencyConfig(store)))
 ### Idempotency Key Generation
 
 ```go
-// Commands can implement IdempotentCommand for custom keys
-type IdempotentCommand interface {
-    Command
-    IdempotencyKey() string
-}
-
-// Example with explicit idempotency key
-type CreateOrder struct {
-    mink.CommandBase
-    ClientRequestID string `json:"clientRequestId"` // Client-provided
-    CustomerID      string `json:"customerId"`
-}
-
+// RequestID must come from a trusted source. Namespace explicit keys by
+// operation because the middleware uses them verbatim within a scope.
 func (c CreateOrder) IdempotencyKey() string {
-    if c.ClientRequestID != "" {
-        return c.ClientRequestID
+    if c.RequestID != "" {
+        return c.CommandType() + ":" + c.RequestID
     }
-    return "" // Fall back to auto-generation
+    return "" // Fall back to the content hash.
 }
 
 // Auto-generated keys use SHA256 hash of command content
@@ -279,47 +226,25 @@ func (c CreateOrder) IdempotencyKey() string {
 ### Idempotency Configuration
 
 ```go
-// IdempotencyConfig controls middleware behavior
-type IdempotencyConfig struct {
-    Store          IdempotencyStore     // Required: storage backend
-    TTL            time.Duration        // Optional: result expiration (default: 24h)
-    ReservationTTL time.Duration        // Optional: in-flight reservation lease, bounds how long a duplicate is blocked (default: 5m)
-    KeyGenerator   func(Command) string // Optional: custom key generator (default: GetIdempotencyKey)
-    Scope          func(ctx context.Context, cmd Command) string // Optional: principal scope, stored as "<scope>|<key>" (default: DefaultIdempotencyScope = tenant from context)
-    StoreErrors    bool                 // Optional: replay stored failures instead of retrying (default: false)
-    FailClosed     bool                 // Optional: fail the command if the store is down (default: false)
-    SkipCommands   []string             // Optional: command types that bypass the idempotency check
-}
-
-// Use default configuration
-config := mink.DefaultIdempotencyConfig(store)
-bus.Use(mink.IdempotencyMiddleware(config))
-
-// Or customize
-config := mink.IdempotencyConfig{
-    Store: store,
-    TTL:   1 * time.Hour,
-    KeyGenerator: func(cmd mink.Command) string {
-        // Custom key generation
-        return fmt.Sprintf("%s:%s", cmd.CommandType(), extractKey(cmd))
-    },
-}
-bus.Use(mink.IdempotencyMiddleware(config))
+cfg := mink.DefaultIdempotencyConfig(store)
+cfg.TTL = time.Hour
+cfg.ReservationTTL = 5 * time.Minute
+bus.Use(mink.IdempotencyMiddleware(cfg))
 ```
 
 #### Fail-closed on store outage
 
-By default the middleware is **fail-open**: if the idempotency store is
-unavailable, the command still runs (favoring availability over the
-exactly-once guarantee). For commands where a duplicate is worse than a
-rejection (payments, transfers), set `FailClosed: true` so a store outage
-fails the command instead of allowing a possible duplicate:
+The default is **fail-open**. A failed initial lookup or reservation lets
+the handler run without deduplication. Use `FailClosed` to reject these
+errors before dispatch. A missing key still passes through. If finalization
+fails after dispatch, the middleware returns the handler outcome. Retrying
+can repeat a committed effect, even with `FailClosed`.
 
 ```go
 config := mink.IdempotencyConfig{
     Store:      store,
     TTL:        1 * time.Hour,
-    FailClosed: true, // store error => command fails (no duplicate slips through)
+    FailClosed: true, // Reject failed lookups and reservations.
 }
 bus.Use(mink.IdempotencyMiddleware(config))
 ```
@@ -347,11 +272,19 @@ encoded key. The scope and command name stay visible up to the space available.
 `mink.EffectiveIdempotencyKey(cmdType, scope, key)` computes the exact key the middleware
 will store, for inspection or pre-seeding.
 
-Before upgrading, identify both scoped and unscoped legacy keys containing
-`:sha256:` anywhere, along with any records where an unscoped key could have
-collided with a scope-like prefix. Drain outstanding requests and let these
-entries expire, or migrate them using trusted ownership data and the original
-keys with `mink.EffectiveIdempotencyKey`. Avoid mixing old and new middleware
+**Before upgrading**, drain outstanding requests and expire or migrate all
+affected records. A retry can execute the command again when an existing
+record is only reachable by its old key. Include all of the following.
+
+- Every unscoped key starting with one or more ASCII decimal digits followed
+  by `:`, including `123:order` and `0:|x`, even when it could never have been
+  a valid tenant encoding.
+- Scoped and unscoped keys containing `:sha256:` anywhere in the original key.
+- Shortened unscoped keys whose command names start with digits followed by `:`.
+
+Use trusted ownership data and the original inputs to
+`mink.EffectiveIdempotencyKey` for migration. If you cannot recover those
+inputs, wait for the records to expire. Avoid mixing middleware versions
 on the same store.
 
 :::warning Idempotency keys must come from trusted input
@@ -379,6 +312,17 @@ scope a client-supplied request ID to the authenticated user as well (e.g. a
 6. Return result to caller
 ```
 
+A replay returns the stored aggregate ID and version on success. It does
+not reconstruct `CommandResult.Data`. `StoreErrors` currently checks the
+returned Go error when deciding to cache a failed result, while the error
+message comes from `CommandResult.Error`. For a replayable failure, return
+`mink.NewErrorResult(err), err`. A failure carried only in the result can run
+again. Finalization and any follow-up cleanup each have a five-second timeout
+independent of caller cancellation.
+
+Defaults are 24 hours for completed records and five minutes for in-flight
+reservations. Use `SkipCommands` to exclude selected command types.
+
 The memory and PostgreSQL stores implement `mink.IdempotencyReservationStore`.
 Each reservation has a fresh token in the response column. A late handler cannot
 replace a newer result or release another handler's reservation. A failed
@@ -395,22 +339,14 @@ best-effort read before the write leaves a race with concurrent replacement.
 ### PostgreSQL Schema
 
 ```sql
--- Created by store.Initialize(ctx)
-CREATE TABLE IF NOT EXISTS mink_idempotency (
-    key VARCHAR(255) PRIMARY KEY,
-    command_type VARCHAR(255) NOT NULL,
-    aggregate_id VARCHAR(255),
-    version BIGINT,
-    response JSONB,
-    error TEXT,
-    success BOOLEAN NOT NULL DEFAULT false,
-    processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    expires_at TIMESTAMPTZ NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_mink_idempotency_expires_at
-    ON mink_idempotency(expires_at);
+-- Inspect the installed schema through the PostgreSQL CLI.
+-- Use the configured schema and table name if customized.
+\d mink_idempotency
 ```
+
+The PostgreSQL store's `Initialize(ctx)` installs the key, result, timestamps,
+expiry and response column used by the ownership protocol. Use its generated
+DDL for your installed version when provisioning the database.
 
 ---
 
@@ -423,19 +359,9 @@ Track request flow through distributed systems.
 Links all events/commands from a single external request.
 
 ```go
-// Middleware auto-generates or propagates correlation ID
-bus.Use(mink.CorrelationIDMiddleware(nil)) // nil = random v4 UUID (uuid.NewString), not guessable
-
-// Or provide custom generator
-bus.Use(mink.CorrelationIDMiddleware(func() string {
-    return fmt.Sprintf("req-%d", time.Now().UnixNano())
-}))
-
-// Access in handler
-func (h *Handler) Handle(ctx context.Context, cmd mink.Command) (mink.CommandResult, error) {
-    correlationID := cmd.(interface{ GetCorrelationID() string }).GetCorrelationID()
-    // Use for logging, tracing, etc.
-}
+bus.Use(mink.CorrelationIDMiddleware(nil))
+// Inside a handler:
+id := mink.CorrelationIDFromContext(ctx)
 ```
 
 ### Causation ID
@@ -443,357 +369,133 @@ func (h *Handler) Handle(ctx context.Context, cmd mink.Command) (mink.CommandRes
 Links events to the command/event that caused them.
 
 ```go
-// Middleware automatically sets causation ID
 bus.Use(mink.CausationIDMiddleware())
-
-// Access in handler
-func (h *Handler) Handle(ctx context.Context, cmd mink.Command) (mink.CommandResult, error) {
-    causationID := cmd.(interface{ GetCausationID() string }).GetCausationID()
-    // The causation ID is the ID of the previous command in the chain
-}
+// Inside a handler:
+id := mink.CausationIDFromContext(ctx)
 ```
+
+The middleware uses the context value first, then a command's causation ID
+or command ID when present.
 
 ### Metadata Propagation
 
+`CommandBase` helpers return updated copies. The bus does not stamp these
+values on stored events. Add only the fields you intend to persist.
+
 ```go
-// Commands carry metadata through the system
-type CreateOrder struct {
-    mink.CommandBase
-    CustomerID string
+cmd := CreateOrder{
+    CommandBase: mink.CommandBase{}.WithCorrelationID("external-request-id").
+        WithMetadata("source", "web-api"),
+    CustomerID: "cust-123",
 }
-
-// Set metadata before dispatch
-cmd := CreateOrder{CustomerID: "cust-123"}
-cmd.SetCorrelationID("external-request-id")
-cmd.SetMetadata(map[string]string{
-    "source": "web-api",
-    "version": "v2",
-})
-
 result, err := bus.Dispatch(ctx, cmd)
+```
+
+In a handler using `Append`, propagate verified context values explicitly.
+
+```go
+md := mink.Metadata{}.
+    WithCorrelationID(mink.CorrelationIDFromContext(ctx)).
+    WithCausationID(mink.CausationIDFromContext(ctx)).
+    WithTenantID(mink.TenantIDFromContext(ctx))
+return store.Append(ctx, streamID, events, mink.ExpectVersion(version), mink.WithAppendMetadata(md))
 ```
 
 ---
 
 ## Saga / Process Manager
 
-Orchestrate long-running business processes across aggregates. Sagas coordinate operations that span multiple aggregates or external services, providing compensation (rollback) when things go wrong.
+Use a saga for a process spanning several aggregates or services. A
+compensating command is a separate action that can fail. The application
+decides what to undo and how to identify each operation across retries.
 
 ### Core Interfaces
 
-```go
-// Saga defines the interface for saga implementations.
-// A saga coordinates long-running business processes across multiple aggregates.
-type Saga interface {
-    // SagaID returns the unique identifier for this saga instance.
-    SagaID() string
-
-    // SagaType returns the type of this saga (e.g., "OrderFulfillment").
-    SagaType() string
-
-    // Status returns the current status of the saga.
-    Status() SagaStatus
-
-    // SetStatus sets the saga status.
-    SetStatus(status SagaStatus)
-
-    // CurrentStep returns the current step number (0-based).
-    CurrentStep() int
-
-    // SetCurrentStep sets the current step number.
-    SetCurrentStep(step int)
-
-    // CorrelationID returns the correlation ID for this saga.
-    CorrelationID() string
-
-    // SetCorrelationID sets the correlation ID.
-    SetCorrelationID(id string)
-
-    // HandledEvents returns the list of event types this saga handles.
-    HandledEvents() []string
-
-    // HandleEvent processes an event and returns commands to dispatch.
-    HandleEvent(ctx context.Context, event StoredEvent) ([]Command, error)
-
-    // Compensate is called when the saga needs to rollback.
-    Compensate(ctx context.Context, failedStep int, failureReason error) ([]Command, error)
-
-    // IsComplete returns true if the saga has completed successfully.
-    IsComplete() bool
-
-    // StartedAt returns when the saga started.
-    StartedAt() time.Time
-
-    // CompletedAt returns when the saga completed (nil if not completed).
-    CompletedAt() *time.Time
-
-    // Data returns the saga's internal state as a map.
-    Data() map[string]interface{}
-
-    // SetData restores the saga's internal state from a map.
-    SetData(data map[string]interface{})
-
-    // Version returns the saga version for optimistic concurrency.
-    Version() int64
-}
-
-// SagaStatus represents the current status of a saga.
-type SagaStatus int
-
-const (
-    SagaStatusStarted      SagaStatus = iota  // Saga has started
-    SagaStatusRunning                         // Actively processing
-    SagaStatusCompleted                       // Completed successfully
-    SagaStatusFailed                          // Failed without compensation
-    SagaStatusCompensating                    // Executing compensation
-    SagaStatusCompensated                     // Compensated after failure
-)
-
-// SagaState represents the persisted state of a saga.
-type SagaState struct {
-    ID              string                 `json:"id"`
-    Type            string                 `json:"type"`
-    CorrelationID   string                 `json:"correlationId,omitempty"`
-    Status          SagaStatus             `json:"status"`
-    CurrentStep     int                    `json:"currentStep"`
-    Data            map[string]interface{} `json:"data,omitempty"`
-    ProcessedEvents []string               `json:"processedEvents,omitempty"` // For idempotency
-    Steps           []SagaStep             `json:"steps,omitempty"`
-    StartedAt       time.Time              `json:"startedAt"`
-    UpdatedAt       time.Time              `json:"updatedAt"`
-    CompletedAt     *time.Time             `json:"completedAt,omitempty"`
-    FailureReason   string                 `json:"failureReason,omitempty"`
-    Version         int64                  `json:"version"`
-}
-
-// SagaStore defines the interface for saga persistence.
-type SagaStore interface {
-    Save(ctx context.Context, state *SagaState) error
-    Load(ctx context.Context, sagaID string) (*SagaState, error)
-    FindByCorrelationID(ctx context.Context, correlationID string) (*SagaState, error)
-    FindByType(ctx context.Context, sagaType string, statuses ...SagaStatus) ([]*SagaState, error)
-    Delete(ctx context.Context, sagaID string) error
-    Close() error
-}
-
-// Optional (adapters.SagaCorrelationTypeFinder; the memory and PostgreSQL stores
-// implement it). SagaManager prefers it, so two saga TYPES can share one
-// correlation id. Without it, a correlation id already owned by a saga of a
-// different type fails with ErrSagaTypeMismatch (*SagaTypeMismatchError) instead
-// of hydrating from — and overwriting — the other saga's row.
-type SagaCorrelationTypeFinder interface {
-    FindByCorrelationIDAndType(ctx context.Context, correlationID, sagaType string) (*SagaState, error)
-}
-```
+- [`mink.Saga`](https://pkg.go.dev/go-mink.dev#Saga) supplies event routing,
+  transitions, compensation, state serialization and lifecycle accessors.
+- [`adapters.SagaStore`](https://pkg.go.dev/go-mink.dev/adapters#SagaStore)
+  persists state, processed event IDs and the optimistic concurrency version.
+  Successful saves update the version. A process-local lock cannot serialize
+  workers in different processes.
+- `adapters.SagaCorrelationTypeFinder` scopes correlation lookups by saga
+  type. Both bundled stores implement it.
 
 ### SagaBase - Default Implementation
 
-```go
-// Embed SagaBase in your saga types to get default behavior
-type OrderFulfillmentSaga struct {
-    mink.SagaBase  // Provides ID, Type, Status, Version management
-
-    // Your saga-specific state
-    OrderID        string
-    CustomerID     string
-    PaymentDone    bool
-    InventoryDone  bool
-}
-
-func NewOrderFulfillmentSaga(id string) *OrderFulfillmentSaga {
-    return &OrderFulfillmentSaga{
-        SagaBase: mink.NewSagaBase(id, "OrderFulfillment"),
-    }
-}
-```
+Embed `mink.SagaBase` and initialize it with `mink.NewSagaBase(id, sagaType)`.
+Implement `HandledEvents`, `HandleEvent`, `Compensate`, `IsComplete`, `Data`
+and `SetData`. Include every value needed after restart in `Data()`, and
+test restoration from JSON in addition to in-memory state.
 
 ### Example: Order Fulfillment Saga
 
+A saga receives `mink.StoredEvent` with serialized data. This excerpt assumes
+JSON and a single schema version. For versioned events, use the configured
+store's `ProcessStoredEvent` to obtain a typed event. The manager already
+decrypts handled events before calling the saga.
+
 ```go
-type OrderFulfillmentSaga struct {
-    mink.SagaBase
-
-    // Saga state
-    OrderID         string
-    CustomerID      string
-    Items           []Item
-    TotalAmount     float64
-
-    // Step tracking
-    PaymentReceived    bool
-    InventoryReserved  bool
-    ShipmentCreated    bool
-}
-
-func (s *OrderFulfillmentSaga) HandledEvents() []string {
-    return []string{
-        "OrderCreated",
-        "PaymentReceived", "PaymentFailed",
-        "InventoryReserved", "InventoryReservationFailed",
-        "ShipmentCreated", "ShipmentFailed",
-    }
-}
-
-func (s *OrderFulfillmentSaga) HandleEvent(ctx context.Context, event Event) ([]Command, error) {
-    switch e := event.Data.(type) {
-
-    case OrderCreated:
-        // Step 1: Request payment
-        s.OrderID = e.OrderID
-        s.CustomerID = e.CustomerID
-        s.Items = e.Items
-        s.TotalAmount = e.TotalAmount
-        return []Command{
-            RequestPayment{
-                OrderID:    s.OrderID,
-                CustomerID: s.CustomerID,
-                Amount:     s.TotalAmount,
-            },
-        }, nil
-
-    case PaymentReceived:
-        // Step 2: Reserve inventory
+func (s *OrderFulfillmentSaga) HandleEvent(ctx context.Context, event mink.StoredEvent) ([]mink.Command, error) {
+    switch event.Type {
+    case "OrderCreated":
+        var created OrderCreated
+        if err := json.Unmarshal(event.Data, &created); err != nil {
+            return nil, err
+        }
+        s.OrderID = created.OrderID
+        return []mink.Command{RequestPayment{OrderID: created.OrderID}}, nil
+    case "PaymentReceived":
         s.PaymentReceived = true
-        return []Command{
-            ReserveInventory{
-                OrderID: s.OrderID,
-                Items:   s.Items,
-            },
-        }, nil
-
-    case PaymentFailed:
-        // Saga failed at step 1 - no compensation needed
-        return nil, &SagaFailedError{Step: 1, Reason: e.Reason}
-
-    case InventoryReserved:
-        // Step 3: Create shipment
-        s.InventoryReserved = true
-        return []Command{
-            CreateShipment{
-                OrderID: s.OrderID,
-                Items:   s.Items,
-            },
-        }, nil
-
-    case InventoryReservationFailed:
-        // Saga failed at step 2 - compensate payment
-        return nil, &SagaFailedError{Step: 2, Reason: e.Reason}
-
-    case ShipmentCreated:
-        // Saga complete!
-        s.ShipmentCreated = true
-        return []Command{
-            CompleteOrder{OrderID: s.OrderID},
-        }, nil
-
-    case ShipmentFailed:
-        // Saga failed at step 3 - compensate inventory and payment
-        return nil, &SagaFailedError{Step: 3, Reason: e.Reason}
+        return []mink.Command{ReserveInventory{OrderID: s.OrderID}}, nil
     }
-
     return nil, nil
 }
-
-func (s *OrderFulfillmentSaga) Compensate(ctx context.Context, failedStep int, err error) ([]Command, error) {
-    var commands []Command
-
-    // Compensate in reverse order
-    if failedStep >= 3 && s.InventoryReserved {
-        commands = append(commands, ReleaseInventory{
-            OrderID: s.OrderID,
-            Items:   s.Items,
-        })
-    }
-
-    if failedStep >= 2 && s.PaymentReceived {
-        commands = append(commands, RefundPayment{
-            OrderID:    s.OrderID,
-            CustomerID: s.CustomerID,
-            Amount:     s.TotalAmount,
-        })
-    }
-
-    commands = append(commands, FailOrder{
-        OrderID: s.OrderID,
-        Reason:  err.Error(),
-    })
-
-    return commands, nil
-}
-
-func (s *OrderFulfillmentSaga) IsComplete() bool {
-    return s.PaymentReceived && s.InventoryReserved && s.ShipmentCreated
-}
 ```
+
+Use a stable operation ID for each command. A command can succeed before
+the manager saves the saga's processed-event record. Conflicts, a crash or
+a replay can repeat that command.
 
 ### Saga Manager
 
-The SagaManager orchestrates saga lifecycle, event processing, and command dispatch. It provides:
-- **Event correlation**: Routes events to the correct saga instances
-- **Idempotency**: Automatically deduplicates events (stored in `ProcessedEvents`)
-- **Concurrency control**: Per-saga locking with retry on conflicts
-- **Compensation**: Triggers rollback commands when sagas fail
+`Start` blocks until cancellation, subscription closure or startup failure.
+Supply `WithSagaStore` and `WithCommandBus`. The store's event adapter must
+implement `adapters.SubscriptionAdapter` for this path. Use `StartAsync` when
+the application needs to manage the loop from another goroutine.
+`Stop()` waits for the loop to exit.
 
-```go
-// SagaManager orchestrates saga lifecycle
-type SagaManager struct {
-    store      SagaStore                        // Persists saga state
-    eventSub   adapters.SubscriptionAdapter     // Event subscription
-    commandBus *CommandBus                      // Dispatches commands
-    registry   map[string]SagaFactory           // Creates saga instances
-    handlers   map[string][]string              // Event -> Saga type mappings
-}
-
-// SagaManagerOption configures the manager
-type SagaManagerOption func(*SagaManager)
-
-// Create a new SagaManager
-func NewSagaManager(store SagaStore, eventSub adapters.SubscriptionAdapter,
-    commandBus *CommandBus, opts ...SagaManagerOption) *SagaManager
-
-// Register a saga type with the manager
-func (m *SagaManager) Register(sagaType string, factory SagaFactory, correlations ...SagaCorrelation)
-
-// Start begins listening for events
-func (m *SagaManager) Start(ctx context.Context) error
-
-// Stop gracefully shuts down the manager
-func (m *SagaManager) Stop() error
-
-// Compensate manually triggers compensation for a saga
-func (m *SagaManager) Compensate(ctx context.Context, sagaID string, reason error) error
-
-// Resume resumes a stalled saga
-func (m *SagaManager) Resume(ctx context.Context, sagaID string) error
-```
+:::warning Delivery and restart
+In v1.1.39 the manager advances its in-memory position even after logging
+individual processing failures. It records the last event position **plus
+one**, but both built-in subscriptions resume **after** the supplied
+position. Reusing the manager's position unchanged can skip the next
+event. For reliable recovery, resume from an independently verified last
+successful position or replay from an earlier known point. Reconcile
+failures before treating the stream as processed.
+:::
 
 ### Usage Example
 
 ```go
-// Create saga manager
-manager := mink.NewSagaManager(
-    sagaStore,
-    postgresAdapter,  // SubscriptionAdapter
-    commandBus,
-    mink.WithSagaRetries(3),
-    mink.WithSagaTimeout(5 * time.Minute),
+manager := mink.NewSagaManager(store,
+    mink.WithSagaStore(sagaStore),
+    mink.WithCommandBus(commandBus),
+    mink.WithSagaRetryAttempts(3),
+    mink.WithSagaTimeout(5*time.Minute),
 )
 
-// Register saga types
 manager.Register("OrderFulfillment",
     func(id string) mink.Saga { return NewOrderFulfillmentSaga(id) },
     mink.SagaCorrelation{
-        SagaType:       "OrderFulfillment",
+        SagaType: "OrderFulfillment",
         StartingEvents: []string{"OrderCreated"},
         CorrelationIDFunc: func(e mink.StoredEvent) string {
-            return e.StreamID  // Correlate by order stream
+            // All participating streams must carry the same workflow ID.
+            return e.Metadata.CorrelationID
         },
     },
 )
-
-// Start processing events
-go manager.Start(ctx)
-defer manager.Stop()
+return manager.Start(ctx)
 ```
 
 :::note Security note
@@ -825,18 +527,19 @@ defer manager.Stop()
 
 ### Timeouts & Abandoned-Saga Compensation
 
-A saga can stall — an awaited event never arrives, or a downstream service goes
-dark. `WithSagaTimeout` enables a background sweep that finds `Running` /
-`Compensating` sagas whose last update is older than the timeout and drives them
-into compensation, so resources are released instead of being held forever. The
-sweep cadence is controlled by `WithSagaPollInterval`; the default timeout of `0`
-disables the sweep entirely (it does not affect the primary, push-based event
-subscription).
+The optional timeout sweep selects `Running` sagas whose last update is
+at or before the cutoff. It does not select already compensating sagas.
+`WithSagaSweepInterval` configures the cadence. If omitted, the manager
+uses its poll interval with a one-second minimum. A zero timeout disables
+the sweep. The per-saga lock is local to one manager. Coordinate workers
+and make compensation idempotent when several processes share storage.
 
 ```go
-manager := mink.NewSagaManager(sagaStore, subscriptionAdapter, commandBus,
-    mink.WithSagaTimeout(5*time.Minute),    // stalled > 5m -> compensate
-    mink.WithSagaPollInterval(30*time.Second), // sweep cadence
+manager := mink.NewSagaManager(store,
+    mink.WithSagaStore(sagaStore),
+    mink.WithCommandBus(commandBus),
+    mink.WithSagaTimeout(5*time.Minute),
+    mink.WithSagaSweepInterval(30*time.Second),
 )
 ```
 
@@ -861,82 +564,27 @@ testStore := memory.NewSagaStore()
 ### PostgreSQL Schema
 
 ```sql
--- Saga state storage
-CREATE TABLE mink_sagas (
-    id VARCHAR(255) PRIMARY KEY,
-    type VARCHAR(255) NOT NULL,
-    correlation_id VARCHAR(255),
-    status INT NOT NULL DEFAULT 0,
-    current_step INT NOT NULL DEFAULT 0,
-    data JSONB NOT NULL DEFAULT '{}',
-    processed_events JSONB NOT NULL DEFAULT '[]',  -- For idempotency
-    steps JSONB NOT NULL DEFAULT '[]',
-    failure_reason TEXT,
-    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    completed_at TIMESTAMPTZ,
-    version BIGINT NOT NULL DEFAULT 0
-);
-
--- Indexes for efficient querying
-CREATE INDEX idx_sagas_correlation ON mink_sagas(correlation_id);
-CREATE INDEX idx_sagas_type_status ON mink_sagas(type, status);
-CREATE INDEX idx_sagas_started ON mink_sagas(started_at);
-
--- Partial indexes for active sagas
-CREATE INDEX idx_sagas_running ON mink_sagas(type)
-    WHERE status IN (0, 1, 4);  -- Started, Running, Compensating
+-- In psql, inspect the table initialized by the preceding example.
+\d myapp.sagas
 ```
+
+Use the saga store's `Initialize` method to install the configured schema,
+including indexes and columns for processed events and version checks.
 
 ### Testing Sagas
 
-```go
-import "go-mink.dev/testing/sagas"
-
-func TestOrderFulfillmentSaga_HappyPath(t *testing.T) {
-    saga := NewOrderFulfillmentSaga("saga-123")
-
-    // Use the testing fixture
-    adapter := sagas.NewMinkSagaAdapter(saga)
-
-    sagas.TestSaga(t, adapter).
-        GivenEvents(
-            createOrderEvent("order-123", "customer-456"),
-            paymentReceivedEvent("order-123"),
-            inventoryReservedEvent("order-123"),
-            shipmentCreatedEvent("order-123"),
-        ).
-        ThenCompleted().
-        ThenCommands(
-            RequestPayment{OrderID: "order-123"},
-            ReserveInventory{OrderID: "order-123"},
-            CreateShipment{OrderID: "order-123"},
-            CompleteOrder{OrderID: "order-123"},
-        )
-}
-
-func TestOrderFulfillmentSaga_Compensation(t *testing.T) {
-    saga := NewOrderFulfillmentSaga("saga-123")
-    adapter := sagas.NewMinkSagaAdapter(saga)
-
-    sagas.TestCompensation(t, adapter).
-        GivenFailureAfter(
-            createOrderEvent("order-123", "customer-456"),
-            paymentReceivedEvent("order-123"),
-            inventoryReservationFailedEvent("order-123"),
-        ).
-        ThenCompensates(
-            RefundPayment{OrderID: "order-123"},
-            FailOrder{OrderID: "order-123"},
-        )
-}
-```
+Use `testing/sagas.NewMinkSagaAdapter` with `TestSaga` for direct
+`GivenEvents` and `ThenCommands` checks. Use `TestCompensation` for
+a failed step. Exercise manager restarts and duplicate commands separately
+with a real saga store. A direct fixture bypasses subscription delivery,
+optimistic concurrency and persistence.
 
 ---
 
 ## Audit Logging
 
-Persist an immutable, queryable trail of every command via the audit middleware:
+Record command outcomes with audit middleware. Its position determines
+which attempts reach the store.
 
 ```go
 auditStore := memory.NewAuditStore() // or postgres.NewAuditStoreFromAdapter(adapter)
@@ -947,10 +595,10 @@ failed := false
 entries, _ := auditStore.Find(ctx, mink.AuditQuery{Actor: "user-42", Success: &failed})
 ```
 
-One `AuditEntry` is written per command — both successes and failures — capturing
-the command type, actor, tenant, correlation/causation, aggregate, duration, and
-outcome. Auditing is fail-open by default (a store outage never breaks command
-processing); set `FailClosed` to surface audit-write failures. See the full
+An `AuditEntry` captures the command type, actor, tenant,
+correlation/causation, aggregate, duration and outcome. The default
+fail-open policy logs write failures. Set `FailClosed` to surface them to
+the caller. An audit failure cannot roll back handler effects. See the
 [Audit Logging guide](/docs/advanced/audit-logging) for the actor model, querying,
 retention, and the PostgreSQL schema.
 
@@ -958,7 +606,9 @@ retention, and the PostgreSQL schema.
 
 ## Outbox Pattern
 
-Reliable event publishing to external systems. The outbox pattern ensures messages are published atomically with events by writing them in the same database transaction, then delivering them asynchronously via a background processor.
+Append events and schedule messages in one operation when the adapter supports
+`OutboxAppender`. Publishing happens later, outside that transaction. Give
+consumers a durable way to deduplicate deliveries.
 
 ### Core Types
 
@@ -1002,6 +652,7 @@ type OutboxStore interface {
     MarkCompleted(ctx context.Context, ids []string) error
     MarkFailed(ctx context.Context, id string, lastErr error) error
     RetryFailed(ctx context.Context, maxAttempts int) (int64, error)
+    ReclaimStale(ctx context.Context, olderThan time.Duration) (int64, error)
     MoveToDeadLetter(ctx context.Context, maxAttempts int) (int64, error)
     GetDeadLetterMessages(ctx context.Context, limit int) ([]*OutboxMessage, error)
     Cleanup(ctx context.Context, olderThan time.Duration) (int64, error)
@@ -1056,6 +707,13 @@ err = esWithOutbox.SaveAggregate(ctx, order)
 
 ### OutboxRoute Configuration
 
+Routes run before the database assigns an event ID, stream version or global
+position. The first argument to both callbacks is always nil. Read the
+prepared bytes, stream ID, type and metadata from the second argument.
+A transform runs before the filter. A transform error is logged and the
+message is omitted, so append can still succeed. Keep mandatory routing
+deterministic and validate requirements before appending.
+
 ```go
 // Routes define which events get published where
 type OutboxRoute struct {
@@ -1068,7 +726,14 @@ type OutboxRoute struct {
 
 ### Outbox Processor
 
-Background worker that polls for pending messages and delivers them via registered publishers.
+The processor polls for pending messages and delivers them via registered
+publishers. A crash after publication and before acknowledgment can cause
+redelivery. Configure `WithProcessingTimeout` for the whole claimed batch,
+including time spent waiting for earlier messages. Both bundled stores
+acknowledge by message ID. A late worker can change a newer attempt's status
+after reclamation. Use receiver-side deduplication even with a long timeout.
+
+
 Log lines that name a destination treat it as sensitive. A destination whose prefix the
 application registered (the `EventStoreWithOutbox` "Failed to transform outbox payload" line)
 is reduced to its origin — `<prefix>:scheme://host[:port]`, with userinfo, path, query and
@@ -1253,24 +918,26 @@ outboxStore := memory.NewOutboxStore()
 
 ### Atomic Append with Outbox
 
-Both the PostgreSQL and in-memory adapters implement `OutboxAppender`, so
-`EventStoreWithOutbox` writes events and their outbox messages atomically — the
-events and the messages are committed together, or neither is:
+PostgreSQL uses a shared transaction for the append and scheduling. Pass a
+compatible outbox store using that database. The memory adapter holds its
+event lock during scheduling and append. Use the paired memory store for
+tests. Neither path includes publication or the best-effort subject index.
+
+Without `adapters.OutboxAppender`, the wrapper appends events first and
+schedules separately. A scheduling error then means the events are already
+durable. Reconcile the missing messages before retrying. When atomic
+scheduling is a requirement, check the capability at startup.
 
 ```go
-// EventStoreWithOutbox detects OutboxAppender automatically and uses the
-// atomic path. Outbox messages are scheduled BEFORE the events are written, so
-// a version conflict or a scheduling failure leaves neither behind:
-// - PostgreSQL adapter: single database transaction
-// - In-memory adapter:  single critical section (schedule-first under one lock)
-//
-// No messages are published if the event append fails, and no events are
-// written if scheduling the outbox messages fails.
+if _, ok := store.Adapter().(adapters.OutboxAppender); !ok {
+    return errors.New("atomic outbox scheduling required")
+}
 ```
 
-An adapter that does **not** implement `OutboxAppender` falls back to a
-non-atomic path: events are appended first, then outbox messages are scheduled
-separately.
+Register event types explicitly on the underlying store. In v1.1.39 the
+outbox wrapper has a separate write path that omits automatic event
+registration and the base store's early binary serializer compatibility
+check. Use JSON with PostgreSQL.
 
 ### Metrics Integration
 
@@ -1318,30 +985,10 @@ for _, msg := range deadLetters {
 
 ### PostgreSQL Schema
 
-```sql
-CREATE TABLE IF NOT EXISTS mink_outbox (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    aggregate_id VARCHAR(255) NOT NULL,
-    event_type VARCHAR(255) NOT NULL,
-    destination VARCHAR(255) NOT NULL,
-    payload JSONB NOT NULL,
-    headers JSONB DEFAULT '{}',
-    status INT NOT NULL DEFAULT 0,
-    attempts INT NOT NULL DEFAULT 0,
-    max_attempts INT NOT NULL DEFAULT 5,
-    last_error TEXT,
-    scheduled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    last_attempt_at TIMESTAMPTZ,
-    processed_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- Partial index for efficient pending message polling
-CREATE INDEX idx_mink_outbox_pending ON mink_outbox (scheduled_at) WHERE status = 0;
-
--- Partial index for dead letter inspection
-CREATE INDEX idx_mink_outbox_dead_letter ON mink_outbox (created_at) WHERE status = 4;
-```
+Use `OutboxStore.Initialize(ctx)` to install the configured table, indexes,
+delivery status, attempt counts and timestamps. The processor relies on
+the attempt timestamp to reclaim stale work. Inspect the active table with
+`\d myapp.outbox_messages` in psql for the configuration above.
 
 ---
 
@@ -1437,29 +1084,13 @@ provider := vault.New(vault.WithVaultClient(vaultClient))
 
 ### Crypto-Shredding (GDPR)
 
-Revoke a tenant's encryption key to make the fields encrypted under it unrecoverable.
-Only the fields listed in `WithEncryptedFields` are affected — everything else stays in
-plaintext (see `e.Name` below). "Unrecoverable" is only as strong as the provider's
-deletion: `local` zeroes the key immediately, but **AWS KMS** merely *schedules* deletion —
-`CancelKeyDeletion` can restore the key during the 7–30 day pending window
-(`WithPendingDeletionWindow`), so the data is reported as still recoverable until AWS
-completes the deletion.
-
-```go
-// Before: tenant B data loads normally
-events, _ := store.Load(ctx, "Customer-bob")
-e := events[0].Data.(CustomerCreated)
-fmt.Println(e.Email) // "bob@example.com"
-
-// GDPR deletion request -- revoke the key
-provider.RevokeKey("tenant-B")
-
-// After: encrypted fields are unrecoverable
-events, _ = store.Load(ctx, "Customer-bob")
-e = events[0].Data.(CustomerCreated)
-fmt.Println(e.Name)  // "Bob Jones" (not encrypted, still readable)
-fmt.Println(e.Email) // "base64-gibberish..." (ciphertext; unrecoverable once the key material is destroyed)
-```
+Revoking a tenant key affects every record using it. To erase one subject,
+first establish which keys are safe to retire. The [governance
+guide](/docs/security#blast-radius-guard-per-tenant-keys) covers shared keys,
+derived records, certificates and rollback limits. Revocation can be
+recoverable. A pending KMS deletion is `SoftRevoked` and an unconfirmed
+missing key is a lookup error. An injected `kms.KMSDeletionConfirmer` can
+verify completed destruction against independent evidence.
 
 ### Metadata Storage
 
@@ -1530,7 +1161,7 @@ type ExportedEvent struct {
     StreamID       string
     EventType      string
     Data           interface{}       // nil when Redacted
-    RawData        []byte            // Original bytes (encrypted when redacted)
+    RawData        []byte            // Processed JSON, or original bytes if redacted
     Metadata       ExportedMetadata  // Non-PII metadata only
     Version        int64
     GlobalPosition uint64
@@ -1558,7 +1189,10 @@ result, err := exporter.Export(ctx, mink.ExportRequest{
 // Pass an explicit Filter (e.g. FilterByStreams(...)) to export a whole stream deliberately.
 ```
 
-**Scan-based** -- scan all events with a filter (requires `SubscriptionAdapter`):
+**Scan-based** uses `adapters.EventInventoryAdapter` when available,
+otherwise the subscription feed and committed head. The fallback needs
+a complete prefix and quiescent writes. A scan that cannot prove
+completion can fail with `mink.ErrIncompleteInventory`.
 
 ```go
 result, err := exporter.Export(ctx, mink.ExportRequest{
@@ -1637,7 +1271,7 @@ for _, e := range result.Events {
 // Sentinel errors
 mink.ErrSubjectIDRequired      // SubjectID was empty
 mink.ErrNoExportSources        // Neither Streams nor Filter provided
-mink.ErrExportScanNotSupported // Adapter doesn't implement SubscriptionAdapter
+mink.ErrExportScanNotSupported // Neither event inventory nor subscription feed is available
 
 // Typed error for detailed info
 var exportErr *mink.ExportError

@@ -1,7 +1,8 @@
 # e2e-test-harness Specification
 
 ## Purpose
-TBD - created by archiving change end-to-end-test-coverage. Update Purpose after archive.
+Run repeatable tests against disposable infrastructure and identify when a missing service causes a skip.
+
 ## Requirements
 ### Requirement: Kafka test helper (env-gated, self-skipping)
 The `testing/containers` package SHALL provide a `StartKafka(t *testing.T) *KafkaContainer` helper that MUST connect to an already-running broker addressed by the `TEST_KAFKA_BROKERS` environment variable and MUST skip the calling test (never fail it) when the variable is unset or the broker is unreachable — mirroring the existing `StartPostgres` contract. The returned handle SHALL expose the broker address and a helper to create/consume an isolated topic so a suite can assert delivery without cross-test interference.

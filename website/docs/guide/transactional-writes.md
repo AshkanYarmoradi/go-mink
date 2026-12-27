@@ -29,7 +29,7 @@ if n == 1 {
 return nil
 ```
 
-The caller commits only on success and rolls back on any error. A nonempty `Conflict` requires an enforced unique key with all its columns supplied. An empty `Update` gives real `DO NOTHING`. A suppressed proposal contributes zero and fires no update trigger. Without a conflict target, unique violations propagate. Unrelated constraints can still fail the statement. A two-row statement either succeeds as a unit or fails. PostgreSQL rejects updating the same target twice.
+The caller commits only on success and rolls back on any error. A nonempty `Conflict` requires an enforced unique key with all its columns supplied. An empty `Update` gives real `DO NOTHING`. A proposal skipped by `DO NOTHING` contributes zero and does not update the row. A database trigger can still run before insertion. Without a conflict target, unique violations propagate. Unrelated constraints can still fail the statement. A two-row statement either succeeds as a unit or fails. PostgreSQL rejects updating the same target twice.
 
 Use `InsertOneReturning` with exactly one proposal to receive the mapped row, including generated values. Missing sources, false or unknown guards and skipped conflicts return `(nil, nil)`. A standalone returning mutation uses a short transaction so a scan failure rolls it back. A caller-owned transaction stays under caller control, including on scan failure.
 
@@ -118,6 +118,11 @@ return runJob(ctx)
 Use a named `err` return for this cleanup pattern. A session lock pins one connection. Leave pool capacity for the protected work. A lost session releases its lock, so use application fencing where stale workers matter. Use a connection with session affinity throughout, including through any proxy. Cancellation of the acquisition context after success leaves the lock held. Unlock is idempotent. A failed or unconfirmed acquisition or release discards a potentially locked connection.
 
 ## Readiness, clock and errors
+
+Use [`ServerReady`](./cli.md#go-api) when the only question is whether
+the server accepts connections. It invokes `pg_isready`. Database creation
+and dumps also live in the PostgreSQL package. Keep these operational
+privileges separate from the permissions used by a read model.
 
 Pass a bounded context to `postgres.CheckReady(ctx, db)` for a `SELECT 1` round trip before any schema exists. `postgres.ReadDatabaseTime(ctx, db)` reads a standalone PostgreSQL transaction timestamp in UTC. On failure it returns the zero time and an error. Abort time-sensitive work on error. Use `TransactionTime()` within a mutation for transaction-stable comparisons and `WallTime()` for a reading at expression evaluation.
 

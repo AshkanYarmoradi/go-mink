@@ -1,7 +1,8 @@
 # data-export Specification
 
 ## Purpose
-TBD - created by archiving change fix-review-correctness-bugs. Update Purpose after archive.
+Export readable subject data while handling revoked keys, missing data and decryption failures explicitly.
+
 ## Requirements
 ### Requirement: Export never emits ciphertext for an undecryptable event
 `DataExporter` SHALL independently detect an event whose encryption metadata is present

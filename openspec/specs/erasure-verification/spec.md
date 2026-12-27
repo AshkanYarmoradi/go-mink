@@ -1,7 +1,8 @@
 # erasure-verification Specification
 
 ## Purpose
-TBD - created by archiving change gdpr-erasure-and-retention. Update Purpose after archive.
+Account for retained, unreadable and unchecked data before certifying an erasure.
+
 ## Requirements
 ### Requirement: Verify a subject is erased
 The eraser SHALL provide `Verify(ctx, subject) (*VerificationReport, error)` that reads back the subject's events and confirms every PII field is redacted (no decryptable PII remains), reporting any residual cleartext or still-decryptable fields.

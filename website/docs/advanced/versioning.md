@@ -34,8 +34,11 @@ package main
 import (
     "context"
     "encoding/json"
+    "fmt"
+    "log"
 
     "go-mink.dev"
+    "go-mink.dev/adapters"
     "go-mink.dev/adapters/memory"
 )
 
@@ -84,22 +87,36 @@ func (u productAddedV2ToV3) Upcast(data []byte, _ mink.Metadata) ([]byte, error)
 func main() {
     ctx := context.Background()
 
-    // Build upcaster chain
     chain := mink.NewUpcasterChain()
-    chain.Register(productAddedV1ToV2{})
-    chain.Register(productAddedV2ToV3{})
-    chain.Validate() // check for gaps
+    for _, step := range []mink.Upcaster{productAddedV1ToV2{}, productAddedV2ToV3{}} {
+        if err := chain.Register(step); err != nil {
+            log.Fatal(err)
+        }
+    }
+    if err := chain.Validate(); err != nil {
+        log.Fatal(err)
+    }
 
-    // Create store with upcasters
     adapter := memory.NewAdapter()
     store := mink.New(adapter, mink.WithUpcasters(chain))
+    defer store.Close()
     store.RegisterEvents(ProductAdded{})
 
-    // Load old events -- transparently upcasted to v3
-    events, _ := store.Load(ctx, "Product-prod-001")
+    // Seed a historical row without the current store's version stamp.
+    const stream = "Product-prod-001"
+    _, err := adapter.Append(ctx, stream, []adapters.EventRecord{{
+        Type: "ProductAdded",
+        Data: []byte(`{"product_id":"prod-001","name":"Pen","price":3}`),
+    }}, mink.NoStream)
+    if err != nil {
+        log.Fatal(err)
+    }
+    events, err := store.Load(ctx, stream)
+    if err != nil {
+        log.Fatal(err)
+    }
     product := events[0].Data.(ProductAdded)
-    // product.Currency == "USD"  (filled by v1->v2 upcaster)
-    // product.TaxRate  == 0.0    (filled by v2->v3 upcaster)
+    fmt.Println(product.Currency, product.TaxRate) // USD 0
 }
 ```
 
@@ -214,11 +231,19 @@ Once configured, the EventStore handles versioning transparently:
 | `LoadAggregate()` | Events are upcasted before being applied to the aggregate |
 | `Append()` | New events are stamped with `$schema_version` = latest version. A caller-supplied `$schema_version` is **dropped** by default — the chain's latest version is stamped (and nothing is stamped when no chain is configured) — so untrusted metadata cannot downgrade one event and have the chain re-run over current data on `Load`. `mink.WithCallerSchemaVersion()` (trusted migration tooling only) keeps a caller value that is an integer within `[1, latest]` for a type that has upcasters; anything else is still replaced. `ReEncryptStream` needs no option: its copies keep the source marker verbatim on a chain-less store and are re-stamped with the latest version when the copying store's chain upcasted them |
 | `SaveAggregate()` | Same stamping as `Append()` |
-| `LoadRaw()` | Returns raw events **without** upcasting (for inspection/debugging) |
+| `LoadRaw()` and `LoadEventsFromPosition()` | Return serialized events as stored |
+| `ProcessStoredEvent()` | Applies the configured read pipeline to one stored event |
 
-### Zero Overhead
+Subscriptions, projection workers and sagas operate on `StoredEvent`.
+Field decryption on those paths does not upcast the payload. Pass the
+event to `ProcessStoredEvent(ctx, stored)` when the handler needs the
+registered application's current typed version.
 
-When no upcasters are configured (`upcasters` field is `nil`), all code paths short-circuit immediately. There is no performance penalty for code that doesn't use versioning.
+### When no upcasters are configured
+
+With no upcaster chain, the store skips version transformations. Append
+still processes reserved metadata, including any caller-supplied schema
+version. Measure the complete path with your serializer and payloads.
 
 ---
 
@@ -302,10 +327,11 @@ eventTypes := registry.RegisteredEventTypes()
 // Check compatibility between versions
 compat, err := registry.CheckCompatibility("OrderCreated", 1, 2)
 // Returns one of:
-//   SchemaFullyCompatible    -- no fields added, removed, or changed
-//   SchemaBackwardCompatible -- fields added (new code can read old data)
-//   SchemaForwardCompatible  -- fields removed (old code can read new data)
-//   SchemaBreaking           -- field types changed, or fields both added and removed
+//   SchemaFullyCompatible    -- same names and types, no stricter required fields
+//   SchemaBackwardCompatible -- only optional fields added
+//   SchemaForwardCompatible  -- only fields removed
+//   SchemaBreaking           -- type changes, new required fields,
+//                              optional to required, or both additions and removals
 ```
 
 ### SchemaDefinition

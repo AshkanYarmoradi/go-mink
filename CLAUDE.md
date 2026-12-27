@@ -121,8 +121,8 @@ type EventStoreAdapter interface {
 // Optional interfaces adapters can implement:
 // - SubscriptionAdapter: real-time event streaming (SubscribeAll, SubscribeStream, SubscribeCategory)
 // - SnapshotAdapter: aggregate snapshots
-// - TransactionalAdapter: atomic operations via BeginTx
-// - CheckpointAdapter: projection checkpoint management
+// - TransactionalAdapter: reserved BeginTx contract, neither bundled adapter implements it
+// - CheckpointAdapter: read/write checkpoints. Projection management requires mink.CheckpointStore
 // - IdempotencyStore: command deduplication
 // - SagaStore: saga persistence (Save, Load, FindByCorrelationID, FindByType, Delete)
 // - OutboxStore: outbox message persistence (Schedule, FetchPending, MarkCompleted, etc.)
@@ -182,7 +182,7 @@ StreamExists = -2  // Stream must exist
 3. **Options pattern**: `func New(opts ...Option)` with `type Option func(*T)`
 4. **Sentinel errors**: `var ErrXxx = errors.New("mink: ...")` prefixed with "mink:"
 5. **Typed errors**: Implement `Is()` and `Unwrap()` for `errors.Is()` compatibility
-6. **Compile-time interface checks**: `var _ mink.EventStoreAdapter = (*MyAdapter)(nil)`
+6. **Compile-time interface checks**: `var _ adapters.EventStoreAdapter = (*MyAdapter)(nil)`
 7. **Naming**: Interfaces with single method use `-er` suffix (`Serializer`, `Subscriber`). Constructors use `NewXxx()`. Test functions: `TestXxx_Method_Scenario`.
 
 ## Testing Patterns
@@ -225,7 +225,7 @@ Schema version is stored in `Metadata.Custom["$schema_version"]` — no DB colum
 
 Key design decisions:
 - Upcasters operate on raw `[]byte` — serializer-agnostic, `ToVersion()` must equal `FromVersion() + 1`
-- `EventStore.upcasters` is `nil` by default — all code paths short-circuit with zero overhead
+- `EventStore.upcasters` is `nil` by default. Transformation is skipped until configured.
 - Events are automatically upcasted during `Load`/`LoadAggregate` and stamped with latest version during `Append`/`SaveAggregate`
 - Decrypt before upcast ordering: encrypted fields decrypted before upcasters run
 
@@ -235,7 +235,7 @@ Encryption metadata stored in `Metadata.Custom` with `$`-prefixed keys (`$encryp
 
 Key design decisions:
 - Envelope encryption: 1 provider call per event (GenerateDataKey), local AES-256-GCM per field
-- `FieldEncryptionConfig` is `nil` by default — all code paths short-circuit with zero overhead
+- With no field-encryption configuration, the store skips encryption provider calls and still sanitizes reserved metadata.
 - Providers: `encryption/local` (AES-256-GCM, testing), `encryption/kms` (AWS KMS), `encryption/vault` (Vault Transit)
 - DEK plaintext zeroed after use via `ClearBytes()`
 - Master-key selection precedence: `Metadata.TenantID` → first `$subjects` tag (recorded by `WithSubjectTagger`) → `defaultKeyID`. `WithTenantKeyResolver` / `WithSubjectKeyResolver` (aliases, last-applied wins) pick the key; `WithRequireKeyResolution()` makes a resolver miss fail with `KeyResolutionError` instead of falling back to the default key. Each event stamps the key id it was wrapped under, so decryption and key rotation need no migration. `HasEncryptionEnvelope` (complete envelope: fields + key id + wrapped DEK) is the predicate every key-acting path (retention, erasure, resolver, guard, verify) uses; `IsEncrypted` is the weaker read-path signal. Overlapping field paths (`address` + `address.street`) round-trip (sealed deepest-first); a non-object parent fails closed; `FieldEncryptionConfig.Validate()` reports malformed paths.
@@ -243,19 +243,19 @@ Key design decisions:
 
 ## Data Governance & GDPR (Articles 15/17/20)
 
-A cohesive subsystem in the root `mink` package (the current focus of `develop` — see `openspec/changes/`). Every piece is opt-in and zero-overhead when unconfigured. The unifying idea: **crypto-shredding** — a subject's data is erased by revoking the encryption key that wraps it, *never* by mutating the append-only event log.
+The root `mink` package coordinates governance policies. Revocation affects all events sharing the key. Account for provider recovery windows, retained key copies and plaintext in other stores. Retention and in-place re-encryption can rewrite event rows. Coordinate consumers during maintenance.
 
 - **Export (Art. 15/20)** — `DataExporter` (`export.go`): `Export`/`ExportStream` collect a subject's events (stream-based or scan-based via `SubscriptionAdapter`); crypto-shredded events return `Redacted=true` with `nil` Data. Filters: `FilterByTenantID`/`FilterByUserID`/`FilterByStreamPrefix`/`FilterByStreams`/`FilterByStreamCategory`/`FilterByMetadata`/`FilterByEventTypes`/`SubjectFilter`/`SubjectOrUntaggedFilter`/`CombineFilters` — all fail closed (an empty selector, `CombineFilters()` with no filters or a `nil` filter matches nothing). With explicit `Streams` and no `Filter`, `SubjectOrUntaggedFilter(SubjectID)` is applied by default (other subjects' tagged events dropped, untagged kept).
-- **Erasure (Art. 17)** — `DataEraser` (`eraser.go`): one call revokes keys, redacts read models, runs external-PII hooks, appends an optional marker event, and emits a verified `ErasureCertificate`. Idempotent; reports partial failures. Mirrors `DataExporter`'s subject-targeting model.
+- **Erasure** — `DataEraser` (`eraser.go`) coordinates configured keys, read models, subject stores, hooks and marker events. Check reported errors, partial results and the certificate scope.
 - **Subject targeting** — `SubjectTagger` + `WithSubjectTagger` (`subject.go`) records subject ids in `Metadata.Custom["$subjects"]` at append time (one shared hook covers Append/SaveAggregate/outbox); `SubjectResolver` resolves a subject's cross-stream footprint (`Partial` flag — completeness is never silently partial; `SharedStreams` / `ExclusiveStreams()` separate streams that also carry an event attributed to another subject; `KeyIDs` lists only keys of events with a complete envelope, the rest count as `CleartextEvents`). **One attribution rule** (unexported `attributeSubjects`, shared by resolver, eraser, exporter, `Verify` and backfill): persisted `$subjects` tags win; an *untagged* (pre-tagging) event is attributed by the store's `SubjectTagger` — or `WithResolverTagger` — run over its decrypted plaintext; an undecryptable encrypted event is never handed to the tagger and stays unattributed (`Verify` lists such events as `UnattributedRecoverable` → `Partial`, or `UnattributedRedacted`), and `Erase` memoizes the events it attributed *before* revoking so derived-only encrypted events are still attested. `subjectindex.go` (`MemorySubjectIndex`, `SubjectIndexWriter`, `SubjectIndexPurger`, PostgreSQL `mink_subject_index` + drift-free `StreamsBySubject` over JSONB) makes resolution O(subject's events); `BackfillSubjectIndex` / `BackfillSubjectIndexWithReport` (`BackfillReport{Scanned, Indexed, Untagged, Undecryptable}`) migrate historical events (tags first; the tagger only for untagged events; `Undecryptable` counts untagged encrypted events the tagger could not see, each also `Untagged`) — assert `WithAuthoritativeIndex` only when `Untagged == 0` and the resolver uses the same tagger as the backfill. Indexes are **explicit-only** (`WithResolverIndex`), never auto-detected.
-- **Sibling stores** — `SubjectErasable` seam (`subjecterasure.go`) + built-in erasers (`subjecterasers.go`) reach PII *derived* from events that crypto-shredding misses (plaintext audit trail, saga state, snapshots, outbox, idempotency). Register via `DataEraser.WithSubjectStore`; must target read-side stores only. Built-ins purge/count by `SubjectFootprintIDs` (subject id + exclusive streams), skip shared streams (`SubjectErasureOutcome.SharedStreamsSkipped`, blocks the certificate), and reach derived aggregate ids only under `WithDerivedAggregateIDs()` (`SubjectFootprintIDsWithDerived`; safe only for globally unique aggregate ids).
+- **Sibling stores** — `SubjectErasable` seam (`subjecterasure.go`) + built-in erasers (`subjecterasers.go`) reach PII *derived* from events that crypto-shredding misses (plaintext audit trail, saga state, snapshots, outbox, idempotency). Register via `mink.WithSubjectStore`; must target read-side stores only. Built-ins purge/count by `SubjectFootprintIDs` (subject id + exclusive streams), skip shared streams (`SubjectErasureOutcome.SharedStreamsSkipped`, blocks the certificate), and reach derived aggregate ids only under `WithDerivedAggregateIDs()` (`SubjectFootprintIDsWithDerived`; safe only for globally unique aggregate ids).
 - **Read-model redaction** — `redaction.go`: `SubjectRedactable` (cheap in-place) preferred, else `ReadModelRebuilder` (rebuild over the now-shredded stream).
 - **External PII** — `ErasureHook` (`sideeffects.go`): erase app-owned PII outside the store (blobs, caches, search indexes); failures reported, never fatal.
 - **Retention** — `RetentionManager`/`RetentionPolicy` (`retention.go`): schedulable sweep with actions Shred / RedactFields / Anonymize, dry-run, and a report.
 - **Anonymization** — `Anonymizer` (`anonymize.go`): deterministic, one-way pseudonymization (behind `ActionAnonymize`).
-- **Verification** — `DataEraser.Verify` (`verify.go`): confirms no recoverable PII remains across events + read models; produces `VerificationReport` / PII-free `ErasureCertificate`.
+- **Verification** — `DataEraser.Verify` (`verify.go`) reports what can be attested for a subject. Check `Verified`, `Partial`, `Vacuous` and the notes before drawing conclusions.
 - **Key lifecycle** — `ReEncryptStream` (`keylifecycle.go`): append-only re-encryption *by copy* after key rotation/compromise (erases nothing until the source is retired and old keys revoked).
-- **Audit** — `AuditMiddleware`/`AuditStore` (`audit.go`): append-only `mink_audit` trail of every command (who/what/when/outcome); fail-open by default.
+- **Audit** — `AuditMiddleware` attempts to store command outcomes after dispatch. The default failure mode is fail-open.
 - **CLI** — `mink gdpr` (`cli/commands/gdpr.go`): `discover` / `verify` / `erase` / `retain`, read-only over the diagnostic adapter. The CLI does **not** hold the app's encryption keys, so actual revocation runs from the app via `DataEraser`/`RetentionManager`.
 
 Guardrails: `WithSharedKeyGuard()` refuses to revoke a key shared across subjects unless `AllowSharedKeyRevocation()` (returns `SharedKeyError`, whose message carries counts only); `WithStrictAccountability()` makes a lost marker/certificate fatal; `WithSubjectIndexPurge` purges index entries only after a verified erasure (verified internally when no certificate sink is configured; a vacuous erasure never purges). Subject-scoped keys (Field-Level Encryption above) are the mechanism that keeps an erasure's blast radius to one subject.
@@ -266,43 +266,22 @@ Hardening invariants: the built-in sibling-store erasers are **footprint-aware**
 
 Larger changes are spec-driven via OpenSpec. `openspec/config.yaml` holds project context and authoring rules (schema `spec-driven`); each change lives under `openspec/changes/<name>/` as `proposal.md` + `design.md` + `tasks.md` + delta `specs/`, and synced/archived capability specs under `openspec/specs/`. The recent GDPR erasure/retention/hardening work was authored this way. Use the `openspec-*` / `opsx:*` skills (propose, apply-change, sync-specs, archive-change, explore) to drive one. Repo-specific rules: proposals must include a **Non-Goals** subsection and split **What Changes** into Required vs Good-to-have; spec requirements are Go-API-shaped (interfaces, option funcs, typed errors), use SHALL/MUST, and each has a `#### Scenario` with WHEN/THEN including failure modes; preserve the append-only + zero-overhead-when-unused invariants.
 
-## Current Version
+## Release and storage references
 
-v1.0.0 is the first stable release; all core event-sourcing features are complete. Active development on `develop` (RC pre-releases `v1.0.x-rc.N`) is building out the **v1.1.0 "Data Governance"** milestone — the GDPR export/erasure/retention subsystem above. See `CHANGELOG.md` `[Unreleased]` for exactly what has landed.
+Use [published releases](https://github.com/AshkanYarmoradi/go-mink/releases)
+and the checked-out Git revision for version-specific statements. See the
+[architecture review](website/docs/advanced/architecture-review.md) and
+[adapter checklist](website/docs/guide/implementing-an-adapter.md).
 
 ## PostgreSQL Schema
 
-The adapter auto-creates a **two-table** core schema (`streams` + `events`),
-plus `snapshots` and `checkpoints`. Table names default to `streams`/`events`
-but are configurable. The `events` table's primary key is `global_position`
-(`BIGSERIAL`), which also provides the total global ordering; `(stream_id,
-version)` is the unique optimistic-concurrency constraint. See
-`adapters/postgres/postgres.go` (`eventStoreSchemaStatements`) for the source of
-truth. Outbox, idempotency, and saga tables are created separately by their
-sub-stores' `Initialize`.
-
-```sql
-CREATE TABLE streams (
-    id              BIGSERIAL PRIMARY KEY,
-    stream_id       VARCHAR(500) NOT NULL UNIQUE,
-    category        VARCHAR(250) NOT NULL,
-    version         BIGINT NOT NULL DEFAULT 0,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE events (
-    global_position BIGSERIAL PRIMARY KEY,
-    stream_id       VARCHAR(500) NOT NULL,
-    version         BIGINT NOT NULL,
-    event_id        UUID NOT NULL DEFAULT gen_random_uuid(),
-    event_type      VARCHAR(500) NOT NULL,
-    data            JSONB NOT NULL,
-    metadata        JSONB,
-    timestamp       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE(stream_id, version)
-);
-```
+`postgres.NewAdapter` opens a `database/sql` handle. Explicitly initialize
+the store before use. The runtime calls `eventStoreSchemaStatements` in
+[postgres.go](adapters/postgres/postgres.go) with `events` and `snapshots`.
+It also creates streams and checkpoints. CLI schema output can have different
+table names. Check runtime tables and generated DDL together. Companion stores
+initialize their own tables. A global position is an ordering value and does
+not by itself prove a complete committed prefix.
 
 ## Commit Conventions
 

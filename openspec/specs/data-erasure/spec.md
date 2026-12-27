@@ -1,7 +1,8 @@
 # data-erasure Specification
 
 ## Purpose
-TBD - created by archiving change gdpr-erasure-and-retention. Update Purpose after archive.
+Coordinate key retirement, accountability and verification for an application-supplied subject scope.
+
 ## Requirements
 ### Requirement: DataEraser orchestrator
 The `mink` package SHALL provide a `DataEraser`, constructed via `NewDataEraser(store, opts...)` (mirroring `NewDataExporter`), that performs GDPR Article 17 erasure for a subject in one call. `Erase(ctx, ErasureRequest) (*ErasureResult, error)` SHALL crypto-shred the subject by revoking the relevant key(s) via a `Revocable` provider, optionally append an erasure-marker event, and return a structured result.

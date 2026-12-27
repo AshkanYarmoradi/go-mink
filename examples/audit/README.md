@@ -1,8 +1,12 @@
 # Command Audit Logging Example
 
-> Record who did what, when, and with what outcome — an immutable audit trail for every command.
+> Record the actor, command, timing and outcome of a dispatch.
 
-Regulated and security-sensitive systems need a tamper-evident record of every action taken and by whom, including the ones that failed. go-mink's `AuditMiddleware` writes one immutable entry per command dispatched through the bus, capturing the actor, command type, success/failure, error, and duration. Because it lives in the middleware pipeline, auditing is transparent to your handlers and applies uniformly to every command.
+`AuditMiddleware` attempts to store an entry after a command reaches it and
+the wrapped handler returns. A filter or earlier middleware may skip it.
+The default configuration leaves the command result unchanged if storage
+fails. Even with `FailClosed`, an audit error cannot undo a committed command.
+Use separate controls for access, retention and tamper detection.
 
 ## What this demonstrates
 - **Audit middleware** — `AuditMiddleware(DefaultAuditConfig(store))` records one entry per command with no changes to handler code.

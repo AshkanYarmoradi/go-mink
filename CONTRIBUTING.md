@@ -220,7 +220,57 @@ A quick map to help you navigate the codebase:
 | `examples/` | Runnable example projects (each with its own README) |
 | `website/` | The Docusaurus documentation site ([go-mink.dev](https://go-mink.dev)) |
 
-Adding storage support means implementing the interfaces in [`adapters/adapter.go`](adapters/adapter.go) — see the [Adapters guide](https://go-mink.dev/docs/core/adapters).
+### Storage contributions
+
+Start with the [package map](website/docs/getting-started/architecture.md),
+[implementation review](website/docs/advanced/architecture-review.md) and
+[adapter guide](website/docs/guide/implementing-an-adapter.md).
+Only `adapters.EventStoreAdapter` is mandatory for the event log. Keep the
+core free of driver imports and SQL dialect choices. A query or administrative
+feature can belong solely to one concrete package.
+
+Run `adaptertest.AssertEventStore` from `go-mink.dev/testing/adaptertest` on
+an empty, initialized store. Use `testing/readmodeltest` for supported view
+mutations. Include the server version, topology, isolation settings,
+unsupported capabilities and all skipped checks with real-engine results.
+
+```bash
+go test -count=1 -race -v -run '^TestEventStoreContract
+
+## Good First Contributions
+
+Looking for a place to start? Any of these are genuinely useful:
+
+- 📝 Improve a documentation page or an example README.
+- 🧪 Add a test that covers an edge case.
+- 📊 Add a benchmark using the shared helpers in `adapters/common.go`.
+- 🔌 Implement an `EventStoreAdapter` for another database.
+- 🐛 Pick up a [good first issue](https://github.com/AshkanYarmoradi/go-mink/labels/good%20first%20issue).
+
+Not sure where your idea fits? Open a [Discussion](https://github.com/AshkanYarmoradi/go-mink/discussions) — we're happy to help you get started.
+
+Thank you for contributing! 🦫 ./adapters/memory
+# Set TEST_DATABASE_URL to a disposable database first.
+go test -count=1 -race -v -run '^TestEventStoreContract
+
+## Good First Contributions
+
+Looking for a place to start? Any of these are genuinely useful:
+
+- 📝 Improve a documentation page or an example README.
+- 🧪 Add a test that covers an edge case.
+- 📊 Add a benchmark using the shared helpers in `adapters/common.go`.
+- 🔌 Implement an `EventStoreAdapter` for another database.
+- 🐛 Pick up a [good first issue](https://github.com/AshkanYarmoradi/go-mink/labels/good%20first%20issue).
+
+Not sure where your idea fits? Open a [Discussion](https://github.com/AshkanYarmoradi/go-mink/discussions) — we're happy to help you get started.
+
+Thank you for contributing! 🦫 ./adapters/postgres
+```
+
+Update the capability matrix and affected examples when changing observable
+behavior. For site checks, follow [the website workflow](website/README.md).
+Keep archived designs and release history as historical records.
 
 ## Good First Contributions
 

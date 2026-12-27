@@ -1,7 +1,8 @@
 # erasure-side-effects Specification
 
 ## Purpose
-TBD - created by archiving change gdpr-erasure-and-retention. Update Purpose after archive.
+Give applications a way to include external stores in erasure and report their outcomes.
+
 ## Requirements
 ### Requirement: Erasure side-effect hooks for app-owned data
 `DataEraser` SHALL support registering optional erasure hooks via `WithErasureHook(ErasureHook)`, where `ErasureHook` is `func(ctx, ErasureContext) error`, invoked during `Erase` so the application can erase PII it owns *outside* the event store — blob/object storage, generated exports/PDFs, caches, search indexes, short-URLs. Hooks are opt-in with zero overhead when none are registered.

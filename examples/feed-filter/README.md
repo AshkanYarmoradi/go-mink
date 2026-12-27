@@ -27,6 +27,9 @@ No database required — it uses the in-memory adapter.
 - Axes **AND-compose**; a multi-valued axis (e.g. several `EventTypes`) is an OR set.
 - An **empty** `FeedFilter` is identical to `LoadEventsFromPosition`.
 
-Results keep the ordering, `limit`, exclusivity, and gapless safe-watermark
-guarantees of the unfiltered read. Only the in-memory and PostgreSQL adapters
-implement it; another adapter returns `ErrFilteredFeedNotSupported`.
+Results use ascending positions, an exclusive cursor and a limit after filtering.
+The same PostgreSQL transaction-age filter applies to both feed methods.
+During a rewrite, a later position may be visible before an earlier event.
+Use the [implementation review](../../website/docs/advanced/architecture-review.md)
+to plan maintenance, and a complete inventory for governance checks.
+A backend without `adapters.FilteredFeedAdapter` returns `ErrFilteredFeedNotSupported`.

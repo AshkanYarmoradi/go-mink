@@ -24,12 +24,13 @@ Steps to reproduce, if the snippet needs them:
 What you expected to happen.
 
 **Actual behavior**
-What actually happened. Include the full error message and stack trace if there is one.
+What actually happened. Include the error and a sanitized trace. Remove credentials, personal data and connection strings. Report security issues through the private process in SECURITY.md.
 
 **Environment**
  - go-mink version: [e.g. v1.0.0 — run `go list -m go-mink.dev`]
  - Go version: [e.g. 1.27.5 — run `go version`]
- - Adapter: [e.g. PostgreSQL 16, in-memory]
+ - Adapter, server version and any middleware wrapping the adapter
+ - For concurrency issues, include transaction isolation, connection count and the order of steps on each connection
  - OS: [e.g. macOS 15, Ubuntu 24.04, Windows 11]
 
 **Additional context**

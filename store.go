@@ -1141,7 +1141,7 @@ func (s *EventStore) RegisterUpcasters(upcasters ...Upcaster) error {
 	return nil
 }
 
-// LoadEventsFromPosition loads events starting from a global position.
+// LoadEventsFromPosition loads raw events strictly after a global position.
 // Returns ErrSubscriptionNotSupported if the adapter does not implement SubscriptionAdapter.
 // This is a helper method used by ProjectionEngine and ProjectionRebuilder.
 func (s *EventStore) LoadEventsFromPosition(ctx context.Context, fromPosition uint64, limit int) ([]StoredEvent, error) {
@@ -1175,7 +1175,7 @@ type FeedFilter = adapters.FeedFilter
 // ErrFilteredFeedNotSupported if the adapter does not implement FilteredFeedAdapter.
 // Results keep the LoadEventsFromPosition contract: ascending global position,
 // exclusive of fromPosition, bounded by limit, and (on the PostgreSQL adapter)
-// subject to the same gapless safe watermark. An empty filter is equivalent to
+// subject to the same transaction-age filter. An empty filter is equivalent to
 // LoadEventsFromPosition.
 //
 // This is an introspection / ops / migration primitive for reading the raw event log

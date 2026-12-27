@@ -13,7 +13,7 @@ Learn Event Sourcing and CQRS from the ground up with our comprehensive blog ser
 
 ## Event Sourcing & CQRS with Go
 
-Welcome to our 8-part educational series on **Event Sourcing** and **CQRS** (Command Query Responsibility Segregation) using **go-mink**. This series takes you from the fundamentals to production-ready implementation patterns.
+These eight articles introduce **Event Sourcing** and **CQRS** (Command Query Responsibility Segregation) using **go-mink**. Follow a stream from its first event through replay, projection and deployment.
 
 ### What You'll Learn
 

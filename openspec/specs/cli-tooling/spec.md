@@ -1,7 +1,8 @@
 # cli-tooling Specification
 
 ## Purpose
-TBD - created by archiving change fix-review-correctness-bugs. Update Purpose after archive.
+Prevent unintentional file replacement and keep configuration, generated files and diagnostics within their intended boundaries.
+
 ## Requirements
 ### Requirement: Code generation does not overwrite existing files without --force
 `mink generate` SHALL refuse to overwrite an existing target file unless a `--force`

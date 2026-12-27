@@ -60,7 +60,8 @@ func claim(ctx context.Context, jobs *postgres.PostgresRepository[Job],
 }
 ```
 
-An empty result with no error means no work is ready. Both `NULL` deadlines
+An empty result means this statement claimed no work. Another worker
+may be holding a lock on every eligible row. Both `NULL` deadlines
 and those at or before transaction start permit a fresh UUID token. The
 deadline is transaction start plus the duration in whole microseconds.
 In a long transaction the deadline can pass before commit. Use a short

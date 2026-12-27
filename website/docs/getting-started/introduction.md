@@ -56,6 +56,8 @@ Appending an event does not automatically run every projection. Inline projectio
 
 ## Add capabilities as you need them
 
+- **Storage selection** — compare the [implemented capabilities](/docs/core/adapters) or [test a new adapter](/docs/guide/implementing-an-adapter).
+
 - **Domain modeling:** [aggregates and the event store](/docs/core/event-store), optimistic concurrency, and snapshots.
 - **Application workflows:** [the command bus, sagas, and outbox](/docs/advanced/advanced-patterns).
 - **Evolution:** [event versioning and upcasting](/docs/advanced/versioning).

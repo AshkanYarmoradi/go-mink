@@ -1,8 +1,9 @@
 # go-mink Examples
 
-Sixteen self-contained, runnable programs that show every major go-mink feature in action. Each lives in its own folder with a dedicated README explaining what it does, how to run it, and what to look for.
-
-Most examples need **zero infrastructure** — just `go run`. Two use PostgreSQL (marked 🐘) and start it for you via Docker Compose.
+The examples below include runnable programs and a BDD test suite. Most
+use the memory adapter. Start PostgreSQL separately for the two examples
+marked 🐘. For a new storage implementation see the
+[adapter contract and conformance tests](../website/docs/guide/implementing-an-adapter.md).
 
 ## Prerequisites
 
@@ -27,7 +28,7 @@ go run ./examples/cqrs-postgres
 docker compose -f docker-compose.test.yml down
 ```
 
-The adapter auto-creates its schema on first use, so there's nothing to migrate by hand.
+The PostgreSQL examples explicitly initialize their tables. Use an isolated disposable database.
 
 ## The examples
 
@@ -43,7 +44,7 @@ The adapter auto-creates its schema on first use, so there's nothing to migrate 
 
 | Example | What it shows | Infra |
 |---------|---------------|:-----:|
-| [sagas](sagas) | Coordinate multi-step workflows with automatic compensation | — |
+| [sagas](sagas) | Emit compensating commands when a workflow step fails | — |
 | [cqrs-postgres](cqrs-postgres) | The `cqrs` example backed by a real PostgreSQL database | 🐘 |
 | [full-ecommerce](full-ecommerce) | **Everything together** — a realistic order-fulfillment system | 🐘 |
 
@@ -62,7 +63,7 @@ The adapter auto-creates its schema on first use, so there's nothing to migrate 
 | [encryption](encryption) | Field-level encryption at rest, per-tenant keys, crypto-shredding | — |
 | [reencrypt-inplace](reencrypt-inplace) | Backfill encryption onto existing plaintext history in place (idempotent) | — |
 | [export](export) | GDPR data export (right to access / portability) | — |
-| [audit](audit) | An immutable audit trail of every command (who/what/when/outcome) | — |
+| [audit](audit) | Record command outcomes with audit middleware (who/what/when/outcome) | — |
 
 ### Observability & testing
 

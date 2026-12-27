@@ -12,6 +12,8 @@
 //	db          Check PostgreSQL readiness, create a database or stream a dump
 //	projection  Manage event projections
 //	stream      Inspect and manage event streams
+//	events      Read the filtered event feed
+//	gdpr        Inspect subject data and plan governance actions
 //	schema      Generate and manage database schema
 //	diagnose    Run diagnostic checks on your setup
 //	version     Show version information

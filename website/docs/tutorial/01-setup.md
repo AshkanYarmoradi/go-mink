@@ -25,29 +25,7 @@ In this first part, you'll:
 
 :::note
 **Alternative: Use CLI Tool**  
-You can use the `mink` CLI to scaffold your project quickly:
-```bash
-# Install CLI
-go install go-mink.dev/cmd/mink@latest
-
-# Initialize project
-mkdir minkshop && cd minkshop
-go mod init minkshop
-mink init --name=minkshop --driver=postgres
-
-# Generate aggregates
-mink generate aggregate Product --events Created,StockAdded,StockReserved
-mink generate aggregate Cart --events Created,ItemAdded,ItemRemoved
-mink generate aggregate Order --events Created,Paid,Shipped
-
-# Run migrations
-export DATABASE_URL="postgres://minkshop:secret@localhost:5432/minkshop?sslmode=disable"   # local dev only (plaintext); production uses sslmode=verify-full
-mink migrate up
-
-# Verify setup
-mink diagnose
-```
-This tutorial shows the manual approach to help you understand the internals.
+The CLI can scaffold a separate project. Follow the manual steps below to keep file paths, schema and types consistent across the tutorial.
 See the [CLI documentation](/docs/guide/cli) for more details.
 :::
 
@@ -142,7 +120,7 @@ volumes:
 Start the database:
 
 ```bash
-docker-compose up -d
+docker compose up -d
 ```
 
 ### Option B: Docker Run
@@ -289,7 +267,7 @@ Let's verify everything works:
 
 ```bash
 # Make sure PostgreSQL is running
-docker-compose up -d
+docker compose up -d
 
 # Run the application
 go run cmd/server/main.go
@@ -336,6 +314,7 @@ You'll see these tables:
 
 | Table | Purpose |
 |-------|---------|
+| `minkshop.streams` | Tracks the current version and category of each stream |
 | `minkshop.events` | Stores all events with stream IDs and versions |
 | `minkshop.snapshots` | Aggregate snapshots for fast loading (optional) |
 | `minkshop.checkpoints` | Projection checkpoint tracking |
@@ -346,32 +325,13 @@ Let's examine the events table:
 \d minkshop.events
 ```
 
-```
-                                           Table "minkshop.events"
-     Column      |           Type           | Collation | Nullable |                Default
------------------+--------------------------+-----------+----------+----------------------------------------
- id              | uuid                     |           | not null | gen_random_uuid()
- stream_id       | character varying(255)   |           | not null |
- version         | bigint                   |           | not null |
- type            | character varying(255)   |           | not null |
- data            | jsonb                    |           | not null |
- metadata        | jsonb                    |           |          | '{}'::jsonb
- global_position | bigint                   |           | not null | generated always as identity
- timestamp       | timestamp with time zone |           | not null | now()
-Indexes:
-    "events_pkey" PRIMARY KEY, btree (id)
-    "events_stream_id_version_key" UNIQUE CONSTRAINT, btree (stream_id, version)
-    "events_global_position_idx" btree (global_position)
-    "events_stream_id_idx" btree (stream_id)
-    "events_type_idx" btree (type)
-```
+The event table has a primary key on `global_position` and a unique constraint on `(stream_id, version)`. Each row has an `event_id` UUID, optional JSONB `metadata` and a `timestamp`.
 
-Key columns:
 - **stream_id**: Groups events by aggregate (e.g., `Product-SKU123`)
 - **version**: Sequential within a stream, enables optimistic concurrency
-- **type**: Event type name (e.g., `ProductCreated`)
+- **event_type**: Event type name (e.g., `ProductCreated`)
 - **data**: Event payload as JSONB
-- **global_position**: Total ordering across all streams
+- **global_position**: Sequence value assigned on insert
 
 Exit psql with `\q`.
 
@@ -658,11 +618,7 @@ Each event has a version number (1, 2, 3...) within its stream. This enables:
 
 ### Global Position
 
-Beyond stream versions, events have a `global_position` — a monotonically increasing number across all streams. This is crucial for:
-
-- **Projections**: Process events in total order
-- **Subscriptions**: Follow all events in the system
-- **Exactly-once delivery**: Track processing position
+The `global_position` column gives projections and subscriptions a cursor across streams. Save a checkpoint after processing events and make handlers idempotent because retries can repeat work. PostgreSQL allocates sequence values before commit. A later position can become visible first, so advancing a cursor past a concurrent write can also miss an event. See the [architecture review](/docs/advanced/architecture-review).
 
 ---
 
@@ -699,7 +655,7 @@ docker ps
 docker logs minkshop-db
 
 # Restart container
-docker-compose restart
+docker compose restart
 ```
 
 ### Permission Errors
@@ -727,11 +683,11 @@ go mod tidy
 | **Event Store** | Database optimized for append-only event storage |
 | **Stream** | Sequence of events for one aggregate instance |
 | **Version** | Sequential number within a stream |
-| **Global Position** | Total ordering across all events |
+| **Global Position** | Cursor for reading events across streams |
 | **Adapter** | Database-specific implementation (PostgreSQL, Memory) |
 
 ---
 
 :::tip
-💡 **Tip**: Keep the PostgreSQL container running as you work through the tutorial. You can stop it with `docker-compose down` and restart with `docker-compose up -d`.
+💡 **Tip**: Keep the PostgreSQL container running as you work through the tutorial. You can stop it with `docker compose down` and restart with `docker compose up -d`.
 :::

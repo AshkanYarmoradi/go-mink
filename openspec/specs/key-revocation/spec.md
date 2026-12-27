@@ -1,7 +1,8 @@
 # key-revocation Specification
 
 ## Purpose
-TBD - created by archiving change gdpr-erasure-and-retention. Update Purpose after archive.
+Distinguish provider support, recoverable revocation and confirmed permanent deletion.
+
 ## Requirements
 ### Requirement: Optional Revocable provider interface
 The `encryption` package SHALL define an optional `Revocable` interface — `RevokeKey(keyID string) error` and `IsRevoked(keyID string) (bool, error)` — that providers MAY implement to perform crypto-shredding portably. The signature SHALL match the existing `local` provider's `RevokeKey` (no `context.Context`) for consistency; providers whose backend needs a context use a background context internally. Support SHALL be detected at runtime via a type assertion, exposed through `encryption.Revoke(p, keyID)` / `encryption.IsRevoked(p, keyID)` helpers, so `encryption.Provider` is NOT changed (no breaking modification).

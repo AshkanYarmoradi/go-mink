@@ -11,124 +11,95 @@ sidebar_position: 1
 
 ## Context
 
-We are building a library for Go developers who need to implement complex domain logic with full audit trails, temporal queries, and the ability to replay state. Traditional CRUD-based persistence has several limitations:
-
-1. **Lost History**: Updates overwrite previous state, losing the history of changes
-2. **Audit Complexity**: Implementing audit logs requires additional tables and triggers
-3. **Debugging Difficulty**: Hard to understand how an entity reached its current state
-4. **Integration Challenges**: Difficult to notify other systems of changes reliably
-5. **Temporal Queries**: Cannot easily query "what was the state at time X?"
-
-The Go ecosystem lacks a comprehensive, production-ready event sourcing library comparable to what exists in .NET (EventStoreDB, Marten) or Java (Axon Framework).
+A state row can answer how many items an order contains. It cannot by itself
+explain which commands changed that quantity or let a new projection reproduce
+the sequence. Event sourcing is useful when that history, concurrency checks
+and replay justify maintaining a durable stream.
 
 ## Decision
 
-We will implement **Event Sourcing** as the core architectural pattern for go-mink:
+Capture domain changes as facts in a stream per aggregate. Use the stream's
+version to protect decisions made from previously loaded state. Persist
+a batch of uncommitted changes together and rebuild state by applying the
+facts in version order.
 
-1. **All state changes are captured as immutable events**
-2. **Current state is derived by replaying events**
-3. **Events are the source of truth, not current state**
-4. **Events are append-only and never modified or deleted**
+This is the write model for event-sourced aggregates. Projection checkpoints,
+read models, saga state, idempotency records and outbox delivery state have
+their own storage contracts and can change in place.
 
 ### Core Concepts
 
-```go
-// Events are immutable facts
-type OrderPlaced struct {
-    OrderID    string
-    CustomerID string
-    Items      []OrderItem
-    PlacedAt   time.Time
-}
+During normal processing, a correction is another event. Application code
+validates a command and records changes. `AggregateBase.Apply` queues an
+uncommitted event. During replay, `ApplyEvent` updates domain state without
+enqueuing changes or repeating external effects.
 
-// State is rebuilt from events
-func (o *Order) ApplyEvent(event interface{}) error {
-    switch e := event.(type) {
-    case OrderPlaced:
-        o.id = e.OrderID
-        o.customerID = e.CustomerID
-        o.status = StatusPending
-        o.placedAt = e.PlacedAt
-    }
-    return nil
-}
-```
+Go-mink also supports an explicit administrative exception.
+`EventStore.ReEncryptStreamInPlace` uses the optional
+`adapters.EventRewriteAdapter` to replace stored payload and metadata while
+preserving identity, stream version and global position. This can affect
+concurrent [feed readers](../core/event-store.md#filtered-feed-reads).
+Historical payloads can become unreadable after key retirement. Test replay
+for that case before relying on it for recovery.
 
 ### Stream Organization
 
-Events are organized into streams, typically one per aggregate instance:
-
-```
-order-123:
+```text
+Order-123
   1. OrderPlaced
   2. ItemAdded
-  3. ItemAdded
-  4. OrderShipped
+  3. OrderShipped
 
-order-456:
+Order-456
   1. OrderPlaced
   2. OrderCancelled
 ```
+
+`SaveAggregate` derives a stream ID from the aggregate type and ID.
+A different stream can independently have its own version 1. Cross-stream
+readers use [global positions](../core/event-store.md#event-structure).
 
 ## Consequences
 
 ### Positive
 
-1. **Complete Audit Trail**: Every change is recorded with timestamp and metadata
-2. **Temporal Queries**: Can reconstruct state at any point in time
-3. **Event Replay**: Can rebuild read models or fix bugs by replaying events
-4. **Debugging**: Clear history of how state evolved
-5. **Integration**: Events can be published to other systems
-6. **Testing**: Easy to set up test scenarios with predefined events
-7. **Compliance**: Natural fit for regulatory requirements (GDPR, SOX, etc.)
+- A projection can be rebuilt from retained events.
+- Given a starting history and a command, a domain test can assert new events.
+- A consumer can evolve independently of the model that produced the events.
 
 ### Negative
 
-1. **Learning Curve**: Developers need to learn event sourcing concepts
-2. **Storage Growth**: Event stores grow continuously (mitigated by snapshots)
-3. **Eventual Consistency**: Read models may lag behind writes
-4. **Schema Evolution**: Event versioning requires careful planning
-5. **Query Complexity**: Cannot directly query current state without projections
+- Replay depends on the event types, version migrations and access to data.
+- Snapshots can reduce the cost of manual recovery. They do not remove events.
+- Materialized views can lag and external effects require explicit delivery
+  and idempotency policies.
 
 ### Neutral
 
-1. **Different Mental Model**: Requires thinking in terms of events, not state
-2. **Tooling Requirements**: Need specialized tools for event store management
+Event history records business facts. Record rejected commands and operator
+actions separately when an audit trail needs them. Applications own retention
+and the interpretation of historical facts.
 
 ## Alternatives Considered
 
 ### Alternative 1: Traditional ORM/CRUD
 
-**Description**: Use a standard ORM like GORM with CRUD operations.
-
-**Rejected because**:
-- Loses change history
-- Requires separate audit log implementation
-- Cannot replay or rebuild state
-- Difficult to integrate with event-driven architectures
+Use a current-state model for resources where only the latest value matters.
+An additional journal is required if those changes must later be replayed.
 
 ### Alternative 2: Change Data Capture (CDC)
 
-**Description**: Use database CDC to capture changes after the fact.
-
-**Rejected because**:
-- Events are derived, not intentional
-- Loses domain semantics (only see column changes, not business events)
-- Adds infrastructure complexity
-- Still requires traditional data model
+Replicating row updates can support integration. A row delta alone may omit
+the business reason for a change, which the domain event records explicitly.
 
 ### Alternative 3: Event Sourcing + State Snapshots Only
 
-**Description**: Store only snapshots with event log for recent changes.
-
-**Rejected because**:
-- Loses ability to rebuild from scratch
-- Complicates event replay
-- Reduces auditability
+Keeping only recent changes plus a snapshot bounds replay cost but makes
+historical rebuilds dependent on that snapshot's shape and availability.
+The shipped aggregate loader expects the full stream.
 
 ## References
 
 - [Event Sourcing by Martin Fowler](https://martinfowler.com/eaaDev/EventSourcing.html)
-- [Event Store Documentation](https://www.eventstore.com/docs)
-- [Marten Documentation](https://martendb.io/)
-- [Domain-Driven Design by Eric Evans](https://www.domainlanguage.com/ddd/)
+- [Event store API](../core/event-store.md)
+- [PostgreSQL storage](/docs/adr/postgresql-primary-storage)

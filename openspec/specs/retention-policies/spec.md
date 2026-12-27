@@ -1,7 +1,8 @@
 # retention-policies Specification
 
 ## Purpose
-TBD - created by archiving change gdpr-erasure-and-retention. Update Purpose after archive.
+Run application-defined retention rules with explicit selection, dry-run and action results.
+
 ## Requirements
 ### Requirement: Configurable retention policy
 The `mink` package SHALL provide a `RetentionPolicy` describing a rule: a matcher (any of category, stream prefix, event type, tenant id, or age via `MaxAge`) and an action (`Shred` crypto-shredding, `RedactFields`, or `Anonymize`). Multiple policies SHALL be composable.

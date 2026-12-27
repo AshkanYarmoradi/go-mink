@@ -5,317 +5,235 @@ sidebar_position: 4
 
 # Event Store Design
 
-<span class="badge badge--success">Implemented</span>
-
----
+Use `mink.New(adapter, opts...)` to build an event store. The required storage
+port is `adapters.EventStoreAdapter`. See [Adapters](./adapters.md) for backend
+selection, initialization and pool ownership.
 
 ## Event Structure
 
-```go
-// EventData represents an event to be stored
-type EventData struct {
-    // Event type identifier (e.g., "OrderCreated")
-    Type string
+| Representation | Role |
+| --- | --- |
+| Named Go value | Application input to `Append` and data applied during aggregate replay |
+| `mink.EventData` | Intermediate event type, serialized bytes and metadata |
+| `adapters.EventRecord` | Batch input to the storage adapter |
+| `adapters.StoredEvent` | Storage result including assigned ID, stream ID, version, position and timestamp |
+| `mink.StoredEvent` | Serialized event for raw reads, subscriptions and projections |
+| `mink.Event` | Processed event whose `Data` holds a Go value |
 
-    // Serialized event payload
-    Data []byte
+Store methods accept a string stream ID. Use
+`mink.NewStreamID("Order", "123").String()` for `Order-123`. Category parsing
+splits on the first hyphen. Keep category names free of hyphens and supply
+nonempty IDs to keep category filters consistent across backends.
 
-    // Optional metadata (correlation ID, causation ID, user ID)
-    Metadata Metadata
-}
-
-// StoredEvent represents a persisted event
-type StoredEvent struct {
-    // Global unique event ID
-    ID string
-
-    // Stream this event belongs to
-    StreamID StreamID
-
-    // Event type
-    Type string
-
-    // Serialized payload
-    Data []byte
-
-    // Event metadata
-    Metadata Metadata
-
-    // Position within stream (1-based)
-    Version int64
-
-    // Global position across all streams
-    GlobalPosition uint64
-
-    // When the event was stored
-    Timestamp time.Time
-}
-
-// StreamID uniquely identifies an event stream
-type StreamID struct {
-    // Category (e.g., "Order", "Customer")
-    Category string
-
-    // Instance ID (e.g., "order-123")
-    ID string
-}
-
-func (s StreamID) String() string {
-    return fmt.Sprintf("%s-%s", s.Category, s.ID)
-}
-```
+**Version** counts events within a stream starting at one.
+**GlobalPosition** orders events across streams. Gaps are possible and the
+largest committed position can be ahead of the subscription feed.
 
 ## Core Operations
 
 ### Appending Events
 
+This example creates a stream in memory and loads its first event. Reuse an
+initialized store across requests in a service.
+
 ```go
-// AppendToStream adds events with optimistic concurrency
-func (s *EventStore) AppendToStream(
-    ctx context.Context,
-    streamID StreamID,
-    expectedVersion int64,
-    events []EventData,
-) error
+package orders
 
-// Usage
-err := store.AppendToStream(ctx,
-    StreamID{Category: "Order", ID: "123"},
-    2,  // Expected version (for optimistic concurrency)
-    []EventData{
-        {Type: "ItemAdded", Data: itemAddedJSON},
-    },
+import (
+    "context"
+
+    "go-mink.dev"
+    "go-mink.dev/adapters/memory"
 )
 
-// Special version constants
-const (
-    AnyVersion      int64 = -1  // No concurrency check
-    NoStream        int64 = 0   // Stream must not exist
-    StreamExists    int64 = -2  // Stream must exist
-)
+type OrderPlaced struct {
+    OrderID string
+}
+
+func RoundTrip(ctx context.Context) ([]mink.Event, error) {
+    store := mink.New(memory.NewAdapter(), mink.WithStrictReplay())
+    defer store.Close()
+    if err := store.Initialize(ctx); err != nil {
+        return nil, err
+    }
+    store.RegisterEvents(OrderPlaced{})
+
+    id := mink.NewStreamID("Order", "123").String()
+    err := store.Append(ctx, id, []any{OrderPlaced{OrderID: "123"}},
+        mink.ExpectVersion(mink.NoStream),
+        mink.WithAppendMetadata(mink.Metadata{CorrelationID: "request-1"}),
+    )
+    if err != nil {
+        return nil, err
+    }
+    return store.Load(ctx, id)
+}
 ```
+
+`Append` defaults to `mink.AnyVersion`. For a command based on existing
+aggregate state, prefer `SaveAggregate` or pass an exact version.
+
+| Expected version | Write condition | Rejected condition |
+| --- | --- | --- |
+| `mink.AnyVersion` (−1) | No version precondition | A concurrent first insert can still conflict |
+| `mink.NoStream` (0) | Stream absent | `mink.ErrConcurrencyConflict` |
+| `mink.StreamExists` (−2) | Stream present | `mink.ErrStreamNotFound` |
+| Positive version | Current version equals the supplied value | `mink.ErrConcurrencyConflict` |
+| Below −2 | Invalid | `mink.ErrInvalidVersion` |
+
+The normal append path rejects an empty stream ID or batch. It prepares the
+whole batch before calling the adapter. The adapter checks the expected version
+inside its write boundary and assigns consecutive stream versions. The root
+method returns an error only. Use `errors.Is` for conflict handling. On a
+conflict, reload a **fresh** aggregate and re-evaluate the command. An uncertain
+commit outcome needs reconciliation before retry.
+
+`SaveAggregate` uses `AggregateType() + "-" + AggregateID()` and `Version()`.
+Recording uncommitted changes must leave that version unchanged. A successful
+save updates the version for aggregates implementing `mink.VersionSetter`,
+advances the original version on `AggregateBase` and clears pending events.
+An append by itself does not run inline or live projections. Use the
+[projection engine](./read-models.md) explicitly.
 
 ### Loading Events
 
-```go
-// LoadStream retrieves all events from a stream
-func (s *EventStore) LoadStream(
-    ctx context.Context,
-    streamID StreamID,
-) ([]StoredEvent, error)
+| Method on `*mink.EventStore` | Result |
+| --- | --- |
+| `Load(ctx, id)` | All processed events in ascending stream version |
+| `LoadFrom(ctx, id, v)` | Processed events with version strictly greater than `v` |
+| `LoadRaw(ctx, id, v)` | The same version range in stored form, before field decryption, upcasting and deserialization |
+| `ProcessStoredEvent(ctx, stored)` | Run the configured read pipeline on one raw event |
+| `GetStreamInfo(ctx, id)` | Stream metadata, or an error matching `mink.ErrStreamNotFound` |
+| `LoadAggregate(ctx, agg)` | Apply stored events to a fresh aggregate with its type and ID set |
 
-// LoadStreamFrom retrieves events from a specific version
-func (s *EventStore) LoadStreamFrom(
-    ctx context.Context,
-    streamID StreamID,
-    fromVersion int64,
-) ([]StoredEvent, error)
-
-// LoadStreamRange retrieves a range of events
-func (s *EventStore) LoadStreamRange(
-    ctx context.Context,
-    streamID StreamID,
-    fromVersion int64,
-    count int,
-) ([]StoredEvent, error)
-```
+In both bundled backends a missing stream produces an empty load. Use
+`GetStreamInfo` if absence must fail. `LoadAggregate` sets the version to the
+number of events loaded when the aggregate supports it. A backend must return
+the entire stream in order, even when it uses pagination internally.
 
 ### Subscriptions
 
-```go
-// SubscribeToStream subscribes to a single stream
-func (s *EventStore) SubscribeToStream(
-    ctx context.Context,
-    streamID StreamID,
-    fromVersion int64,
-) (<-chan StoredEvent, error)
+The `EventStore` methods return a `mink.Subscription`. Consume `Events()`,
+check `Err()` after the channel closes and call `Close()` when finished.
+Cancel the parent context to interrupt in-flight work. Receive errors can
+surface asynchronously, including `mink.ErrSubscriptionNotSupported` on the
+catch-up path.
 
-// SubscribeToAll subscribes to all events (for projections)
-func (s *EventStore) SubscribeToAll(
-    ctx context.Context,
-    fromPosition uint64,
-) (<-chan StoredEvent, error)
+| Method | Exclusive cursor | Execution |
+| --- | --- | --- |
+| `SubscribeAll(ctx, position)` | Global position | Catch up through `LoadFromPosition` and poll for new rows |
+| `SubscribeCategory(ctx, category, position)` | Global position | Same catch-up with a Go category filter |
+| `SubscribeStream(ctx, id, version)` | Stream version | Prefer the adapter's stream subscription, otherwise try filtered global catch-up |
 
-// SubscribeToCategory subscribes to all streams in a category
-func (s *EventStore) SubscribeToCategory(
-    ctx context.Context,
-    category string,
-    fromPosition uint64,
-) (<-chan StoredEvent, error)
-```
+Subscriptions deliver `mink.StoredEvent` values. Configured field decryption
+runs before application filtering. The payload retains its stored schema
+version. To change the default options, start from
+`mink.DefaultSubscriptionOptions()` and update the fields you need. The
+stream bridge forwards only the buffer size to the native adapter and applies
+the filter in Go. Adapter retry policies can therefore differ.
+
+For durable consumers, persist progress only after handling each event and
+make handlers safe to repeat. The memory adapter's live channels may drop
+events under pressure. PostgreSQL polls for updates. No subscription call
+automatically checkpoints application work.
 
 ### Filtered feed reads
 
-`LoadEventsFromPositionFiltered` is a filtered variant of the load-from-position read
-for **introspection** — audit browsers, migration/backfill scanners, and diagnostics
-that read the raw event log by an *indexed* axis instead of loading the whole feed and
-filtering in application code.
+`LoadEventsFromPosition(ctx, after, limit)` requires
+`adapters.SubscriptionAdapter`. `LoadEventsFromPositionFiltered` checks the
+separate `adapters.FilteredFeedAdapter` capability, even for an empty filter.
+Unsupported calls return `mink.ErrSubscriptionNotSupported` or
+`mink.ErrFilteredFeedNotSupported` respectively.
 
 ```go
-// LoadEventsFromPositionFiltered reads events after a global position that match an
-// indexed FeedFilter, pushing the predicate down to storage.
-func (s *EventStore) LoadEventsFromPositionFiltered(
-    ctx context.Context,
-    fromPosition uint64,
-    limit int,
-    filter FeedFilter, // alias of adapters.FeedFilter
-) ([]StoredEvent, error)
-
-// FeedFilter selects by indexed columns only. Axes AND-compose; a multi-valued axis
-// is an OR/IN set. An empty filter behaves exactly like the unfiltered read.
-type FeedFilter struct {
-    EventTypes []string // event_type IN (...)   — idx_events_type
-    StreamIDs  []string // stream_id  IN (...)   — idx_events_stream
-    Category   string   // stream_id  LIKE '<Category>-%'
-}
+batch, err := store.LoadEventsFromPositionFiltered(ctx, after, 100, mink.FeedFilter{
+    EventTypes: []string{"OrderPlaced", "OrderShipped"},
+    Category:   "Order",
+})
 ```
 
-Results keep the ordering, `limit`, exclusivity, and gapless safe-watermark
-guarantees of `LoadEventsFromPosition`. Filtering is **indexed-only by design**:
-querying the feed by unindexed data (a tenant in `metadata`, a payload field) belongs
-in a purpose-built read model, not here — which keeps this a bounded introspection
-primitive rather than an ad-hoc query engine over the log. Adapters that cannot serve
-it return `ErrFilteredFeedNotSupported`; the in-memory and PostgreSQL adapters both
-implement it.
+Both operations return raw events with `GlobalPosition > after`, ascending.
+A nonpositive limit defaults to 1,000 in both adapters. Filters combine
+`EventTypes`, `StreamIDs` and the literal category prefix with AND. Multiple
+values on one axis match any listed value. PostgreSQL pushes these predicates
+into SQL. Memory scans its log. Project a read model for payload queries.
+
+:::warning Delivery and inventory serve different purposes
+PostgreSQL uses a transaction-age filter to delay delivery while writes are
+in flight. An empty page can be temporary. `GetLastPosition` and an inventory
+scan can see committed rows the feed is holding back. Never advance a consumer
+checkpoint to either of those heads.
+
+The filter uses the current row version's `xmin`, which changes on an update.
+A rewrite of an earlier event while another transaction holds an older
+transaction ID can hide that event even when a later position is returned.
+Pause advancing consumers during in-place rewrites, let overlapping writers
+finish and reconcile affected checkpoints before resuming. See
+[ADR-002](/docs/adr/postgresql-primary-storage#subscription-via-polling).
+:::
 
 ## PostgreSQL Schema
 
-```sql
--- Event streams table
-CREATE TABLE streams (
-    id              BIGSERIAL PRIMARY KEY,
-    stream_id       VARCHAR(500) NOT NULL UNIQUE,
-    category        VARCHAR(250) NOT NULL,
-    version         BIGINT NOT NULL DEFAULT 0,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+`postgres.NewAdapter` defaults to schema `mink`. `Initialize` calls `Migrate`
+and creates the following core objects. The implementation and generated DDL
+share `eventStoreSchemaStatements` in `adapters/postgres/postgres.go`.
 
-CREATE INDEX idx_streams_category ON streams(category);
+| Table | Stored state |
+| --- | --- |
+| `streams` | Unique stream ID, category, current version and timestamps |
+| `events` | `BIGSERIAL` position primary key, unique stream/version pair, event UUID, type, JSONB data and metadata, timestamp |
+| `snapshots` | One row per stream with its version and `BYTEA` data |
+| `checkpoints` | Projection name, position, status and update time |
 
--- Events table
-CREATE TABLE events (
-    global_position BIGSERIAL PRIMARY KEY,
-    stream_id       VARCHAR(500) NOT NULL,
-    version         BIGINT NOT NULL,
-    event_id        UUID NOT NULL DEFAULT gen_random_uuid(),
-    event_type      VARCHAR(500) NOT NULL,
-    data            JSONB NOT NULL,
-    metadata        JSONB,
-    timestamp       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-
-    UNIQUE(stream_id, version)
-);
-
-CREATE INDEX idx_events_stream ON events(stream_id, version);
-CREATE INDEX idx_events_type ON events(event_type);
-CREATE INDEX idx_events_timestamp ON events(timestamp);
-
--- Optimistic concurrency is enforced by the UNIQUE(stream_id, version)
--- constraint above together with the adapter's append logic; the adapter does
--- not create a stored procedure.
-```
+Initialize optional outbox, saga, idempotency, audit and standalone subject
+index stores separately. Use [schema inspection](../guide/schema-inspection.md)
+to check deployed objects. Creating missing tables does not reconcile existing
+columns with current definitions.
 
 ## Serialization
 
-```go
-// EventSerializer handles event payload serialization
-type EventSerializer interface {
-    Serialize(event interface{}) ([]byte, error)
-    Deserialize(data []byte, eventType string) (interface{}, error)
-}
+The default JSON serializer derives the stored name from the Go type. Register
+each event before loading history, including in workers that never write.
+An unregistered JSON object becomes a `map[string]any`. A type switch in
+`ApplyEvent` can silently ignore it. `mink.WithStrictReplay()` makes
+`LoadAggregate` fail on an unresolved type. `WithAutoRegisterOnAppend` can
+help within a single process, but cannot register old events on a cold start.
+See [ADR-007](/docs/adr/json-serialization) for compatibility rules.
 
-// JSONSerializer is the default implementation
-type JSONSerializer struct {
-    registry map[string]reflect.Type
-}
-
-func (s *JSONSerializer) RegisterEvent(eventType string, example interface{}) {
-    s.registry[eventType] = reflect.TypeOf(example)
-}
-
-// Usage
-serializer := go-mink.NewJSONSerializer()
-serializer.RegisterEvent("OrderCreated", OrderCreated{})
-serializer.RegisterEvent("ItemAdded", ItemAdded{})
-
-store := go-mink.NewEventStore(adapter, go-mink.WithSerializer(serializer))
-```
-
-:::warning Binary serializers require a byte-oriented store
-The default `JSONSerializer` emits JSON text, which the PostgreSQL adapter's
-`JSONB` `data` column stores directly. The binary serializers
-(`serializer/msgpack`, `serializer/protobuf`) emit non-JSON bytes, so pairing one
-with the PostgreSQL (JSONB) adapter makes the first `Append`/`SaveAggregate`
-return `mink.ErrBinarySerializerUnsupported` (detected at construction, surfaced
-before any write). Use a binary serializer only with the in-memory adapter or a
-`BYTEA`-backed store.
-:::
+The PostgreSQL event table requires JSON. A binary serializer that reports
+its format triggers `mink.ErrBinarySerializerUnsupported` on the direct
+store's `Append` and `SaveAggregate` before an attempted write. Use JSON
+with PostgreSQL and with field encryption. The outbox wrapper has its own
+write path. Configure compatible serializers and explicit event registrations
+when using it.
 
 ## Metadata
 
-```go
-// Metadata contains event context
-type Metadata struct {
-    // Correlation ID for distributed tracing
-    CorrelationID string `json:"correlationId,omitempty"`
+`mink.WithAppendMetadata` sets correlation, causation, user, tenant and
+custom fields for the batch. Set these deliberately at the application
+boundary. A tenant ID in metadata alone does not isolate a stream.
 
-    // Causation ID links to causing event/command
-    CausationID string `json:"causationId,omitempty"`
-
-    // User who triggered this event
-    UserID string `json:"userId,omitempty"`
-
-    // Tenant ID for multi-tenancy
-    TenantID string `json:"tenantId,omitempty"`
-
-    // Custom key-value pairs
-    Custom map[string]string `json:"custom,omitempty"`
-}
-
-// MetadataFromContext extracts metadata from context
-func MetadataFromContext(ctx context.Context) Metadata {
-    return Metadata{
-        CorrelationID: trace.SpanFromContext(ctx).SpanContext().TraceID().String(),
-        UserID:        auth.UserFromContext(ctx),
-        TenantID:      tenant.FromContext(ctx),
-    }
-}
-```
+Before storage the core sanitizes reserved metadata, applies schema-version
+and subject-tag policies, encrypts configured JSON fields and checks the final
+payload against `WithMaxEventSize` when configured. On processed reads the
+order is decryption, upcasting, then deserialization. The
+[security guide](/docs/security) covers the metadata policies and administrative
+rewrite exception.
 
 ## Snapshots
 
-```go
-// Snapshot stores aggregate state for fast loading
-type Snapshot struct {
-    StreamID  StreamID
-    Version   int64
-    Data      []byte
-    Timestamp time.Time
-}
+`adapters.SnapshotAdapter` stores bytes at a stream version. Both bundled
+adapters replace the current snapshot on save, even if the supplied version
+is older. Serialize snapshot writers for each stream. A missing snapshot
+returns `nil, nil`.
 
-// SnapshotStore manages aggregate snapshots
-type SnapshotStore interface {
-    Save(ctx context.Context, snapshot Snapshot) error
-    Load(ctx context.Context, streamID StreamID) (*Snapshot, error)
-    Delete(ctx context.Context, streamID StreamID) error
-}
-
-// SnapshotPolicy determines when to create snapshots
-type SnapshotPolicy interface {
-    ShouldSnapshot(aggregate Aggregate) bool
-}
-
-// Every N events
-type EveryNEventsPolicy struct {
-    N int
-}
-
-func (p EveryNEventsPolicy) ShouldSnapshot(agg Aggregate) bool {
-    return agg.Version()%int64(p.N) == 0
-}
-```
+For manual recovery, validate and restore the snapshot using application
+code, then call `LoadFrom(ctx, id, snapshot.Version)` and apply the remaining
+events in order. Set the aggregate's version to the last applied version.
+If a snapshot is missing or incompatible, replay from the beginning with a
+fresh aggregate. `LoadAggregate` does not consult the snapshot table.
+Snapshot data is outside the event field-encryption pipeline.
 
 ---
 
-Next: [Read Models →](read-models)
+Next: [Read Models →](./read-models.md)

@@ -1125,6 +1125,9 @@ func runDemo(ctx context.Context, app *app.Application) error {
 	if err != nil {
 		return fmt.Errorf("create cart failed: %w", err)
 	}
+	if result.IsError() {
+		return fmt.Errorf("create cart error: %w", result.Error)
+	}
 	fmt.Printf("   ✅ Cart created: %s\n", result.AggregateID)
 
 	// 3. Add item to cart
@@ -1139,6 +1142,9 @@ func runDemo(ctx context.Context, app *app.Application) error {
 	if err != nil {
 		return fmt.Errorf("add to cart failed: %w", err)
 	}
+	if result.IsError() {
+		return fmt.Errorf("add to cart error: %w", result.Error)
+	}
 	if data, ok := result.Data.(map[string]interface{}); ok {
 		fmt.Printf("   ✅ Item added: %d items, total $%.2f\n", 
 			data["itemCount"], data["totalAmount"])
@@ -1152,6 +1158,9 @@ func runDemo(ctx context.Context, app *app.Application) error {
 	})
 	if err != nil {
 		return fmt.Errorf("checkout failed: %w", err)
+	}
+	if result.IsError() {
+		return fmt.Errorf("checkout error: %w", result.Error)
 	}
 	fmt.Printf("   ✅ Cart checked out, order: %s\n", "ORDER-001")
 
@@ -1178,6 +1187,9 @@ func runDemo(ctx context.Context, app *app.Application) error {
 	if err != nil {
 		return fmt.Errorf("place order failed: %w", err)
 	}
+	if result.IsError() {
+		return fmt.Errorf("place order error: %w", result.Error)
+	}
 	if data, ok := result.Data.(map[string]interface{}); ok {
 		fmt.Printf("   ✅ Order placed: total $%.2f, status: %s\n", 
 			data["totalAmount"], data["status"])
@@ -1194,6 +1206,9 @@ func runDemo(ctx context.Context, app *app.Application) error {
 	if err != nil {
 		return fmt.Errorf("process payment failed: %w", err)
 	}
+	if result.IsError() {
+		return fmt.Errorf("process payment error: %w", result.Error)
+	}
 	if data, ok := result.Data.(map[string]interface{}); ok {
 		fmt.Printf("   ✅ Payment processed, status: %s\n", data["status"])
 	}
@@ -1207,6 +1222,9 @@ func runDemo(ctx context.Context, app *app.Application) error {
 	})
 	if err != nil {
 		return fmt.Errorf("ship order failed: %w", err)
+	}
+	if result.IsError() {
+		return fmt.Errorf("ship order error: %w", result.Error)
 	}
 	if data, ok := result.Data.(map[string]interface{}); ok {
 		fmt.Printf("   ✅ Order shipped: %s via %s\n", 

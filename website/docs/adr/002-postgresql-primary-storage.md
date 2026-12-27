@@ -11,209 +11,135 @@ sidebar_position: 2
 
 ## Context
 
-go-mink needs a reliable, production-ready storage backend for events. The storage must support:
-
-1. **ACID Transactions**: Atomic event appends with version checks
-2. **Optimistic Concurrency**: Detect concurrent modifications
-3. **Efficient Queries**: Load events by stream, position, or time
-4. **Subscriptions**: Support for change notifications
-5. **Scalability**: Handle millions of events
-6. **Operational Maturity**: Well-understood operations, backup, monitoring
-
-We need to choose between:
-- Dedicated event stores (EventStoreDB)
-- Relational databases (PostgreSQL, MySQL)
-- Document databases (MongoDB)
-- Custom solutions
+The first durable backend needed to append an event batch atomically,
+reject stale writers, load a stream in order and expose a resumable feed.
+A deployment also needs familiar tooling for connection management, backup
+and schema inspection.
 
 ## Decision
 
-We will use **PostgreSQL** as the primary storage backend with a custom schema optimized for event sourcing.
+Use PostgreSQL as the reference durable backend. Keep the stream contract
+small enough that another engine can provide it using different primitives.
+Treat query builders, native SQL, advisory locks and administrative commands
+as PostgreSQL functionality unless a shared capability describes their
+observable behavior.
 
 ### Schema Design
 
-The adapter uses a **two-table design**: a `streams` table that tracks the
-current version (and category) of each stream, plus an `events` table that
-stores the immutable event records. The `events` table uses `global_position`
-(a `BIGSERIAL`) as its **primary key**, which gives both a compact row identity
-and a total global ordering for catch-up subscriptions. The unique
-`(stream_id, version)` constraint enforces optimistic concurrency. The schema is
-configurable via `WithSchema`; the core table names are `streams` and `events`.
+The `streams` row stores the current version and category. The `events`
+table stores the history. Their keys protect two different invariants.
+The unique stream ID arbitrates concurrent creation. The unique pair
+`(stream_id, version)` prevents duplicate versions for an existing stream.
+`global_position` identifies an event row independently of stream version.
 
-```sql
-CREATE TABLE streams (
-    id              BIGSERIAL PRIMARY KEY,
-    stream_id       VARCHAR(500) NOT NULL UNIQUE,
-    category        VARCHAR(250) NOT NULL,
-    version         BIGINT NOT NULL DEFAULT 0,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX idx_streams_category ON streams (category);
-
-CREATE TABLE events (
-    global_position BIGSERIAL PRIMARY KEY,
-    stream_id       VARCHAR(500) NOT NULL,
-    version         BIGINT NOT NULL,
-    event_id        UUID NOT NULL DEFAULT gen_random_uuid(),
-    event_type      VARCHAR(500) NOT NULL,
-    data            JSONB NOT NULL,
-    metadata        JSONB,
-    timestamp       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (stream_id, version)
-);
-
-CREATE INDEX idx_events_stream ON events (stream_id, version);
-CREATE INDEX idx_events_type ON events (event_type);
-CREATE INDEX idx_events_timestamp ON events (timestamp);
-```
-
-The adapter also creates `snapshots` and `checkpoints` tables as part of the
-core schema. Outbox, idempotency, and saga tables are created separately by
-their respective sub-stores.
+The [schema summary](../core/event-store.md#postgresql-schema) lists the
+other core tables. Use `eventStoreSchemaStatements` in
+`adapters/postgres/postgres.go` for executable DDL. Initialize sibling
+stores separately.
 
 ### Key Features Used
 
-1. **JSONB**: Flexible event `data`/`metadata` storage with indexing
-2. **BIGSERIAL primary key**: Global ordering and row identity via `global_position`
-3. **UNIQUE Constraint**: Optimistic concurrency via `(stream_id, version)` on `events`
-4. **`streams` table**: Authoritative current version per stream for fast version checks
-5. **Polling subscriptions**: Catch-up via `global_position` (see below)
+- Row locks serialize the short write phase for an existing stream.
+- JSONB stores event payloads and metadata for inspection and filtering.
+- A sequence allocates global positions. It can leave gaps after rollback
+  and different streams can commit in a different order from allocation.
+- PostgreSQL can include the outbox insert in the event transaction.
 
 ### Concurrency Control
 
-Appends run inside a transaction that checks the stream's current version in the
-`streams` table, inserts the new rows into `events`, and updates the stream
-version — all atomically. A mismatch between the expected version and the
-stored version aborts the transaction with a concurrency conflict:
-
-```sql
--- Inside a single transaction:
--- 1. Read and lock the current version.
-SELECT version FROM streams WHERE stream_id = $1 FOR UPDATE;
-
--- 2. If it matches the expected version, insert the new event(s).
-INSERT INTO events (stream_id, version, event_type, data, metadata)
-VALUES ($1, $2, $3, $4, $5)
-RETURNING global_position;
-
--- 3. Bump the stream's version.
-UPDATE streams SET version = $2, updated_at = NOW() WHERE stream_id = $1;
-```
+`PostgresAdapter.appendInTx` first reads the stream version with
+`SELECT … FOR UPDATE`. If the row is absent, it checks the creation
+precondition and attempts a unique insert. It appends each event and
+updates the stream version under the same transaction. The caller inside
+the adapter commits after the batch, including any associated outbox rows.
+See [ADR-006](/docs/adr/optimistic-concurrency) for the application behavior.
 
 ## Consequences
 
 ### Positive
 
-1. **Familiar Technology**: Most teams already know PostgreSQL
-2. **Operational Maturity**: Proven backup, replication, monitoring
-3. **JSONB Power**: Flexible schema with query capabilities
-4. **Transaction Support**: Can combine event writes with other operations
-5. **Cloud Availability**: Available on all major cloud providers
-6. **No Vendor Lock-in**: Open source, portable
-7. **Cost Effective**: No additional licensing for event store
-8. **Ecosystem**: Rich tooling (pgAdmin, pg_dump, etc.)
+A single database transaction covers each stream append and its associated
+outbox inserts. The relational schema also supports independent read models
+and operational inspection.
 
 ### Negative
 
-1. **Not Purpose-Built**: Less optimized than dedicated event stores
-2. **Subscription Limitations**: LISTEN/NOTIFY has message size limits
-3. **Partitioning Complexity**: Manual partitioning for very large datasets
-4. **No Built-in Projections**: Must implement projection engine ourselves
+Polling increases query load and introduces latency. Storage-specific
+operations require separate testing, including row visibility, lock
+contention and failure during commit. The durable adapter requires JSON
+for event data.
 
 ### Neutral
 
-1. **Schema Management**: Need to handle migrations
-2. **Connection Pooling**: Standard PostgreSQL considerations apply
+A new backend can implement the core stream contract before implementing a
+feed, a repository or a migration runner. Each capability needs independent
+tests. The PostgreSQL schema itself is an implementation choice.
 
 ## Alternatives Considered
 
 ### Alternative 1: EventStoreDB
 
-**Description**: Purpose-built event store database.
-
-**Pros**:
-- Optimized for event sourcing
-- Built-in subscriptions
-- Projections in JavaScript
-
-**Rejected because**:
-- Additional infrastructure component
-- Less familiar to most teams
-- Licensing considerations for enterprise features
-- Smaller community in Go ecosystem
+A dedicated event store could supply native stream and subscription
+semantics. Supporting it would add another deployment model and require
+mapping its expected-version and checkpoint semantics.
 
 ### Alternative 2: MongoDB
 
-**Description**: Document database with change streams.
-
-**Pros**:
-- Flexible schema
-- Good Go driver
-- Change streams for subscriptions
-
-**Rejected because**:
-- Weaker transaction guarantees (improved in recent versions)
-- Less suitable for strict ordering requirements
-- JSONB in PostgreSQL provides similar flexibility
+MongoDB supports [multi-document transactions](https://www.mongodb.com/docs/manual/core/transactions/)
+on replica sets and sharded clusters. A future adapter must define which
+documents participate in the atomic append and how to resume the
+position-based API. A change-stream token alone does not implement a
+numeric, exclusive global cursor. Those are design decisions for a separate
+adapter.
 
 ### Alternative 3: Apache Kafka
 
-**Description**: Distributed event streaming platform.
-
-**Pros**:
-- Excellent for high-throughput
-- Built-in partitioning
-- Strong ecosystem
-
-**Rejected because**:
-- Complex infrastructure
-- Not designed for entity-level streams
-- Retention policies complicate event sourcing
-- Overkill for many use cases
+Partition ordering and retention policies are useful for delivery. Using
+a broker as the authoritative aggregate store would also require
+stream-version checks and a replay strategy for retained history.
 
 ### Alternative 4: Custom File-Based Store
 
-**Description**: Append-only log files.
-
-**Rejected because**:
-- Would need to build everything from scratch
-- No query capabilities
-- Complex replication/backup
-- Not suitable for production
+An embedded log would need its own crash recovery, concurrency control and
+backup procedures. PostgreSQL already provides the database operations
+used by the reference implementation.
 
 ## Implementation Notes
 
 ### Connection Pooling
 
-We use `pgx` for connection pooling:
-
-```go
-config, _ := pgxpool.ParseConfig(connStr)
-config.MaxConns = 25
-config.MinConns = 5
-pool, _ := pgxpool.NewWithConfig(ctx, config)
-```
+`postgres.NewAdapter` calls `sql.Open("pgx", connStr)`. The connection
+pool is a `*sql.DB`. `NewAdapterWithDB` accepts a pre-existing pool.
+Both forms close the pool when the adapter closes. See
+[pool configuration](../core/adapters.md#postgresql-adapter).
 
 ### Subscription via Polling
 
-For reliable subscriptions, we use polling with checkpoints rather than LISTEN/NOTIFY:
+Global position scans in `adapters/postgres/subscription.go` sort by
+`global_position` and filter on the age of each tuple's `xmin` relative
+to the snapshot's oldest active transaction. This holds back newer rows
+in the concurrent append case exercised by
+`TestPostgresAdapter_LoadFromPosition_SafeWatermark`. A delayed page
+does not establish the end of committed history.
 
-```go
-func (s *Subscriber) Poll(ctx context.Context, fromPosition uint64) ([]StoredEvent, error) {
-    return s.db.Query(ctx, `
-        SELECT * FROM events
-        WHERE global_position > $1
-        ORDER BY global_position
-        LIMIT 100
-    `, fromPosition)
-}
-```
+**Known limitation.** This is a per-row predicate, so it cannot prove that
+every lower position is safe to skip. An update creates a new row version
+with a new `xmin`. On PostgreSQL 17, given two committed positions 1 and 2,
+holding another transaction ID open and rewriting position 1 on a separate
+connection can let a read after zero return only position 2. A consumer
+checkpointed at 2 then misses 1 even after the older transaction ends.
+Transaction IDs and sequence positions can also be allocated in different
+orders. Quiesce consumers for rewrites, allow overlapping writers to finish
+and check their progress before resuming.
+
+For a complete snapshot of committed events, the separate
+`EventInventoryAdapter` uses repeatable read and optionally locks the
+events table against writers. Its positions must never be persisted as
+subscription checkpoints.
 
 ## References
 
-- [PostgreSQL JSONB Documentation](https://www.postgresql.org/docs/current/datatype-json.html)
-- [Marten's PostgreSQL Usage](https://martendb.io/documents/storage.html)
-- [pgx Driver](https://github.com/jackc/pgx)
-- [Event Sourcing with PostgreSQL](https://dev.to/oliamb/event-sourcing-with-postgresql-28d1)
+- [PostgreSQL row versions and system columns](https://www.postgresql.org/docs/17/ddl-system-columns.html)
+- [Sequence allocation and rollback](https://www.postgresql.org/docs/17/functions-sequence.html)
+- [Explicit locking](https://www.postgresql.org/docs/17/explicit-locking.html)
+- [Adapter capabilities](../core/adapters.md#adapter-interfaces)

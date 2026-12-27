@@ -91,10 +91,17 @@ type AddItemCommand struct {
     OrderID  string
     SKU      string
     Quantity int
+    Price    float64
 }
 
 func (c AddItemCommand) CommandType() string { return "AddItem" }
 func (c AddItemCommand) AggregateID() string { return c.OrderID }
+func (c AddItemCommand) Validate() error {
+    if c.OrderID == "" || c.SKU == "" || c.Quantity <= 0 || c.Price < 0 {
+        return errors.New("invalid order item")
+    }
+    return nil
+}
 ```
 
 ---
@@ -104,7 +111,7 @@ func (c AddItemCommand) AggregateID() string { return c.OrderID }
 ### Generic Handler
 
 ```go
-handler := mink.NewGenericHandler(
+createOrderHandler := mink.NewGenericHandler(
     func(ctx context.Context, cmd CreateOrderCommand) (mink.CommandResult, error) {
         order := NewOrder(uuid.New().String())
         if err := order.Create(cmd.CustomerID); err != nil {
@@ -122,7 +129,7 @@ handler := mink.NewGenericHandler(
 Handles the full aggregate lifecycle automatically:
 
 ```go
-handler := mink.NewAggregateHandler(mink.AggregateHandlerConfig[AddItemCommand, *Order]{
+addItemHandler := mink.NewAggregateHandler(mink.AggregateHandlerConfig[AddItemCommand, *Order]{
     Store:   store,
     Factory: NewOrder,
     Executor: func(ctx context.Context, order *Order, cmd AddItemCommand) error {

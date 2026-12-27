@@ -14,10 +14,10 @@ const config: Config = {
   projectName: "go-mink",
 
   onBrokenLinks: "throw",
-  onBrokenMarkdownLinks: "warn",
 
   markdown: {
     format: "detect",
+    hooks: { onBrokenMarkdownLinks: "throw" },
   },
 
   i18n: {

@@ -1,7 +1,8 @@
 # stream-type-audit Specification
 
 ## Purpose
-TBD - created by archiving change replay-type-safety. Update Purpose after archive.
+Identify historical event names that a running reader cannot resolve before replay or deployment.
+
 ## Requirements
 ### Requirement: Read-only unregistered-type audit
 The package SHALL provide a read-only helper that scans a stream — and an all-streams variant — and returns the distinct event types present in storage that are NOT currently registered. The audit SHALL NOT append, mutate, or delete any event (append-only invariant preserved) and SHALL be usable as a pre-deploy / migration safety check.
