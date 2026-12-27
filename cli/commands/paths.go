@@ -1,14 +1,77 @@
 package commands
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 )
+
+// openProjectDir creates and opens a directory through the project root.
+// Keep file operations relative to the returned handle so a replaced parent
+// symlink can't redirect a write after path validation.
+func openProjectDir(root, dir string) (*os.Root, error) {
+	project, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = project.Close() }()
+	return openProjectSubdir(project, dir)
+}
+
+func openProjectSubdir(project *os.Root, dir string) (*os.Root, error) {
+	// os.Root rejects absolute links, even to a directory inside the
+	// project. Use the verified relative target for both operations.
+	rel, err := relativeInsideDir(project.Name(), dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := project.MkdirAll(rel, 0o755); err != nil {
+		return nil, err
+	}
+	return project.OpenRoot(rel)
+}
+
+// createProjectFile creates a new, non-sensitive source file or placeholder.
+// Exclusive creation also rejects dangling symlinks.
+func createProjectFile(dir *os.Root, name string, data []byte) error {
+	f, err := dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = dir.Remove(name)
+	}
+	return err
+}
+
+// replaceProjectFile never truncates the previous inode, even if it is
+// hard-linked elsewhere or swapped for a symlink during generation.
+func replaceProjectFile(dir *os.Root, name string, data []byte) error {
+	info, err := dir.Lstat(name)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to overwrite non-regular file %q", name)
+	}
+	tmp := ".mink-" + rand.Text()
+	if err := createProjectFile(dir, tmp, data); err != nil {
+		return err
+	}
+	if err := dir.Rename(tmp, name); err != nil {
+		_ = dir.Remove(tmp)
+		return err
+	}
+	return nil
+}
 
 // ensureInsideDir verifies that path, once made absolute, cleaned and with
 // symbolic links resolved, lies inside root (or is root itself). It is the
@@ -27,33 +90,34 @@ import (
 // ancestor of root, or to a sibling tree is rejected with an error that names
 // both the offending path and the root it had to stay in.
 func ensureInsideDir(root, path string) error {
+	_, err := relativeInsideDir(root, path)
+	return err
+}
+
+func relativeInsideDir(root, path string) (string, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
-		return fmt.Errorf("resolve root %q: %w", root, err)
+		return "", fmt.Errorf("resolve root %q: %w", root, err)
 	}
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return fmt.Errorf("resolve path %q: %w", path, err)
+		return "", fmt.Errorf("resolve path %q: %w", path, err)
 	}
 
 	realRoot, err := resolvePath(absRoot)
 	if err != nil {
-		return fmt.Errorf("resolve root %q: %w", root, err)
+		return "", fmt.Errorf("resolve root %q: %w", root, err)
 	}
 	realPath, err := resolvePath(absPath)
 	if err != nil {
-		return fmt.Errorf("resolve path %q: %w", path, err)
+		return "", fmt.Errorf("resolve path %q: %w", path, err)
 	}
 
 	rel, err := filepath.Rel(realRoot, realPath)
-	if err != nil {
-		// Different volumes (Windows) or otherwise unrelated: not inside.
-		return fmt.Errorf("path %q resolves outside %q", path, absRoot)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("path %q resolves outside %q", path, absRoot)
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("path %q resolves outside %q", path, absRoot)
-	}
-	return nil
+	return rel, nil
 }
 
 // resolvePath returns path with symbolic links evaluated. path must be

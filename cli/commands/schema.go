@@ -56,7 +56,7 @@ func newSchemaGenerateCommand() *cobra.Command {
 				if err := os.WriteFile(output, []byte(schema), 0644); err != nil {
 					return err
 				}
-				styles.Println(styles.FormatSuccess(fmt.Sprintf("Schema written to %s", output)))
+				styles.Println(styles.FormatSuccess(fmt.Sprintf("Schema written to %s", terminalSafe(output))))
 			} else {
 				styles.Println(schema)
 			}
@@ -131,11 +131,11 @@ Requires a configured non-memory driver and a reachable database (DATABASE_URL).
 			}
 
 			if !result.TableExists {
-				styles.Println(styles.FormatError(result.Message))
+				styles.Println(styles.FormatError(terminalSafe(result.Message)))
 				return fmt.Errorf("event store schema is missing; run 'mink migrate up' to create the tables")
 			}
 
-			styles.Println(styles.FormatSuccess(fmt.Sprintf("Schema is valid: %s", result.Message)))
+			styles.Println(styles.FormatSuccess(fmt.Sprintf("Schema is valid: %s", terminalSafe(result.Message))))
 			return nil
 		},
 	}

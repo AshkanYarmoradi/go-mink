@@ -333,16 +333,26 @@ Keys are scoped per principal before they reach the store: `Scope` (default
 or suppress each other's commands. Spelling out the scope's byte length makes the encoding
 injective: no client-chosen key, even one containing `|` or `:`, can make one scope's key
 collide with another's (tenant `a` + key `b|x` → `1:a|b|x`; tenant `a|b` + key `x` →
-`3:a|b|x`). Run the tenant middleware *before* the idempotency middleware; supply a `Scope`
-that returns `""` to disable scoping (the pre-hardening behavior — the key is then stored
-verbatim). A key longer than `mink.MaxIdempotencyKeyLength` (255 bytes — the PostgreSQL
-column width) is replaced by `<len:scope|><CommandType>:sha256:<digest of the scoped key>`
-(the scope prefix stays visible, truncated with the command type on a rune boundary to fit;
-the digest covers the full scoped key), so an over-long client key cannot fail the insert
-and silently defeat deduplication under fail-open. `NewIdempotencyRecord` likewise bounds
+`3:a|b|x`). Run the tenant middleware *before* the idempotency middleware. A `Scope`
+returning `""` disables tenant scoping. Ordinary unscoped keys stay unchanged.
+An unscoped key starting with a decimal number followed by `:` gets a `0:|` prefix,
+including when it already starts with `0:|`. This keeps unscoped requests separate
+from tenant keys.
+
+Keys containing the reserved `:sha256:` marker and keys longer than
+`mink.MaxIdempotencyKeyLength` (255 bytes after scoping) use a digest of the full
+encoded key. The scope and command name stay visible up to the space available.
+`NewIdempotencyRecord` likewise bounds
 `CommandType` and `AggregateID` to `mink.MaxIdempotencyFieldLength` (255 bytes).
 `mink.EffectiveIdempotencyKey(cmdType, scope, key)` computes the exact key the middleware
 will store, for inspection or pre-seeding.
+
+Before upgrading, identify both scoped and unscoped legacy keys containing
+`:sha256:` anywhere, along with any records where an unscoped key could have
+collided with a scope-like prefix. Drain outstanding requests and let these
+entries expire, or migrate them using trusted ownership data and the original
+keys with `mink.EffectiveIdempotencyKey`. Avoid mixing old and new middleware
+on the same store.
 
 :::warning Idempotency keys must come from trusted input
 Derive idempotency keys from **authenticated / server-controlled** fields. If
@@ -363,11 +373,24 @@ scope a client-supplied request ID to the authenticated user as well (e.g. a
 2. IdempotencyMiddleware generates key
 3. Check if key exists in store
    ├─ EXISTS: Return cached result (skip handler)
-   └─ NOT EXISTS: Continue to handler
+   └─ MISSING OR EXPIRED: Reserve atomically, or stop if another worker won
 4. Handler processes command
-5. Store result with key and TTL
+5. Store the result or release the reservation if still owned
 6. Return result to caller
 ```
+
+The memory and PostgreSQL stores implement `mink.IdempotencyReservationStore`.
+Each reservation has a fresh token in the response column. A late handler cannot
+replace a newer result or release another handler's reservation. A failed
+reservation in fail-open mode runs the handler without recording the result.
+Set `ReservationTTL` longer than the slowest handler. Once it expires another
+worker can start, and the token only protects the idempotency record. External
+effects still need their own deduplication.
+
+Custom stores must replace expired keys atomically in `StoreIfAbsent` and preserve
+the token. Implement `FinalizeReservation` to check the token and expiry in the
+same operation as the update or delete. For stores without this capability, a
+best-effort read before the write leaves a race with concurrent replacement.
 
 ### PostgreSQL Schema
 
@@ -375,8 +398,13 @@ scope a client-supplied request ID to the authenticated user as well (e.g. a
 -- Created by store.Initialize(ctx)
 CREATE TABLE IF NOT EXISTS mink_idempotency (
     key VARCHAR(255) PRIMARY KEY,
-    response JSONB NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    command_type VARCHAR(255) NOT NULL,
+    aggregate_id VARCHAR(255),
+    version BIGINT,
+    response JSONB,
+    error TEXT,
+    success BOOLEAN NOT NULL DEFAULT false,
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     expires_at TIMESTAMPTZ NOT NULL
 );
 
@@ -785,6 +813,10 @@ defer manager.Stop()
   event; the reload reads exactly one event by version (`StreamQueryAdapter.GetStreamEvents`
   with limit 1 on the shipped adapters) and refuses to re-drive if the stored event's id,
   type, version or global position disagree with the locator.
+  Decrypted deliveries carry the reserved `$mink_decrypted` metadata marker.
+  Pass the complete event to `ProcessEvent`, `StartSaga` or `StartSagaAsync`
+  so retry capture can recognize protected data. The store removes the
+  delivery marker on append.
 - **Registered name = `SagaType()`.** `Register(name, factory, ...)` logs an error when the
   sagas the factory produces report a different `SagaType()`, and processing a starting
   event for such a registration fails with `ErrSagaTypeMismatch` instead of persisting a row

@@ -33,6 +33,16 @@ type Provider interface {
 	Close() error
 }
 
+// KeyIdentityResolver is required for guarded revocation when a provider
+// accepts multiple spellings of a key. The result must be immutable, usable
+// directly for revocation, and identical for all references to the same key.
+// Return ErrKeyPermanentlyDeleted only for an immutable reference whose
+// key material has been destroyed. Providers without this capability must
+// use literal, unique key IDs.
+type KeyIdentityResolver interface {
+	ResolveKeyIdentity(ctx context.Context, keyID string) (string, error)
+}
+
 // Revocable is an OPTIONAL extension of Provider that supports crypto-shredding:
 // revoking a master key renders all data encrypted under it permanently
 // unrecoverable, which is how go-mink satisfies the GDPR right to erasure
@@ -209,6 +219,10 @@ var (
 
 	// ErrKeyRevoked indicates the encryption key has been revoked (crypto-shredding).
 	ErrKeyRevoked = errors.New("mink: encryption key revoked")
+
+	// ErrKeyPermanentlyDeleted indicates that key destruction has completed.
+	// A temporary disablement or pending deletion cannot establish this state.
+	ErrKeyPermanentlyDeleted = errors.New("mink: encryption key permanently deleted")
 
 	// ErrRevocationUnsupported indicates the configured provider does not implement
 	// Revocable, so crypto-shredding (key revocation) is not available.

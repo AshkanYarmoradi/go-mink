@@ -42,6 +42,40 @@ func TestInMemoryRepository_Get(t *testing.T) {
 	})
 }
 
+func TestInMemoryRepository_NonStructFilters(t *testing.T) {
+	t.Run("map", func(t *testing.T) { checkNonStructFilters(t, map[string]string{"status": "active"}) })
+	t.Run("scalar", func(t *testing.T) { checkNonStructFilters(t, "active") })
+	t.Run("interface", func(t *testing.T) { checkNonStructFilters[any](t, TestReadModel{Status: "active"}) })
+}
+
+func checkNonStructFilters[T any](t *testing.T, model T) {
+	t.Helper()
+	ctx := context.Background()
+	repo := NewInMemoryRepository(func(*T) string { return "item" })
+	require.NoError(t, repo.Insert(ctx, &model))
+	for _, q := range []Query{
+		NewQuery().Where("status", FilterOpIsNull, nil).Build(),
+		NewQuery().Where("status", FilterOpNe, "inactive").Build(),
+	} {
+		_, err := repo.Find(ctx, q)
+		require.ErrorIs(t, err, ErrUnknownFilterField)
+		_, err = repo.FindOne(ctx, q)
+		require.ErrorIs(t, err, ErrUnknownFilterField)
+		_, err = repo.Count(ctx, q)
+		require.ErrorIs(t, err, ErrUnknownFilterField)
+		n, err := repo.DeleteMany(ctx, q)
+		require.ErrorIs(t, err, ErrUnknownFilterField)
+		assert.Zero(t, n)
+	}
+	rows, err := repo.Find(ctx, Query{})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, model, *rows[0])
+	n, err := repo.DeleteMany(ctx, Query{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n)
+}
+
 func TestInMemoryRepository_UnknownFilterFieldGuard(t *testing.T) {
 	repo := NewInMemoryRepository(func(m *TestReadModel) string { return m.ID })
 	ctx := context.Background()

@@ -40,11 +40,11 @@ type SubjectErasable interface {
 // implement it. The store-backed ones count through the store's optional counter
 // extension (SubjectOutboxCounter, SubjectAuditCounter, SubjectIdempotencyCounter,
 // SubjectSagaCounter) over the same id set the purge used (see SubjectFootprintIDs),
-// and return ErrResidualCountUnsupported when the underlying store lacks it. A
+// and return ErrResidualCountUnsupported when the store lacks it or a zero
+// count cannot establish coverage of every relevant identifier. A
 // SubjectErasable that does not implement this interface, or that returns
 // ErrResidualCountUnsupported, is reported under VerificationReport.UncheckedStores /
-// ErasureCertificate.StoresUnchecked — neither proven clean nor dirty — instead of
-// being silently certified.
+// ErasureCertificate.StoresUnchecked and prevents verification.
 type SubjectResidualCounter interface {
 	// CountSubjectResidual returns the number of rows still attributable to subjectID
 	// in the store, given the subject's resolved footprint (the same streams / keys
@@ -79,14 +79,9 @@ type SubjectErasureOutcome struct {
 	Skipped bool `json:"skipped,omitempty"`
 
 	// FootprintAware is true when the store was purged by the subject's RESOLVED
-	// footprint — the bare subject id plus its EXCLUSIVE stream ids (and, with
-	// WithDerivedAggregateIDs, the aggregate ids derived from them; see
-	// SubjectFootprintIDs) — rather than by bare subject-id equality alone.
-	// Library-written rows are keyed by the footprint (an outbox AggregateID is the
-	// producing STREAM id such as "User-u1"; audit / idempotency AggregateIDs hold the
-	// targeted aggregate id; a saga CorrelationID is a business id), so only the
-	// footprint path reaches them. On a built-in eraser a false value means the store
-	// implements only the legacy adapters.Subject*Purger and such rows were NOT reached.
+	// footprint. Resource selectors come from exclusive stream IDs and, with
+	// WithDerivedAggregateIDs, their globally unique aggregate IDs. Audit
+	// actor cleanup uses a separate identity predicate.
 	FootprintAware bool `json:"footprintAware,omitempty"`
 
 	// SharedStreamsSkipped is the number of footprint streams the store's footprint

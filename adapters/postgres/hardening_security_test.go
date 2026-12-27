@@ -82,30 +82,25 @@ func TestPostgresAdapter_ListStreams_EscapesLikeMetacharacters(t *testing.T) {
 // StreamsBySubject: tolerance of a malformed $subjects tag
 // ---------------------------------------------------------------------------
 
-func TestAppearsVerbatimInJSON(t *testing.T) {
-	tests := []struct {
-		in   string
-		want bool
-	}{
-		{"", false},
-		{"u1", true},
-		{"a b-c_d.e@f:g", true},
-		{`u"1`, false},
-		{`a\b`, false},
-		{"<x>", false},
-		{"a&b", false},
-		{"it's", false},
-		{"a/b", false},
-		{"ü", false},
-		{"a\x01", false},
-		{"a\x7f", false},
-		{"a\tb", false},
+func TestPostgresAdapter_StreamsBySubject_EscapedASCII(t *testing.T) {
+	a := setupIntegrationTest(t)
+	ctx := context.Background()
+	appendTag := func(stream, tag string) {
+		t.Helper()
+		_, err := a.Append(ctx, stream, []adapters.EventRecord{{
+			Type: "Tagged", Data: []byte("{}"),
+			Metadata: adapters.Metadata{Custom: map[string]string{mink.SubjectTagsKey: tag}},
+		}}, mink.NoStream)
+		require.NoError(t, err)
 	}
-	for _, tt := range tests {
-		t.Run(fmt.Sprintf("%q", tt.in), func(t *testing.T) {
-			assert.Equal(t, tt.want, appearsVerbatimInJSON(tt.in))
-		})
-	}
+	appendTag("broken", "[")
+	appendTag("match", "[\"\\u00751\"]")
+	got, err := a.StreamsBySubject(ctx, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"match"}, got)
+	appendTag("uncertain", "[\"u\\u0031\"")
+	_, err = a.StreamsBySubject(ctx, "u1")
+	assert.ErrorIs(t, err, ErrSubjectTagMalformed)
 }
 
 type fakeSQLStateError struct{ code string }

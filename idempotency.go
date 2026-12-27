@@ -1,11 +1,14 @@
 package mink
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"time"
 
 	"go-mink.dev/adapters"
@@ -15,6 +18,10 @@ import (
 type (
 	// IdempotencyStore tracks processed commands to prevent duplicate processing.
 	IdempotencyStore = adapters.IdempotencyStore
+
+	// IdempotencyReservationStore atomically finalizes only live reservations
+	// still owned by the original handler.
+	IdempotencyReservationStore = adapters.IdempotencyReservationStore
 
 	// IdempotencyRecord stores information about a processed command.
 	IdempotencyRecord = adapters.IdempotencyRecord
@@ -161,10 +168,13 @@ func DefaultIdempotencyScope(ctx context.Context, _ Command) string {
 //     commands. Because the scope's byte length is spelled out, the encoding is
 //     injective: no client-chosen key, even one containing '|' or ':', can make
 //     one scope's key collide with another's (tenant "a" with key "b|x" and
-//     tenant "a|b" with key "x" yield "1:a|b|x" and "3:a|b|x"). An empty scope
-//     leaves the key unscoped and stored verbatim.
-//   - If the result is longer than MaxIdempotencyKeyLength bytes it is replaced
-//     by the same "len:scope|" prefix (empty when unscoped) + cmdType +
+//     tenant "a|b" with key "x" yield "1:a|b|x" and "3:a|b|x").
+//   - Unscoped keys starting with a decimal number and ":" are escaped with
+//     "0:|" so a caller cannot supply a scoped key verbatim. This also escapes
+//     the escape prefix itself. Other ordinary unscoped keys are unchanged.
+//   - A key containing the reserved ":sha256:" marker or exceeding
+//     MaxIdempotencyKeyLength bytes after scoping is replaced by the
+//     scope prefix + cmdType +
 //     ":sha256:" + hex(SHA-256(result)), with the prefix+cmdType part truncated
 //     on a rune boundary as needed so the whole key fits in
 //     MaxIdempotencyKeyLength bytes. The digest always covers the full scoped
@@ -180,15 +190,35 @@ func EffectiveIdempotencyKey(cmdType, scope, key string) string {
 	scopePrefix := ""
 	if scope != "" {
 		scopePrefix = strconv.Itoa(len(scope)) + ":" + scope + "|"
+	} else if hasScopePrefix(key) {
+		scopePrefix = "0:|"
 	}
 	scoped := scopePrefix + key
-	if len(scoped) <= MaxIdempotencyKeyLength {
+	if len(scoped) <= MaxIdempotencyKeyLength && !strings.Contains(key, ":sha256:") {
 		return scoped
 	}
 
 	sum := sha256.Sum256([]byte(scoped))
 	suffix := ":sha256:" + hex.EncodeToString(sum[:])
+	// A command name can itself begin with a scope prefix. It only appears
+	// in the shortened form, so protect the visible prefix there as well.
+	if scopePrefix == "" && hasScopePrefix(cmdType) {
+		scopePrefix = "0:|"
+	}
 	return truncateUTF8Bytes(scopePrefix+cmdType, MaxIdempotencyKeyLength-len(suffix)) + suffix
+}
+
+func hasScopePrefix(s string) bool {
+	n, _, ok := strings.Cut(s, ":")
+	if !ok || n == "" {
+		return false
+	}
+	for _, c := range n {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // IdempotencyConfig configures the idempotency middleware.
@@ -240,10 +270,6 @@ type IdempotencyConfig struct {
 	SkipCommands []string
 }
 
-// idempotencyProcessingMarker tags a reservation record that has not yet
-// completed, distinguishing an in-flight reservation from a stored result.
-const idempotencyProcessingMarker = "mink:processing"
-
 // newProcessingRecord builds a reservation record used to claim a key before the
 // handler runs. CommandType is bounded like NewIdempotencyRecord's so the
 // reservation insert can never fail on the store's column width.
@@ -253,7 +279,8 @@ func newProcessingRecord(key, cmdType string, ttl time.Duration) *IdempotencyRec
 		Key:         key,
 		CommandType: truncateUTF8Bytes(cmdType, MaxIdempotencyFieldLength),
 		Success:     false,
-		Error:       idempotencyProcessingMarker,
+		Error:       adapters.IdempotencyProcessingMarker,
+		Response:    []byte(strconv.Quote(rand.Text())),
 		ProcessedAt: now,
 		ExpiresAt:   now.Add(ttl),
 	}
@@ -261,7 +288,33 @@ func newProcessingRecord(key, cmdType string, ttl time.Duration) *IdempotencyRec
 
 // isProcessingRecord reports whether a record is an in-flight reservation.
 func isProcessingRecord(r *IdempotencyRecord) bool {
-	return r != nil && !r.Success && r.Error == idempotencyProcessingMarker
+	return r != nil && !r.Success && r.Error == adapters.IdempotencyProcessingMarker
+}
+
+const reservationFinalizationTimeout = 5 * time.Second
+
+func finalizeReservation(ctx context.Context, store IdempotencyStore, reservation, result *IdempotencyRecord) error {
+	// The handler may already have committed its effects when the caller
+	// disconnects. Give each write or cleanup attempt its own bounded lifetime.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reservationFinalizationTimeout)
+	defer cancel()
+
+	if fenced, ok := store.(IdempotencyReservationStore); ok {
+		_, err := fenced.FinalizeReservation(ctx, reservation, result)
+		return err
+	}
+
+	// Legacy stores cannot combine the ownership check with the write.
+	// Refuse to touch a reservation that has already changed or expired.
+	current, err := store.Get(ctx, reservation.Key)
+	if err != nil || !isProcessingRecord(current) || current.IsExpired() ||
+		!bytes.Equal(current.Response, reservation.Response) {
+		return err
+	}
+	if result == nil {
+		return store.Delete(ctx, reservation.Key)
+	}
+	return store.Store(ctx, result)
 }
 
 // DefaultIdempotencyConfig returns a default idempotency configuration.
@@ -285,6 +338,13 @@ func DefaultIdempotencyConfig(store IdempotencyStore) IdempotencyConfig {
 // command for which no key can be derived (the generator returned "") is passed
 // through to the handler with no idempotency guarantee rather than being
 // collapsed onto a key shared with unrelated commands.
+//
+// The memory and PostgreSQL stores implement IdempotencyReservationStore.
+// Other stores must implement it for atomic protection against a late handler
+// overwriting or releasing a successor's reservation. Without it, ownership
+// is checked before the write on a best-effort basis.
+// After the handler returns, saving its result and releasing a failed
+// reservation each get up to five seconds independent of caller cancellation.
 func IdempotencyMiddleware(config IdempotencyConfig) Middleware {
 	if config.TTL <= 0 {
 		config.TTL = 24 * time.Hour
@@ -330,29 +390,22 @@ func IdempotencyMiddleware(config IdempotencyConfig) Middleware {
 				return next(ctx, cmd)
 			}
 
-			if record != nil {
-				switch {
-				case isProcessingRecord(record) && !record.IsExpired():
-					// A concurrent command holds the key and is still in flight.
+			if record != nil && !record.IsExpired() {
+				if isProcessingRecord(record) {
 					return NewErrorResult(&IdempotencyReplayError{Key: key, Message: "command in progress"}), nil
-				case !record.IsExpired():
-					// Already processed: replay the stored result.
-					return IdempotencyRecordToResult(record), nil
-				default:
-					// Stale record: remove it so the command can be reprocessed.
-					_ = config.Store.Delete(ctx, key)
 				}
+				return IdempotencyRecordToResult(record), nil
 			}
 
-			// Reserve the key before executing so concurrent duplicates cannot
-			// both run the handler.
-			reserved := true
+			// Only StoreIfAbsent may replace an expired record. A delete
+			// based on the earlier read could remove a concurrent winner.
 			reservation := newProcessingRecord(key, cmd.CommandType(), config.ReservationTTL)
 			if ok, serr := config.Store.StoreIfAbsent(ctx, reservation); serr != nil {
 				if config.FailClosed {
 					return NewErrorResult(serr), serr
 				}
-				reserved = false // fail open: proceed without a reservation
+				// Fail open without writing a result for a key we do not own.
+				return next(ctx, cmd)
 			} else if !ok {
 				// Lost the reservation race.
 				if existing, gerr := config.Store.Get(ctx, key); gerr == nil && existing != nil &&
@@ -365,20 +418,14 @@ func IdempotencyMiddleware(config IdempotencyConfig) Middleware {
 			// Process command
 			result, cmdErr := next(ctx, cmd)
 
-			// Store result, or release the reservation if the result should not be kept.
-			shouldStore := result.IsSuccess() || (config.StoreErrors && cmdErr != nil)
-			if shouldStore {
-				storeRecord := NewIdempotencyRecord(key, cmd.CommandType(), result, config.TTL)
-				// Best effort - don't fail the command if store fails. If it does fail
-				// while we hold a reservation, release the reservation so the stale
-				// "processing" record doesn't block legitimate retries until the
-				// reservation TTL expires.
-				if serr := config.Store.Store(ctx, storeRecord); serr != nil && reserved {
-					_ = config.Store.Delete(ctx, key)
-				}
-			} else if reserved {
-				// Remove our reservation so the command can be retried.
-				_ = config.Store.Delete(ctx, key)
+			var stored *IdempotencyRecord
+			if result.IsSuccess() || (config.StoreErrors && cmdErr != nil) {
+				stored = NewIdempotencyRecord(key, cmd.CommandType(), result, config.TTL)
+			}
+			if err := finalizeReservation(ctx, config.Store, reservation, stored); err != nil && stored != nil {
+				// If persisting failed, allow a retry only if we still own
+				// the reservation. A completed result is never released.
+				_ = finalizeReservation(ctx, config.Store, reservation, nil)
 			}
 
 			return result, cmdErr

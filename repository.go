@@ -607,10 +607,6 @@ func (r *InMemoryRepository[T]) GetAll(ctx context.Context) ([]*T, error) {
 	return results, nil
 }
 
-// matchingModels returns the stored models (by reference) that satisfy the
-// query's filters. Filters are compiled once (regex/slice/bounds precomputed)
-// before the model loop, so per-model evaluation is allocation-light. Callers
-// hold at least an RLock.
 // validateFilterFields rejects a filter naming a field that does not exist on T,
 // mirroring the postgres adapter's ErrUnknownFilterField guard so a typo cannot
 // silently match nothing (or, in SQL, everything). Empty filter sets are the
@@ -624,7 +620,9 @@ func validateFilterFields[T any](filters []Filter) error {
 		t = t.Elem()
 	}
 	if t.Kind() != reflect.Struct {
-		return nil
+		// fieldValue cannot resolve a field on this type. Treating an
+		// unresolved field as NULL could make DeleteMany match every row.
+		return &UnknownFilterFieldError{Field: filters[0].Field}
 	}
 	idx := fieldIndexFor(t)
 	for _, f := range filters {
@@ -639,6 +637,10 @@ func validateFilterFields[T any](filters []Filter) error {
 	return nil
 }
 
+// matchingModels returns the stored models (by reference) that satisfy the
+// query's filters. Filters are compiled once (regex/slice/bounds precomputed)
+// before the model loop, so per-model evaluation is allocation-light. Callers
+// hold at least an RLock.
 func (r *InMemoryRepository[T]) matchingModels(query Query) ([]*T, error) {
 	if err := validateFilterFields[T](query.Filters); err != nil {
 		return nil, err

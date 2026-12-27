@@ -54,7 +54,8 @@ func TestE2E_CompleteCliWorkflow(t *testing.T) {
 	cfg.Project.Name = "e2e-test-project"
 	cfg.Project.Module = "github.com/test/e2e-project"
 	cfg.Database.Driver = "postgres"
-	cfg.Database.URL = testDBURL
+	t.Setenv("DATABASE_URL", testDBURL)
+	cfg.Database.URL = "${DATABASE_URL}"
 	cfg.Database.MigrationsDir = "migrations"
 	cfg.Generation.AggregatePackage = "internal/domain"
 	cfg.Generation.EventPackage = "internal/events"
@@ -394,7 +395,8 @@ func TestE2E_MultiAggregateWorkflow(t *testing.T) {
 	cfg.Project.Name = "multi-aggregate-test"
 	cfg.Project.Module = "github.com/test/multi"
 	cfg.Database.Driver = "postgres"
-	cfg.Database.URL = testDBURL
+	t.Setenv("DATABASE_URL", testDBURL)
+	cfg.Database.URL = "${DATABASE_URL}"
 	err = cfg.SaveFile(filepath.Join(tmpDir, "mink.yaml"))
 	require.NoError(t, err)
 
@@ -496,7 +498,8 @@ func TestE2E_MigrationLifecycle(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Project.Module = "github.com/test/migration-lifecycle"
 	cfg.Database.Driver = "postgres"
-	cfg.Database.URL = testDBURL
+	t.Setenv("DATABASE_URL", testDBURL)
+	cfg.Database.URL = "${DATABASE_URL}"
 	cfg.Database.MigrationsDir = "migrations"
 	err = cfg.SaveFile(filepath.Join(tmpDir, "mink.yaml"))
 	require.NoError(t, err)
@@ -601,7 +604,8 @@ func TestE2E_ProjectionManagement(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Project.Module = "github.com/test/projection-mgmt"
 	cfg.Database.Driver = "postgres"
-	cfg.Database.URL = testDBURL
+	t.Setenv("DATABASE_URL", testDBURL)
+	cfg.Database.URL = "${DATABASE_URL}"
 	err = cfg.SaveFile(filepath.Join(tmpDir, "mink.yaml"))
 	require.NoError(t, err)
 

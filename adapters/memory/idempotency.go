@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"time"
@@ -10,8 +11,9 @@ import (
 
 // Ensure interface compliance at compile time
 var (
-	_ adapters.IdempotencyStore         = (*IdempotencyStore)(nil)
-	_ adapters.SubjectIdempotencyPurger = (*IdempotencyStore)(nil)
+	_ adapters.IdempotencyStore            = (*IdempotencyStore)(nil)
+	_ adapters.IdempotencyReservationStore = (*IdempotencyStore)(nil)
+	_ adapters.SubjectIdempotencyPurger    = (*IdempotencyStore)(nil)
 )
 
 // IdempotencyStore provides an in-memory implementation of adapters.IdempotencyStore.
@@ -144,6 +146,31 @@ func (s *IdempotencyStore) StoreIfAbsent(ctx context.Context, record *adapters.I
 		return false, nil
 	}
 	s.records[record.Key] = adapters.CopyIdempotencyRecord(record)
+	return true, nil
+}
+
+// FinalizeReservation stores a result or releases the key only if the
+// reservation still owns its unexpired lease.
+func (s *IdempotencyStore) FinalizeReservation(ctx context.Context, reservation, result *adapters.IdempotencyRecord) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if reservation == nil || reservation.Success || reservation.Error != adapters.IdempotencyProcessingMarker ||
+		len(reservation.Response) == 0 || (result != nil && result.Key != reservation.Key) {
+		return false, nil
+	}
+	current := s.records[reservation.Key]
+	if current == nil || current.Success || current.Error != reservation.Error ||
+		!bytes.Equal(current.Response, reservation.Response) || current.IsExpired() {
+		return false, nil
+	}
+	if result == nil {
+		delete(s.records, reservation.Key)
+	} else {
+		s.records[reservation.Key] = adapters.CopyIdempotencyRecord(result)
+	}
 	return true, nil
 }
 

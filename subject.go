@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
-	"go-mink.dev/adapters"
 )
 
 // SubjectTagsKey is the reserved Metadata.Custom key under which subject tags are
@@ -524,27 +522,18 @@ func (r *SubjectResolver) collectIndexedStream(ctx context.Context, subjectID, s
 	}
 }
 
-// resolveByScan is the scan-based half of resolve: it walks the whole store (which
-// needs a SubscriptionAdapter), attributing every event (attributeBatch), and then
+// resolveByScan walks the complete inventory, attributing every event, and then
 // settles which footprint streams are shared with other subjects.
 func (r *SubjectResolver) resolveByScan(ctx context.Context, subjectID string, b *footprintBuilder) (*SubjectFootprint, error) {
-	if _, ok := r.store.Adapter().(adapters.SubscriptionAdapter); !ok {
+	if !r.store.supportsInventory() {
 		return nil, ErrExportScanNotSupported
 	}
-	var position uint64
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		batch, err := r.store.LoadEventsFromPosition(ctx, position, r.batchSize)
-		if err != nil {
-			return nil, fmt.Errorf("mink: subject scan from %d: %w", position, err)
-		}
-		if len(batch) == 0 {
-			break
-		}
+	err := r.store.scanInventory(ctx, r.batchSize, func(batch []StoredEvent) error {
 		r.attributeBatch(ctx, subjectID, batch, b)
-		position = batch[len(batch)-1].GlobalPosition
+		return nil
+	}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("mink: subject scan: %w", err)
 	}
 	// A co-tenant's event can precede the subject's first event in a shared stream, so
 	// sharing cannot be settled during the single pass without remembering every

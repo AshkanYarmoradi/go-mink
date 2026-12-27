@@ -55,7 +55,7 @@ func (c *subscriptionConfig) handleError(err error, context string) {
 	if c.onError != nil {
 		c.onError(err)
 	} else {
-		log.Printf("mink/postgres: subscription error (%s): %v", context, err)
+		log.Printf("mink/postgres: subscription error (%q): %q", context, err)
 	}
 }
 

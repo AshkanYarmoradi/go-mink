@@ -141,7 +141,7 @@ func (s *mockIdempotencyStore) StoreIfAbsent(ctx context.Context, record *Idempo
 	if s.storeErr != nil {
 		return false, s.storeErr
 	}
-	if _, ok := s.records[record.Key]; ok {
+	if existing, ok := s.records[record.Key]; ok && !existing.IsExpired() {
 		return false, nil
 	}
 	s.records[record.Key] = record

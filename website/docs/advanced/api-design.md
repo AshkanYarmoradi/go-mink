@@ -274,7 +274,7 @@ type IdempotencyConfig struct {
     TTL            time.Duration        // Result expiration (default: 24h)
     ReservationTTL time.Duration        // In-flight reservation lease; bounds how long a duplicate is blocked (default: 5m)
     KeyGenerator   func(Command) string // Custom key generator (default: GetIdempotencyKey); "" = no guarantee, pass-through
-    Scope          func(ctx context.Context, cmd Command) string // Principal scope, stored as "<scope>|<key>" (default: DefaultIdempotencyScope)
+    Scope          func(ctx context.Context, cmd Command) string // Principal scope (default: DefaultIdempotencyScope)
     StoreErrors    bool                 // Replay stored failures instead of retrying (default: false)
     FailClosed     bool                 // Fail the command on store outage (default: false = fail-open)
     SkipCommands   []string             // Command types that bypass the idempotency check
@@ -287,7 +287,12 @@ func GenerateIdempotencyKey(cmd Command) string // "" when the command cannot be
 const MaxIdempotencyKeyLength = 255                                  // longer keys become "<len:scope|><CommandType>:sha256:<hex>" (digest covers the scoped key)
 const MaxIdempotencyFieldLength = 255                                // NewIdempotencyRecord truncates CommandType / AggregateID to this many bytes (rune boundary)
 func DefaultIdempotencyScope(ctx context.Context, _ Command) string  // TenantIDFromContext(ctx); "" when no tenant
-func EffectiveIdempotencyKey(cmdType, scope, key string) string      // "<len(scope)>:<scope>|<key>" (e.g. "8:tenant-a|req-1"); key verbatim when scope == ""
+func EffectiveIdempotencyKey(cmdType, scope, key string) string      // Escapes scope-like unscoped keys and bounds the encoded key
+
+// Optional atomic reservation completion. A nil result releases the reservation.
+type IdempotencyReservationStore interface {
+    FinalizeReservation(ctx context.Context, reservation, result *IdempotencyRecord) (bool, error)
+}
 ```
 
 ### Audit Logging

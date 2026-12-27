@@ -131,8 +131,8 @@ func renderFeedTable(events []adapters.StoredEvent) string {
 	for _, e := range events {
 		table.AddRow(
 			strconv.FormatUint(e.GlobalPosition, 10),
-			e.StreamID,
-			e.Type,
+			terminalSafe(e.StreamID),
+			terminalSafe(e.Type),
 			e.Timestamp.Format("2006-01-02 15:04:05"),
 		)
 	}

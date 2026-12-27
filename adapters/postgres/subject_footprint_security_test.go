@@ -144,6 +144,34 @@ func TestPostgresOutboxStore_FootprintPurgeAndCount(t *testing.T) {
 // AuditStore
 // ---------------------------------------------------------------------------
 
+func TestAuditStore_EraseSubjectProtectsSharedAggregate(t *testing.T) {
+	ctx := context.Background()
+	store := setupAuditTestStore(t)
+	for _, row := range []struct{ actor, target string }{
+		{"u1", "Order-shared"}, {"admin", "User-u1"},
+		{"seller", "u1"}, {"seller", "Order-u1"},
+	} {
+		require.NoError(t, store.Append(ctx, &adapters.AuditEntry{
+			Actor: row.actor, AggregateID: row.target, CommandType: "Update", Timestamp: time.Now(),
+		}))
+	}
+	fp := &mink.SubjectFootprint{
+		SubjectID: "u1", Streams: []string{"User-u1", "Order-u1"}, SharedStreams: []string{"Order-u1"},
+	}
+	out, err := mink.NewAuditSubjectEraser(store).EraseSubject(ctx, "u1", fp)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), out.Erased)
+	assert.Equal(t, 1, out.SharedStreamsSkipped)
+	n, err := store.CountAuditBySubject(ctx, "seller", nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), n)
+	n, err = store.DeleteAuditByActor(pgCanceledContext(), "")
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	_, err = store.DeleteAuditByActor(pgCanceledContext(), "seller")
+	assert.Error(t, err)
+}
+
 func TestAuditStore_FootprintPurgeAndCount(t *testing.T) {
 	store := setupAuditTestStore(t)
 	seedPGAudit(t, store)

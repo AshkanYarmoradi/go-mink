@@ -13,8 +13,9 @@ import (
 
 // Ensure interface compliance at compile time
 var (
-	_ adapters.IdempotencyStore         = (*IdempotencyStore)(nil)
-	_ adapters.SubjectIdempotencyPurger = (*IdempotencyStore)(nil)
+	_ adapters.IdempotencyStore            = (*IdempotencyStore)(nil)
+	_ adapters.IdempotencyReservationStore = (*IdempotencyStore)(nil)
+	_ adapters.SubjectIdempotencyPurger    = (*IdempotencyStore)(nil)
 )
 
 // IdempotencyStore provides a PostgreSQL implementation of mink.IdempotencyStore.
@@ -112,19 +113,20 @@ func (s *IdempotencyStore) Exists(ctx context.Context, key string) (bool, error)
 	return exists, nil
 }
 
-// Store saves a new idempotency record, using upsert to handle conflicts.
-func (s *IdempotencyStore) Store(ctx context.Context, record *adapters.IdempotencyRecord) error {
-	var responseJSON []byte
-	var err error
-
-	if record.Response != nil {
-		// Validate that response is valid JSON
-		var js json.RawMessage
-		if err = json.Unmarshal(record.Response, &js); err == nil {
-			responseJSON = record.Response
-		}
+// idempotencyArgs also supplies the result columns of a conditional update.
+func idempotencyArgs(record *adapters.IdempotencyRecord) []any {
+	var response any
+	if json.Valid(record.Response) {
+		response = record.Response
 	}
+	return []any{
+		record.Key, record.CommandType, nullableString(record.AggregateID),
+		nullableInt64(record.Version), response, nullableString(record.Error),
+		record.Success, record.ProcessedAt, record.ExpiresAt,
+	}
+}
 
+func (s *IdempotencyStore) upsert(ctx context.Context, record *adapters.IdempotencyRecord, onlyIfAbsent bool) (sql.Result, error) {
 	tableQ := s.fullTableName()
 	query := `
 		INSERT INTO ` + tableQ + ` (
@@ -140,86 +142,66 @@ func (s *IdempotencyStore) Store(ctx context.Context, record *adapters.Idempoten
 			processed_at = EXCLUDED.processed_at,
 			expires_at = EXCLUDED.expires_at
 	`
-
-	var nullableResponse interface{}
-	if responseJSON != nil {
-		nullableResponse = responseJSON
+	if onlyIfAbsent {
+		query += ` WHERE ` + tableQ + `.expires_at <= clock_timestamp()`
 	}
+	return s.db.ExecContext(ctx, query, idempotencyArgs(record)...)
+}
 
-	var nullableAggregateID interface{}
-	if record.AggregateID != "" {
-		nullableAggregateID = record.AggregateID
-	}
-
-	var nullableVersion interface{}
-	if record.Version != 0 {
-		nullableVersion = record.Version
-	}
-
-	var nullableError interface{}
-	if record.Error != "" {
-		nullableError = record.Error
-	}
-
-	_, err = s.db.ExecContext(ctx, query,
-		record.Key,
-		record.CommandType,
-		nullableAggregateID,
-		nullableVersion,
-		nullableResponse,
-		nullableError,
-		record.Success,
-		record.ProcessedAt,
-		record.ExpiresAt,
-	)
-	if err != nil {
+// Store saves a new idempotency record, using upsert to handle conflicts.
+func (s *IdempotencyStore) Store(ctx context.Context, record *adapters.IdempotencyRecord) error {
+	if _, err := s.upsert(ctx, record, false); err != nil {
 		return fmt.Errorf("mink/postgres/idempotency: failed to store record: %w", err)
 	}
-
 	return nil
 }
 
 // StoreIfAbsent atomically inserts the record only if no live (non-expired)
 // record exists for its key, overwriting an expired one. Returns true if stored.
 func (s *IdempotencyStore) StoreIfAbsent(ctx context.Context, record *adapters.IdempotencyRecord) (bool, error) {
-	tableQ := s.fullTableName()
-	query := `
-		INSERT INTO ` + tableQ + ` (key, command_type, error, success, processed_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (key) DO UPDATE SET
-			command_type = EXCLUDED.command_type,
-			aggregate_id = NULL,
-			version = NULL,
-			response = NULL,
-			error = EXCLUDED.error,
-			success = EXCLUDED.success,
-			processed_at = EXCLUDED.processed_at,
-			expires_at = EXCLUDED.expires_at
-		WHERE ` + tableQ + `.expires_at <= NOW()
-	`
-
-	var nullableError interface{}
-	if record.Error != "" {
-		nullableError = record.Error
-	}
-
-	result, err := s.db.ExecContext(ctx, query,
-		record.Key,
-		record.CommandType,
-		nullableError,
-		record.Success,
-		record.ProcessedAt,
-		record.ExpiresAt,
-	)
+	result, err := s.upsert(ctx, record, true)
 	if err != nil {
 		return false, fmt.Errorf("mink/postgres/idempotency: failed to store-if-absent: %w", err)
 	}
+	return idempotencyApplied(result)
+}
 
+// FinalizeReservation stores a result or releases the key only if the
+// reservation still owns its unexpired lease. Neither path inserts a row.
+func (s *IdempotencyStore) FinalizeReservation(ctx context.Context, reservation, result *adapters.IdempotencyRecord) (bool, error) {
+	if reservation == nil || reservation.Success || reservation.Error != adapters.IdempotencyProcessingMarker ||
+		len(reservation.Response) == 0 || (result != nil && result.Key != reservation.Key) {
+		return false, nil
+	}
+
+	tableQ := s.fullTableName()
+	var query string
+	var args []any
+	if result == nil {
+		query = `DELETE FROM ` + tableQ + `
+			WHERE key = $1 AND NOT success AND error = $2 AND response = $3
+			  AND expires_at > clock_timestamp()`
+		args = []any{reservation.Key, reservation.Error, reservation.Response}
+	} else {
+		query = `UPDATE ` + tableQ + ` SET
+			command_type = $2, aggregate_id = $3, version = $4, response = $5,
+			error = $6, success = $7, processed_at = $8, expires_at = $9
+			WHERE key = $1 AND NOT success AND error = $10 AND response = $11
+			  AND expires_at > clock_timestamp()`
+		args = append(idempotencyArgs(result), reservation.Error, reservation.Response)
+	}
+	applied, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, fmt.Errorf("mink/postgres/idempotency: failed to finalize reservation: %w", err)
+	}
+	return idempotencyApplied(applied)
+}
+
+func idempotencyApplied(result sql.Result) (bool, error) {
 	affected, err := result.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("mink/postgres/idempotency: failed to get rows affected: %w", err)
 	}
-
 	return affected > 0, nil
 }
 

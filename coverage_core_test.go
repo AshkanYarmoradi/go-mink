@@ -58,8 +58,8 @@ type covFilterModel struct {
 func TestValidateFilterFields(t *testing.T) {
 	// Empty filters are always valid.
 	assert.NoError(t, validateFilterFields[covFilterModel](nil))
-	// Non-struct T short-circuits to nil.
-	assert.NoError(t, validateFilterFields[int]([]Filter{{Field: "x"}}))
+	// Scalar models have no addressable fields.
+	assert.ErrorIs(t, validateFilterFields[int]([]Filter{{Field: "x"}}), ErrUnknownFilterField)
 	// Known field (exact and lowercase) is valid.
 	assert.NoError(t, validateFilterFields[covFilterModel]([]Filter{{Field: "Email"}}))
 	assert.NoError(t, validateFilterFields[covFilterModel]([]Filter{{Field: "id"}}))

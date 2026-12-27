@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -571,9 +572,59 @@ func TestRedactURL(t *testing.T) {
 	}
 }
 
+func TestRedactRequestError_PreservesTransportClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"temporary", &net.DNSError{Err: "private", IsTemporary: true}},
+		{"timeout", &net.DNSError{Err: "private", IsTimeout: true}},
+		{"permanent", &net.DNSError{Err: "private"}},
+		{"unclassified", errors.New("private")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := &url.Error{Op: "Post", URL: "https://example.com/private", Err: tc.cause}
+			err := redactRequestError(original, "https://example.com")
+			var redacted *url.Error
+			require.ErrorAs(t, err, &redacted)
+			assert.Equal(t, original.Temporary(), redacted.Temporary())
+			assert.Equal(t, original.Timeout(), redacted.Timeout())
+			assert.ErrorIs(t, err, tc.cause)
+			assert.NotContains(t, err.Error(), "private")
+		})
+	}
+}
+
 func TestRedactRequestError_NonURLError(t *testing.T) {
 	plain := errors.New("boom")
-	assert.Same(t, plain, redactRequestError(plain, "http://x/y"))
+	err := redactRequestError(plain, "http://x/y")
+	assert.ErrorIs(t, err, plain)
+	assert.NotContains(t, err.Error(), "boom")
+}
+
+func TestPublisher_ClearAllowlist(t *testing.T) {
+	server, hits, _ := countingServer(t, http.StatusOK)
+	for _, policy := range []Option{WithAllowedHosts(), WithAllowedHosts(" ", "")} {
+		p := New(WithAllowedHosts(mustHostname(t, server.URL)), policy)
+		require.Empty(t, p.allowedHosts)
+		err := p.Publish(context.Background(), oneMessage("webhook:"+server.URL, "{}"))
+		require.ErrorIs(t, err, ErrHostNotAllowed)
+		assert.Zero(t, hits.Load())
+	}
+}
+
+func TestPublisher_RedactsMalformedRedirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", r.URL.RequestURI()+"%")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	err := New().Publish(context.Background(), oneMessage("webhook:"+server.URL+"/private/token", "{}"))
+	var ue *url.Error
+	require.ErrorAs(t, err, &ue)
+	assert.Equal(t, server.URL, ue.URL)
+	assert.NotContains(t, err.Error(), "private")
+	assert.NotContains(t, ue.Err.Error(), "private")
 }
 
 // =============================================================================

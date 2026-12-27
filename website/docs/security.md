@@ -83,7 +83,7 @@ err := encryption.Revoke(provider, "tenant-A")   // or provider.(Revocable).Revo
 | Provider | Revocation mechanism | Notes |
 |----------|---------------------|-------|
 | **local** | deletes/zeroes key material | testing only; immediate, permanent |
-| **AWS KMS** | `ScheduleKeyDeletion` (via `KMSRevocationClient`) | key is immediately unusable but **not yet destroyed**: `CancelKeyDeletion` can restore it until the pending window (7–30 days, `WithPendingDeletionWindow`) elapses. The provider reports it as `SoftRevoked` (still recoverable) via `RevocationState` until AWS completes the deletion, so `Verify` does not certify the erasure inside the window. Ids are resolved through `DescribeKey` **at call time**, so **stamp key ARNs, never aliases**: `RevokeKey("alias/x")` shreds whatever the alias points at *then*, re-pointing the alias later changes what `IsRevoked` answers, and a deleted alias is indistinguishable from a deleted key. `UnrevokeKey` (client implementing `KMSDeletionCanceller`) is state-driven and retryable — `CancelKeyDeletion` + `EnableKey` for a pending key, `EnableKey` alone for a key left merely disabled by an earlier half-finished restore, a no-op for an enabled key — and returns `*kms.KeyPermanentlyDeletedError` (`errors.Is` → `kms.ErrKeyPermanentlyDeleted` and `encryption.ErrKeyRevoked`) once the deletion has completed; the context-free revocation calls are bounded by `WithRevocationTimeout` (30s default) |
+| **AWS KMS** | `ScheduleKeyDeletion` (via `KMSRevocationClient`) | key is immediately unusable but **not yet destroyed**: `CancelKeyDeletion` can restore it until the pending window (7–30 days, `WithPendingDeletionWindow`) elapses. The provider reports it as `SoftRevoked` (still recoverable) via `RevocationState` until AWS completes the deletion, so `Verify` does not certify the erasure inside the window. Ids are resolved through `DescribeKey` **at call time**, so **stamp key ARNs, never aliases**: `RevokeKey("alias/x")` shreds whatever the alias points at *then*, re-pointing the alias later changes what `IsRevoked` answers, and a missing alias returns an error. For missing key IDs and ARNs, verification requires independent confirmation through `kms.KMSDeletionConfirmer`. `UnrevokeKey` (client implementing `KMSDeletionCanceller`) is state-driven and retryable — `CancelKeyDeletion` + `EnableKey` for a pending key, `EnableKey` alone for a key left merely disabled by an earlier half-finished restore, a no-op for an enabled key — and returns `*kms.KeyPermanentlyDeletedError` (`errors.Is` → `kms.ErrKeyPermanentlyDeleted` and `encryption.ErrKeyRevoked`) once the deletion has completed; the context-free revocation calls are bounded by `WithRevocationTimeout` (30s default) |
 | **Vault Transit** | `DeleteKey` (via `VaultRevocationClient`) | requires `deletion_allowed` on the key. Key names are validated before any request — non-empty, no `/`, no control bytes, not the whole segment `.` or `..`; anything else (spaces, `?`, `%`, non-ASCII, an inner `a..b`) is accepted and `url.PathEscape`d before the `VaultClient` sees it — so an untrusted tenant/subject id can never escape the Transit mount while existing key names keep decrypting. `RevokeKey`/`IsRevoked` are bounded by `vault.WithRevocationTimeout` (`DefaultRevocationTimeout` 30s) |
 
 KMS/Vault gain revocation through an **optional client sub-interface**, so the base
@@ -116,6 +116,17 @@ clamped to the 7–30 days AWS accepts), `UnrevokeKey` cancels it and re-enables
 `RevocationState` reports `SoftRevoked` until the deletion has actually completed.
 
 ## Subject discovery
+
+Scan-based discovery, export and subject-index backfill use a committed event
+inventory. On PostgreSQL, each inventory uses a repeatable-read snapshot. It
+includes committed events that the subscription watermark has held back.
+Only a completed scan establishes coverage. Treat a backfill error as an
+incomplete run even when the report has no untagged events.
+
+An inventory callback holds one pool connection. Allow spare connections for
+handlers or index writers that use the same pool. Never use an inventory
+position as a subscription checkpoint. An older transaction can still commit
+at a lower position.
 
 A data subject usually spans many streams (a user *and* their orders, payments,
 …). Tag events at append time so a subject's complete footprint can be resolved:
@@ -242,12 +253,14 @@ shredded and verified under exactly the rule it was resolved and indexed under.
 **What the certificate attests.** The `ErasureCertificate` handed to `WithCertificateSink`
 is PII-free and is `Verified` only when it could *positively* attest the erasure: every
 event attributed to the subject that was checked is unrecoverable, every key was revoked
-(`res.KeysFailed` is empty), every sibling store that could be counted is clean, the
+(`res.KeysFailed` is empty), every registered sibling store was counted and is clean, the
 footprint is complete, and the marker (if configured) was written. It is **never vacuously
 verified**: an erasure that revoked keys or targeted streams but checked zero attributed
 events — a `KeyIDs`-only request, explicit `Streams` over events nobody can attribute, a
 legacy untagged store with no tagger — yields `Verified=false` with a `Notes` entry saying so
-(a genuinely empty footprint is verified with a "nothing to erase" note). Because a
+(only a complete subject lookup can establish "nothing to erase"). Empty or whitespace-only
+explicit key or stream IDs fail validation before erasure. An explicit selection that
+matches no subject events can neither verify erasure nor purge the subject index. Because a
 *derived-only* encrypted event (untagged, attributed through the tagger) becomes
 unattributable the moment its key is revoked, `Erase` records every event it attributed to
 the subject **before** revoking and the certificate verifies exactly those events (plus any
@@ -462,10 +475,10 @@ eraser := mink.NewDataEraser(store,
         mink.NewAuditSubjectEraser(auditStore),        // actor == subject OR aggregate_id in SubjectFootprintIDs
         mink.NewSagaSubjectEraser(sagaStore),          // correlation_id in SubjectFootprintIDs
         mink.NewSnapshotSubjectEraser(adapter),        // the snapshot of every footprint stream (shared ones too)
-        mink.NewOutboxSubjectEraser(outboxStore),      // aggregate_id in SubjectFootprintIDs
+        mink.NewOutboxSubjectEraser(outboxStore),      // producing stream in fp.ExclusiveStreams()
         mink.NewIdempotencySubjectEraser(idempStore),  // aggregate_id in SubjectFootprintIDs
     ),
-    // mink.WithDerivedAggregateIDs(), // ONLY with globally unique aggregate ids (UUIDs) — see below
+    // mink.WithDerivedAggregateIDs(), // Check raw ID uniqueness and stream ID collisions below.
 )
 // res.SubjectStores reports what each erased (FootprintAware, SharedStreamsSkipped); a
 // per-store failure is non-fatal, but a failed or Skipped store — or one that had to skip
@@ -473,18 +486,14 @@ eraser := mink.NewDataEraser(store,
 // COUNT what remains in each store (SubjectResidualCounter).
 ```
 
-**The built-in erasers are footprint-aware.** The rows the library writes are *not* keyed
-by the bare subject id: the outbox's `AggregateID` is the **producing stream id** (the
-stream the event was appended to — `"User-u1"`, never `"u1"`), the audit and idempotency
-`AggregateID` columns hold the **raw aggregate id** the command targeted (`"u1"` for stream
-`"User-u1"` — the part after the first `-`), and a saga's `CorrelationID` is whatever its
-correlation function derived. A purge that only matched `== subjectID` would therefore
-silently miss every library-produced row. Each built-in eraser instead purges by
-`mink.SubjectFootprintIDs(subjectID, fp)`: the subject id plus every **exclusive** stream
-in the subject's *resolved footprint* (`fp.ExclusiveStreams()` — `SubjectFootprint.Streams`
-minus `SubjectFootprint.SharedStreams`, from the resolver passed to
-`WithEraseSubjectResolver`), de-duplicated — so resolve before you erase: with no footprint
-only the id-keyed rows can be reached.
+**Resource ownership comes from the resolved footprint.** Register a resolver with
+`WithEraseSubjectResolver` and supply the subject ID. Audit, saga and idempotency erasers use
+`mink.SubjectFootprintIDs(subjectID, fp)` to select exclusive stream IDs. A subject
+ID alone never selects a resource. For example, a subject named `"Order-123"`
+cannot erase an unrelated order by that name. Audit entries also have a separate
+actor match through `SubjectAuditActorPurger`. Without a footprint only the actor
+match can run. The outbox uses only the producing stream ID, including when
+`WithDerivedAggregateIDs` is enabled.
 
 *Shared streams are skipped, not purged.* A footprint stream on which an event attributed to
 another subject (tagged, or tagger-derived) was observed cannot be attributed to one subject: its co-tenant's pending outbox messages,
@@ -500,33 +509,34 @@ every footprint stream.
 correlation ids carry the aggregate id **without its type**, so a derived id collides across
 aggregate types: `"Order-123"` and `"User-123"` both derive `"123"`, and purging by it would
 delete *another* aggregate's — possibly another subject's — accountability rows and
-idempotency records. `SubjectFootprintIDs` therefore excludes them by default. When your
-aggregate ids are globally unique (UUIDs, or ids that embed their type) opt in with
-`mink.WithDerivedAggregateIDs()`, which switches the built-in erasers to
+idempotency records. `SubjectFootprintIDs` therefore excludes them by default.
+
+Enable `mink.WithDerivedAggregateIDs()` only when raw aggregate IDs are globally
+unique and cannot equal unrelated full stream IDs or correlation IDs. This
+applies even to audit, saga and idempotency stores that normally hold only
+stream IDs. For example, deriving `"Order-1"` from `"User-Order-1"` could delete
+rows belonging to an unrelated stream named `"Order-1"`.
+
+The option switches the audit, saga and idempotency erasers to
 `mink.SubjectFootprintIDsWithDerived(subjectID, fp)` — the same set plus the id after the
 **first** `-` of each *exclusive* stream (`"User-u1"` → `"u1"`, `"Order-ord-42"` →
 `"ord-42"`). Custom `SubjectErasable` implementations choose between the two helpers
-themselves. `res.SubjectStores[i].FootprintAware` reports whether the footprint path ran; a
-store that offers only the legacy id-equality purger falls back to the bare subject id.
+themselves. `res.SubjectStores[i].FootprintAware` reports whether the footprint path ran.
 
-The purges use optional adapter sub-interfaces: the id-equality purgers
-(`SubjectAuditPurger` / `SubjectSagaPurger` / `SubjectOutboxPurger` /
-`SubjectIdempotencyPurger`) and their footprint-aware counterparts
-(`SubjectAuditFootprintPurger` / `SubjectSagaFootprintPurger` /
-`SubjectOutboxFootprintPurger` / `SubjectIdempotencyFootprintPurger`, with matching
-`Subject*Counter` methods so verification can count what remains), implemented on the
-memory and PostgreSQL stores. A store that lacks its purger is reported as `Skipped`,
-not failed. Every built-in eraser also implements `mink.SubjectResidualCounter`, so
-`Verify` and the certificate count the rows still attributable to the subject in each
-registered store: a non-zero count lands in `report.ResidualStores` and blocks `Verified`;
-a store that cannot be counted (a custom `SubjectErasable` without the interface, or a
-store returning `mink.ErrResidualCountUnsupported`) is listed under
-`report.UncheckedStores` / `cert.StoresUnchecked` — disclosed, not certified — while a
-hard count error fails `Verify` and leaves the certificate unverified. The **default
-outbox path stores ciphertext** (shredded with the key) — the
-outbox eraser matters for a `route.Transform` that emits a *decrypted* payload and for
-dead-lettered rows. If your subject↔row association differs (an app-defined column, an
-external sink), register a custom `SubjectErasable`.
+The memory and PostgreSQL adapters implement the optional footprint purgers and
+counters. Stores offering only legacy subject-ID equality purgers are reported as
+`Skipped`. A positive count appears in `report.ResidualStores`. A zero count over
+incomplete selectors places a store in `report.UncheckedStores` and
+`cert.StoresUnchecked`, as does a missing counter. Either finding blocks verification
+and index purge. A count error fails `Verify` and leaves the certificate unverified.
+
+The audit, saga and idempotency erasers require `WithDerivedAggregateIDs` to attest a
+zero count. If the identifier guarantees above do not hold, supply a custom
+`SubjectErasable` and `SubjectResidualCounter` with an exact ownership mapping.
+Return `mink.ErrResidualCountUnsupported` when you cannot establish full coverage.
+
+The default outbox path stores ciphertext. Register the outbox eraser for
+dead-lettered rows and for routes whose `Transform` emits a decrypted payload.
 
 ### Blast-radius guard (per-tenant keys)
 
@@ -544,6 +554,34 @@ nobody can attribute (its ownership cannot be proven), so a co-tenant's untagged
 event is caught too. The guard, like every other key-acting path, ignores events without a
 complete envelope: a bare `$encryption_key_id` never makes a key "shared".
 
+On PostgreSQL, the erasure and retention guards take a `SHARE` lock on the
+events table before the scan and keep it through key retirement. A conflicting
+writer makes the guard fail immediately. Retry after writes finish. New event
+writes wait while the lock is held, including time spent contacting the key
+provider. Run retirement in a maintenance window and drain in-flight writers
+first, including any that could already hold data encrypted with the old key.
+An external key revocation cannot be rolled back by PostgreSQL.
+
+Custom adapters can implement `adapters.EventInventoryAdapter`. For legacy
+subscription adapters, the feed must deliver a complete prefix, and
+`GetLastPosition` must expose the committed head. An early empty page returns
+`mink.ErrIncompleteInventory`. Quiesce writes throughout the operation on
+these adapters, including the memory adapter.
+
+Providers accepting several names for one key must implement
+`encryption.KeyIdentityResolver`. The guards compare resolved identities and
+revoke the identity they checked. Providers without the interface must use
+unique, immutable IDs. New KMS events record the key returned by KMS.
+Guarded operations treat confirmed permanent deletion of an immutable key as
+complete. A KMS lookup can fail in the wrong account or region. A missing key
+ID or ARN therefore returns an error unless the injected client implements
+`kms.KMSDeletionConfirmer` and verifies completed deletion against a trusted
+record for the original account and region. Return false for ambiguous IDs.
+Use full key ARNs and upgrade readers before switching writers to immutable
+references. The guards reject historical mutable aliases and other resolution failures.
+Establish the original key from trusted records before migrating
+such events. Ensure the operator can call `DescribeKey` for the scanned keys.
+
 ### Accountability & the discovery race
 
 - `WithStrictAccountability()` makes a lost marker/certificate a fatal error (after the
@@ -558,6 +596,12 @@ complete envelope: a bare `$encryption_key_id` never makes a key "shared".
   requested keys and `res.KeysRevoked`), not just the returned error.
 
 ## Subject index & backfill
+
+`ReEncryptStreamInPlace` records new subject mappings before rewriting a row.
+An index error stops that rewrite. A failed database write can leave an extra
+candidate stream, which the resolver checks against persisted events. Repeating
+the operation also indexes already encrypted rows from their stored tags. Run
+the backfill for historical rewrites before declaring an index authoritative.
 
 Discovery/erasure scan the whole store unless a subject index is available. Wire an index
 to make them O(a subject's events), and **backfill** it so subjects whose events predate
@@ -623,10 +667,10 @@ indexed — provided the resolver uses the same tagger.
 by `MemorySubjectIndex` and `postgres.SubjectIndex`) at the very end — and only when
 `res.Failed()` is false **and** the erasure verified: with a certificate sink, the emitted
 certificate is `Verified`; without one, `Erase` runs the very same verification internally
-(nothing is emitted) and purges only if it would have been `Verified`. A `KeyIDs`-only or
-explicit-`Streams` erasure that checked no subject-attributed event is vacuous and never purges;
-otherwise the index is kept and `res.Notes` says so (that note is result-only — the decision
-is taken after the certificate). `res.SubjectIndexPurged` reports the outcome. Trade-off: an
+(nothing is emitted) and purges only if it would have been `Verified`. Only full
+subject resolution can authorize index purge. Requests with explicit keys,
+streams or filters always retain the index, even when the certificate verifies
+the selected scope. `res.SubjectIndexPurged` reports the outcome. Trade-off: an
 index-backed resolver then resolves an *empty* footprint for that subject (it does not fall
 back to a scan) and `Verify` reports `Vacuous`, not `Verified` — so re-verify with a
 scan-backed resolver or re-run `BackfillSubjectIndex`.
