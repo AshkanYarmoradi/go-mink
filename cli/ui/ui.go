@@ -206,7 +206,7 @@ type Table struct {
 func NewTable(headers ...string) *Table {
 	widths := make([]int, len(headers))
 	for i, h := range headers {
-		widths[i] = len(h)
+		widths[i] = lipgloss.Width(h)
 	}
 	return &Table{
 		headers: headers,
@@ -222,9 +222,7 @@ func (t *Table) AddRow(values ...string) {
 	for i := 0; i < len(t.headers); i++ {
 		if i < len(values) {
 			row[i] = values[i]
-			if len(values[i]) > t.widths[i] {
-				t.widths[i] = len(values[i])
-			}
+			t.widths[i] = max(t.widths[i], lipgloss.Width(values[i]))
 		}
 	}
 	t.rows = append(t.rows, row)
@@ -238,11 +236,8 @@ func (t *Table) Render() string {
 
 	var sb strings.Builder
 
-	// Calculate total width
-	totalWidth := 1 // Start with left border
-	for _, w := range t.widths {
-		totalWidth += w + 3 // column + padding + separator
-	}
+	// Lip Gloss includes the left and right padding in the rendered width.
+	const padding = 2
 
 	// Header styles
 	headerStyle := lipgloss.NewStyle().
@@ -260,7 +255,7 @@ func (t *Table) Render() string {
 	// Top border
 	sb.WriteString(borderStyle.Render("┌"))
 	for i, w := range t.widths {
-		sb.WriteString(borderStyle.Render(strings.Repeat("─", w+2)))
+		sb.WriteString(borderStyle.Render(strings.Repeat("─", w+padding)))
 		if i < len(t.widths)-1 {
 			sb.WriteString(borderStyle.Render("┬"))
 		}
@@ -271,7 +266,7 @@ func (t *Table) Render() string {
 	// Header row
 	sb.WriteString(borderStyle.Render("│"))
 	for i, h := range t.headers {
-		cell := headerStyle.Width(t.widths[i]).Render(h)
+		cell := headerStyle.Width(t.widths[i] + padding).Render(h)
 		sb.WriteString(cell)
 		sb.WriteString(borderStyle.Render("│"))
 	}
@@ -280,7 +275,7 @@ func (t *Table) Render() string {
 	// Header separator
 	sb.WriteString(borderStyle.Render("├"))
 	for i, w := range t.widths {
-		sb.WriteString(borderStyle.Render(strings.Repeat("─", w+2)))
+		sb.WriteString(borderStyle.Render(strings.Repeat("─", w+padding)))
 		if i < len(t.widths)-1 {
 			sb.WriteString(borderStyle.Render("┼"))
 		}
@@ -292,7 +287,7 @@ func (t *Table) Render() string {
 	for _, row := range t.rows {
 		sb.WriteString(borderStyle.Render("│"))
 		for i, cell := range row {
-			c := cellStyle.Width(t.widths[i]).Render(cell)
+			c := cellStyle.Width(t.widths[i] + padding).Render(cell)
 			sb.WriteString(c)
 			sb.WriteString(borderStyle.Render("│"))
 		}
@@ -302,7 +297,7 @@ func (t *Table) Render() string {
 	// Bottom border
 	sb.WriteString(borderStyle.Render("└"))
 	for i, w := range t.widths {
-		sb.WriteString(borderStyle.Render(strings.Repeat("─", w+2)))
+		sb.WriteString(borderStyle.Render(strings.Repeat("─", w+padding)))
 		if i < len(t.widths)-1 {
 			sb.WriteString(borderStyle.Render("┴"))
 		}
