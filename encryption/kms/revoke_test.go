@@ -123,6 +123,27 @@ func TestProvider_ResolveKeyIdentity(t *testing.T) {
 	assert.Zero(t, rc.scheduled)
 }
 
+func TestProvider_ResolveKeyIdentityAfterDeletion(t *testing.T) {
+	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, notFound: true}
+	p := New(WithKMSClient(rc))
+	defer func() { _ = p.Close() }()
+	for _, ref := range []string{"key-1", "arn:aws:kms:eu-west-1:123456789012:key/key-1"} {
+		id, err := p.ResolveKeyIdentity(context.Background(), ref)
+		require.Empty(t, id)
+		require.ErrorIs(t, err, ErrKeyPermanentlyDeleted)
+		require.ErrorIs(t, err, encryption.ErrKeyPermanentlyDeleted)
+	}
+	_, err := p.ResolveKeyIdentity(context.Background(), "alias/missing")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, encryption.ErrKeyPermanentlyDeleted)
+	rc.describeFunc = func(context.Context, *kms.DescribeKeyInput) (*kms.DescribeKeyOutput, error) {
+		return nil, context.DeadlineExceeded
+	}
+	_, err = p.ResolveKeyIdentity(context.Background(), "key-1")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, rc.scheduled)
+}
+
 func TestProvider_RevokeMakesDecryptFail(t *testing.T) {
 	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}}
 	p := New(WithKMSClient(rc))

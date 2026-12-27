@@ -1037,7 +1037,7 @@ func (e *DataEraser) revokeKeys(ctx context.Context, target string, cfg *FieldEn
 	}
 	revoke := func() error {
 		for _, ref := range sortedSet(keys) {
-			if err := cfg.RevokeKey(g.targets[ref]); err != nil {
+			if err := g.revoke(cfg, ref); err != nil {
 				if errors.Is(err, encryption.ErrRevocationUnsupported) {
 					return NewErasureError(target, encryption.ErrRevocationUnsupported)
 				}

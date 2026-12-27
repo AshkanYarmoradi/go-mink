@@ -72,7 +72,7 @@ func (e *KeyPermanentlyDeletedError) Error() string {
 
 // Is reports whether this error matches the target error.
 func (e *KeyPermanentlyDeletedError) Is(target error) bool {
-	return target == ErrKeyPermanentlyDeleted || target == encryption.ErrKeyRevoked
+	return target == ErrKeyPermanentlyDeleted || target == encryption.ErrKeyPermanentlyDeleted || target == encryption.ErrKeyRevoked
 }
 
 // Unwrap returns the sentinel for errors.Unwrap().
@@ -427,6 +427,7 @@ func (p *Provider) RevocationState(keyID string) (encryption.RevocationState, er
 }
 
 // ResolveKeyIdentity resolves immutable KMS references to their key ID.
+// A permanently deleted key returns a *KeyPermanentlyDeletedError.
 // A historical alias may have moved since encryption. Its current target
 // cannot establish which key protected the original event.
 func (p *Provider) ResolveKeyIdentity(ctx context.Context, keyID string) (string, error) {
@@ -441,6 +442,10 @@ func (p *Provider) ResolveKeyIdentity(ctx context.Context, keyID string) (string
 	defer cancel()
 	out, err := rc.DescribeKey(ctx, &kms.DescribeKeyInput{KeyId: &keyID})
 	if err != nil {
+		var missing *types.NotFoundException
+		if errors.As(err, &missing) {
+			return "", &KeyPermanentlyDeletedError{KeyID: keyID}
+		}
 		return "", fmt.Errorf("mink/kms: resolve key identity: %w", err)
 	}
 	if out == nil || out.KeyMetadata == nil || out.KeyMetadata.KeyId == nil || *out.KeyMetadata.KeyId == "" || isAliasID(*out.KeyMetadata.KeyId) {

@@ -637,7 +637,7 @@ func (m *RetentionManager) guardSharedKeys(ctx context.Context, candidates map[s
 		sort.Strings(report.KeysToRevoke)
 		sort.Strings(report.SharedKeysSkipped)
 		if !report.DryRun {
-			m.revoke(report, g.targets)
+			m.revoke(report, g)
 		}
 		return nil
 	}
@@ -684,7 +684,7 @@ func coveredByShred(se StoredEvent, policies []RetentionPolicy, now time.Time) b
 }
 
 // revoke crypto-shreds every key in report.KeysToRevoke (the guard-approved set).
-func (m *RetentionManager) revoke(report *RetentionReport, targets map[string]string) {
+func (m *RetentionManager) revoke(report *RetentionReport, g *keyGuard) {
 	if len(report.KeysToRevoke) == 0 {
 		return
 	}
@@ -694,7 +694,7 @@ func (m *RetentionManager) revoke(report *RetentionReport, targets map[string]st
 		return
 	}
 	for _, k := range report.KeysToRevoke {
-		if err := cfg.RevokeKey(targets[k]); err != nil {
+		if err := g.revoke(cfg, k); err != nil {
 			report.Errors = append(report.Errors, fmt.Errorf("revoke key %q: %w", k, err))
 			continue
 		}

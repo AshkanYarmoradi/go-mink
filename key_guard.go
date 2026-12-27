@@ -28,7 +28,9 @@ func newKeyGuard(ctx context.Context, cfg *FieldEncryptionConfig, candidates map
 			return nil, err
 		}
 		g.targets[ref] = id
-		g.refs[id] = append(g.refs[id], ref)
+		if id != "" {
+			g.refs[id] = append(g.refs[id], ref)
+		}
 	}
 	return g, nil
 }
@@ -41,6 +43,12 @@ func (g *keyGuard) resolve(ctx context.Context, ref string) (string, error) {
 		return id, nil
 	}
 	id, err := g.resolver.ResolveKeyIdentity(ctx, ref)
+	if errors.Is(err, encryption.ErrKeyPermanentlyDeleted) {
+		// Keep the terminal state separate from every live identity.
+		// Never infer a live target from a missing ARN's suffix.
+		g.cache[ref] = ""
+		return "", nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("mink: resolve key for shared-key guard: %w", err)
 	}
@@ -49,6 +57,18 @@ func (g *keyGuard) resolve(ctx context.Context, ref string) (string, error) {
 	}
 	g.cache[ref] = id
 	return id, nil
+}
+
+// revoke treats confirmed destruction as an idempotent success.
+func (g *keyGuard) revoke(cfg *FieldEncryptionConfig, ref string) error {
+	id, ok := g.targets[ref]
+	if !ok {
+		return errors.New("mink: key was not checked for revocation")
+	}
+	if id == "" {
+		return nil
+	}
+	return cfg.RevokeKey(id)
 }
 
 // visit checks all equivalent candidates for every encrypted event.
