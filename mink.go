@@ -65,14 +65,57 @@
 // in one transaction. See [EffectiveIdempotencyKey] before migrating old keys.
 package mink
 
-// version is the fallback build label. It can be overridden at build time with
-// -ldflags "-X go-mink.dev.version=v1.2.3".
-var version = "1.0.0"
+import (
+	"runtime/debug"
+	"sync"
+)
 
-// Version returns the build label, which defaults to "1.0.0" without linker flags.
-// Use Go module information to identify the installed release.
+// version can be set with -ldflags "-X go-mink.dev.version=v1.2.3".
+var version string
+
+var embeddedVersion = sync.OnceValue(func() string {
+	info, _ := debug.ReadBuildInfo()
+	return moduleVersion(info)
+})
+
+// Version returns the explicit linker label or the go-mink module version
+// embedded in the binary. Local replacements and unversioned builds report dev.
 func Version() string {
-	return version
+	if version != "" {
+		return version
+	}
+	return embeddedVersion()
+}
+
+func moduleVersion(info *debug.BuildInfo) string {
+	const path = "go-mink.dev"
+	if info == nil {
+		return "dev"
+	}
+	mod := &info.Main
+	if mod.Path != path {
+		// In an application, the main module's version belongs to the caller.
+		mod = nil
+		for _, dep := range info.Deps {
+			if dep.Path == path {
+				mod = dep
+				break
+			}
+		}
+		if mod == nil {
+			return "dev"
+		}
+	}
+	if mod.Replace != nil {
+		mod = mod.Replace
+	}
+	if mod.Version == "" || mod.Version == "(devel)" {
+		return "dev"
+	}
+	if mod.Path != path {
+		return mod.Path + "@" + mod.Version
+	}
+	return mod.Version
 }
 
 // BuildStreamID creates a stream ID from an aggregate type and ID.
