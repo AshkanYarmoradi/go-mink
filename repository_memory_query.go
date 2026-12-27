@@ -384,18 +384,8 @@ func compareOrdered(a, b interface{}) (int, bool) {
 		return 0, false
 	}
 
-	if af, ok := toFloat(a); ok {
-		if bf, ok := toFloat(b); ok {
-			switch {
-			case af < bf:
-				return -1, true
-			case af > bf:
-				return 1, true
-			default:
-				return 0, true
-			}
-		}
-		return 0, false
+	if order, ok := compareNumbers(reflect.ValueOf(a), reflect.ValueOf(b)); ok {
+		return order, true
 	}
 
 	as, aok := a.(string)
@@ -405,21 +395,6 @@ func compareOrdered(a, b interface{}) (int, bool) {
 	}
 
 	return 0, false
-}
-
-// toFloat converts a numeric value to float64.
-func toFloat(v interface{}) (float64, bool) {
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return float64(rv.Int()), true
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return float64(rv.Uint()), true
-	case reflect.Float32, reflect.Float64:
-		return rv.Float(), true
-	default:
-		return 0, false
-	}
 }
 
 // toTime converts a value to time.Time if possible.

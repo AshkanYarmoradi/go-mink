@@ -899,15 +899,17 @@ Both repositories reject unknown filter fields with
 | Behavior | In memory | PostgreSQL |
 | --- | --- | --- |
 | Field lookup | JSON tag or case-insensitive Go name, including promoted fields | Mapped column name or snake-case conversion of the supplied name |
-| Numeric comparisons | Converted to `float64`. Adjacent large integers can compare equal, even in `DeleteMany`. | Uses database types and operators |
+| Numeric comparisons | Exact signed and unsigned integer comparisons. Mixed integer and float operands compare their represented values. | Uses database types and operators |
 | Null comparisons | Go values, with explicit nil checks for null operators | SQL three-valued logic |
 | `Contains` | String substring or slice membership | Literal text substring or JSONB containment |
 
 For example, to use the same basic filter in both stores, give a field
 matching `json:"order_id"` and `mink:"order_id,pk"` tags and filter by
-`order_id`. The guarded update API resolves field names separately and
-preserves integer precision. Exercise queries affecting stored data
-against the deployment database.
+`order_id`. Guarded updates resolve field names separately. For exact
+counters pass an integer operand, since a value already rounded to a float
+cannot recover the original digits. Memory sorts NaN above non-NaN and
+treats two NaNs as equal. Test queries that change data on the deployment
+database.
 
 ### Case-insensitive matching
 

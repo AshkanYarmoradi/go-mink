@@ -8,7 +8,7 @@ import (
 )
 
 // These tests exercise the pure read-model query-predicate helpers in
-// the repository (isNilValue/toTime/toFloat/compareOrdered/valuesEqual/
+// the repository (isNilValue/toTime/compareOrdered/valuesEqual/
 // matchContains), the streamVersionFilter used by the fallback stream
 // subscription, and two public functional options. All are deterministic and
 // dependency-free, so their behaviour is worth pinning down directly.
@@ -57,33 +57,6 @@ func TestToTime(t *testing.T) {
 
 	_, ok = toTime(12345)
 	assert.False(t, ok)
-}
-
-func TestToFloat(t *testing.T) {
-	tests := []struct {
-		name string
-		val  interface{}
-		want float64
-		ok   bool
-	}{
-		{"int", int(3), 3, true},
-		{"int64", int64(-7), -7, true},
-		{"uint", uint(4), 4, true},
-		{"uint8", uint8(255), 255, true},
-		{"float32", float32(2.5), 2.5, true},
-		{"float64", float64(1.25), 1.25, true},
-		{"string", "nope", 0, false},
-		{"bool", true, 0, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := toFloat(tt.val)
-			assert.Equal(t, tt.ok, ok)
-			if tt.ok {
-				assert.InDelta(t, tt.want, got, 1e-9)
-			}
-		})
-	}
 }
 
 func TestCompareOrdered(t *testing.T) {
