@@ -72,6 +72,7 @@ It provides a complete solution for building event-driven systems.
 	rootCmd.AddCommand(NewStreamCommand())
 	rootCmd.AddCommand(NewEventsCommand())
 	rootCmd.AddCommand(NewDiagnoseCommand())
+	rootCmd.AddCommand(NewDBCommand())
 	rootCmd.AddCommand(NewSchemaCommand())
 	rootCmd.AddCommand(NewGdprCommand())
 	rootCmd.AddCommand(NewVersionCommand(Version, Commit, BuildDate))
@@ -107,12 +108,22 @@ func requireSubcommand(cmd *cobra.Command) *cobra.Command {
 
 // Execute runs the root command
 func Execute() error {
-	rootCmd := NewRootCommand()
+	return executeRoot(NewRootCommand())
+}
 
-	if err := rootCmd.Execute(); err != nil {
-		styles.Println(styles.FormatError(err.Error()))
-		return err
+func executeRoot(rootCmd *cobra.Command) error {
+	cmd, err := rootCmd.ExecuteC()
+	if err == nil {
+		return nil
 	}
-
-	return nil
+	if cmd != nil && (cmd.Name() == "db" || (cmd.Parent() != nil && cmd.Parent().Name() == "db")) {
+		// Keep diagnostics out of redirected dumps, including on flag errors.
+		_, _ = fmt.Fprintln(styles.NewWriter(rootCmd.ErrOrStderr()), styles.FormatError(err.Error()))
+		if cmd.Name() == "ready" {
+			return readyError{err}
+		}
+	} else {
+		styles.Println(styles.FormatError(err.Error()))
+	}
+	return err
 }
