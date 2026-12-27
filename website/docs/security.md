@@ -475,7 +475,7 @@ eraser := mink.NewDataEraser(store,
         mink.NewAuditSubjectEraser(auditStore),        // actor == subject OR aggregate_id in SubjectFootprintIDs
         mink.NewSagaSubjectEraser(sagaStore),          // correlation_id in SubjectFootprintIDs
         mink.NewSnapshotSubjectEraser(adapter),        // the snapshot of every footprint stream (shared ones too)
-        mink.NewOutboxSubjectEraser(outboxStore),      // aggregate_id in SubjectFootprintIDs
+        mink.NewOutboxSubjectEraser(outboxStore),      // producing stream in fp.ExclusiveStreams()
         mink.NewIdempotencySubjectEraser(idempStore),  // aggregate_id in SubjectFootprintIDs
     ),
     // mink.WithDerivedAggregateIDs(), // ONLY with globally unique aggregate ids (UUIDs) — see below
@@ -487,7 +487,7 @@ eraser := mink.NewDataEraser(store,
 ```
 
 **Resource ownership comes from the resolved footprint.** Register a resolver with
-`WithEraseSubjectResolver` and supply the subject ID. The built-in erasers use
+`WithEraseSubjectResolver` and supply the subject ID. Audit, saga and idempotency erasers use
 `mink.SubjectFootprintIDs(subjectID, fp)` to select exclusive stream IDs. A subject
 ID alone never selects a resource. For example, a subject named `"Order-123"`
 cannot erase an unrelated order by that name. Audit entries also have a separate
@@ -567,8 +567,9 @@ Providers accepting several names for one key must implement
 `encryption.KeyIdentityResolver`. The guards compare resolved identities and
 revoke the identity they checked. Providers without the interface must use
 unique, immutable IDs. New KMS events record the key returned by KMS.
-Guarded operations reject historical mutable aliases and unresolved key
-references. Establish the original key from trusted records before migrating
+Guarded operations treat permanent deletion of an immutable key as complete.
+They reject historical mutable aliases and other resolution failures.
+Establish the original key from trusted records before migrating
 such events. Ensure the operator can call `DescribeKey` for the scanned keys.
 
 ### Accountability & the discovery race

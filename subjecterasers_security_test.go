@@ -263,6 +263,57 @@ func TestOutboxSubjectEraser_FootprintAware_ReachesLibraryWrittenRows(t *testing
 	assert.Equal(t, 1, store.Count(), "the other subject's row survives")
 }
 
+func TestOutboxSubjectEraser_ExclusiveStreamMatchesSharedRawID(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		options []DataEraserOption
+	}{
+		{name: "default"},
+		{name: "derived aggregate IDs", options: []DataEraserOption{WithDerivedAggregateIDs()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _ := newPerSubjectKeyStore(t)
+			appendUser(t, ctx, store, "Order-1", "u1")
+			appendUser(t, ctx, store, "User-Order-1", "u1")
+			appendUser(t, ctx, store, "User-Order-1", "u2")
+			outbox := memory.NewOutboxStore()
+			for _, id := range []string{"Order-1", "User-Order-1", "1"} {
+				require.NoError(t, outbox.Schedule(ctx, []*adapters.OutboxMessage{
+					{AggregateID: id, EventType: "E", Destination: "webhook:x", Payload: []byte("{}")},
+				}))
+			}
+			saga := memory.NewSagaStore()
+			require.NoError(t, saga.Save(ctx, &adapters.SagaState{ID: "s1", CorrelationID: "Order-1"}))
+			resolver := NewSubjectResolver(store)
+			fp, err := resolver.Resolve(ctx, "u1")
+			require.NoError(t, err)
+			purger := NewOutboxSubjectEraser(outbox)
+			n, err := purger.(SubjectResidualCounter).CountSubjectResidual(ctx, "u2", fp)
+			require.ErrorIs(t, err, ErrResidualCountUnsupported)
+			assert.Zero(t, n)
+			skipped, err := purger.EraseSubject(ctx, "u2", fp)
+			require.NoError(t, err)
+			assert.Zero(t, skipped.Erased, "another subject's footprint cannot authorize deletion")
+
+			opts := []DataEraserOption{WithEraseSubjectResolver(resolver), WithSubjectStore(purger, NewSagaSubjectEraser(saga))}
+			eraser := NewDataEraser(store, append(opts, tc.options...)...)
+			before, err := eraser.Verify(ctx, "u1")
+			require.NoError(t, err)
+			assert.Equal(t, []SubjectStoreResidual{{Name: "outbox", Count: 1}}, before.ResidualStores)
+			res, err := eraser.Erase(ctx, ErasureRequest{SubjectID: "u1"})
+			require.NoError(t, err)
+			require.Len(t, res.SubjectStores, 2)
+			assert.Equal(t, int64(1), res.SubjectStores[0].Erased)
+			assert.Equal(t, 1, res.SubjectStores[0].SharedStreamsSkipped)
+			n, err = outbox.CountOutboxByAggregateIDs(ctx, []string{"User-Order-1", "1"})
+			require.NoError(t, err)
+			assert.Equal(t, int64(2), n, "shared stream and unrelated raw ID survive")
+			assert.Equal(t, 1, saga.Count(), "a correlation ID may name the shared aggregate")
+		})
+	}
+}
+
 func TestOutboxSubjectEraser_LegacyPath_WhenFootprintPurgerHidden(t *testing.T) {
 	ctx := context.Background()
 	inner := memory.NewOutboxStore()

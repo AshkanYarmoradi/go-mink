@@ -66,8 +66,12 @@ func SubjectFootprintIDsWithDerived(subjectID string, fp *SubjectFootprint) []st
 	return footprintIDs(subjectID, fp, true)
 }
 
+func footprintMatches(subjectID string, fp *SubjectFootprint) bool {
+	return fp != nil && (fp.SubjectID == "" || fp.SubjectID == subjectID)
+}
+
 func footprintIDs(subjectID string, fp *SubjectFootprint, derived bool) []string {
-	if fp == nil || (fp.SubjectID != "" && fp.SubjectID != subjectID) {
+	if !footprintMatches(subjectID, fp) {
 		return nil
 	}
 	// Pre-seed with every protected spelling. A raw ID derived from an
@@ -119,8 +123,7 @@ func sharedStreamCount(fp *SubjectFootprint) int {
 }
 
 func coversStreams(subjectID string, fp *SubjectFootprint) bool {
-	return fp != nil && (fp.SubjectID == "" || fp.SubjectID == subjectID) &&
-		!fp.Partial && len(fp.SharedStreams) == 0
+	return footprintMatches(subjectID, fp) && !fp.Partial && len(fp.SharedStreams) == 0
 }
 
 func coversAggregates(subjectID string, fp *SubjectFootprint, derived bool) bool {
@@ -262,12 +265,21 @@ type outboxSubjectEraser struct {
 
 func (o *outboxSubjectEraser) ErasableName() string { return "outbox" }
 
+// A shared aggregate's raw ID can equal an unrelated stream ID. Outbox
+// rows always name the producing stream, so only exact stream matches matter.
+func outboxStreamIDs(subjectID string, fp *SubjectFootprint) []string {
+	if !footprintMatches(subjectID, fp) {
+		return nil
+	}
+	return fp.ExclusiveStreams()
+}
+
 func (o *outboxSubjectEraser) EraseSubject(ctx context.Context, subjectID string, fp *SubjectFootprint) (SubjectErasureOutcome, error) {
 	var footprint func(context.Context, []string) (int64, error)
 	if p, ok := o.store.(SubjectOutboxFootprintPurger); ok {
 		footprint = p.DeleteOutboxByAggregateIDs
 	}
-	return purgeByFootprint(ctx, o.ErasableName(), fp, SubjectFootprintIDs(subjectID, fp), footprint)
+	return purgeByFootprint(ctx, o.ErasableName(), fp, outboxStreamIDs(subjectID, fp), footprint)
 }
 
 // CountSubjectResidual counts messages under the same stream IDs as the purge.
@@ -276,7 +288,7 @@ func (o *outboxSubjectEraser) CountSubjectResidual(ctx context.Context, subjectI
 	if !ok {
 		return 0, ErrResidualCountUnsupported
 	}
-	n, err := counter.CountOutboxByAggregateIDs(ctx, SubjectFootprintIDs(subjectID, fp))
+	n, err := counter.CountOutboxByAggregateIDs(ctx, outboxStreamIDs(subjectID, fp))
 	return checkedResidual(n, err, coversStreams(subjectID, fp))
 }
 
