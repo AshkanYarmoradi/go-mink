@@ -13,6 +13,7 @@ import (
 // Ensure interface compliance at compile time
 var (
 	_ adapters.OutboxStore         = (*OutboxStore)(nil)
+	_ adapters.FencedOutboxStore   = (*OutboxStore)(nil)
 	_ adapters.SubjectOutboxPurger = (*OutboxStore)(nil)
 )
 
@@ -112,7 +113,56 @@ func (s *OutboxStore) FetchPending(ctx context.Context, limit int) ([]*adapters.
 	return result, nil
 }
 
-// MarkCompleted marks messages as successfully delivered.
+// currentClaim must be called with the store locked.
+func (s *OutboxStore) currentClaim(claim adapters.OutboxClaim) *adapters.OutboxMessage {
+	msg := s.messages[claim.ID]
+	if msg == nil || msg.Status != adapters.OutboxProcessing || msg.Attempts != claim.Attempt ||
+		msg.LastAttemptAt == nil || !msg.LastAttemptAt.Equal(claim.ClaimedAt) {
+		return nil
+	}
+	return msg
+}
+
+// CompleteClaims completes current attempts and reports any stale claims.
+func (s *OutboxStore) CompleteClaims(ctx context.Context, claims []adapters.OutboxClaim) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var err error
+	now := time.Now()
+	for _, claim := range claims {
+		msg := s.currentClaim(claim)
+		if msg == nil {
+			err = adapters.ErrOutboxClaimLost
+			continue
+		}
+		msg.Status = adapters.OutboxCompleted
+		msg.ProcessedAt = &now
+	}
+	return err
+}
+
+// FailClaim records a failure only while the attempt still owns the message.
+func (s *OutboxStore) FailClaim(ctx context.Context, claim adapters.OutboxClaim, lastErr error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	msg := s.currentClaim(claim)
+	if msg == nil {
+		return adapters.ErrOutboxClaimLost
+	}
+	failMessage(msg, lastErr)
+	return nil
+}
+
+// MarkCompleted marks messages by ID without checking ownership. Workers
+// that reclaim messages should use CompleteClaims.
 func (s *OutboxStore) MarkCompleted(ctx context.Context, ids []string) error {
 	select {
 	case <-ctx.Done():
@@ -136,7 +186,8 @@ func (s *OutboxStore) MarkCompleted(ctx context.Context, ids []string) error {
 	return nil
 }
 
-// MarkFailed marks a message as failed with an error description.
+// MarkFailed marks a message by ID without checking ownership. Workers
+// that reclaim messages should use FailClaim.
 func (s *OutboxStore) MarkFailed(ctx context.Context, id string, lastErr error) error {
 	select {
 	case <-ctx.Done():
@@ -152,14 +203,17 @@ func (s *OutboxStore) MarkFailed(ctx context.Context, id string, lastErr error) 
 		return adapters.ErrOutboxMessageNotFound
 	}
 
+	failMessage(msg, lastErr)
+	return nil
+}
+
+func failMessage(msg *adapters.OutboxMessage, lastErr error) {
 	msg.Status = adapters.OutboxFailed
 	if lastErr != nil {
 		msg.LastError = lastErr.Error()
 	} else {
 		msg.LastError = ""
 	}
-
-	return nil
 }
 
 // RetryFailed resets eligible failed messages (below per-message max_attempts or global maxAttempts) to pending.

@@ -663,7 +663,17 @@ type OutboxStore interface {
 
 ### EventStoreWithOutbox
 
-Wraps an `EventStore` to automatically schedule outbox messages when events are appended. If the underlying adapter implements `OutboxAppender`, events and outbox messages are written atomically in the same transaction.
+`EventStoreWithOutbox` shares the ordinary event store's validation,
+registration, serialization, encryption, subject indexing and aggregate
+bookkeeping. Both bundled adapters support `adapters.OutboxAppender`. For
+PostgreSQL, create the outbox from the same adapter and call its `Initialize`
+before use. Check `adapters.Resolve[adapters.OutboxAppender](store.Adapter())`
+when configuring an instrumented store that requires atomic scheduling.
+
+On a legacy adapter without this capability, a scheduling error can follow
+a committed append. In this case the aggregate version and original version
+advance and its pending changes are cleared. Reconcile missing deliveries
+from the stored events. Retrying the aggregate save will not recreate them.
 
 ```go
 import (
@@ -696,13 +706,12 @@ esWithOutbox := mink.NewEventStoreWithOutbox(store, outboxStore, routes,
     mink.WithOutboxMaxAttempts(10),
 )
 
-// Append events - outbox messages are scheduled automatically
-err := esWithOutbox.Append(ctx, "Order-123", []interface{}{
+// Choose Append or SaveAggregate for a given event.
+if err := esWithOutbox.Append(ctx, "Order-123", []interface{}{
     OrderCreated{OrderID: "123", CustomerID: "cust-456"},
-})
-
-// Or save aggregates - same automatic outbox scheduling
-err = esWithOutbox.SaveAggregate(ctx, order)
+}); err != nil {
+    return err
+}
 ```
 
 ### OutboxRoute Configuration
@@ -710,9 +719,11 @@ err = esWithOutbox.SaveAggregate(ctx, order)
 Routes run before the database assigns an event ID, stream version or global
 position. The first argument to both callbacks is always nil. Read the
 prepared bytes, stream ID, type and metadata from the second argument.
-A transform runs before the filter. A transform error is logged and the
-message is omitted, so append can still succeed. Keep mandatory routing
-deterministic and validate requirements before appending.
+The filter runs first. Returning false skips the route. Each callback receives
+its own copy, so changing the input cannot alter a stored event or another
+route. If a transform returns an error, the entire append fails before any
+event or message is written. Older versions could silently omit that message.
+Keep callbacks deterministic and free of external effects.
 
 ```go
 // Routes define which events get published where
@@ -729,9 +740,21 @@ type OutboxRoute struct {
 The processor polls for pending messages and delivers them via registered
 publishers. A crash after publication and before acknowledgment can cause
 redelivery. Configure `WithProcessingTimeout` for the whole claimed batch,
-including time spent waiting for earlier messages. Both bundled stores
-acknowledge by message ID. A late worker can change a newer attempt's status
-after reclamation. Use receiver-side deduplication even with a long timeout.
+including time spent waiting for earlier messages.
+
+The bundled stores implement `mink.FencedOutboxStore`. The processor captures
+each message's `Claim()` before invoking a publisher. `CompleteClaims` and
+`FailClaim` compare the message ID, attempt count, recorded claim time and
+processing status atomically. Once `ReclaimStale` resets a message, the old
+claim returns `mink.ErrOutboxClaimLost`. Passing the timeout alone does not
+revoke it. A mixed completion batch still completes every current claim.
+Only failed attempts can transition to retry or dead letter.
+
+Upgrade every worker before relying on this protection. The PostgreSQL
+schema already stores the necessary fields. Legacy stores or wrappers
+exposing only `mink.OutboxStore` use the ID-only `MarkCompleted` and
+`MarkFailed` methods. They cannot reject a stale worker. Receiver-side
+deduplication is necessary in both cases.
 
 
 Log lines that name a destination treat it as sensitive. A destination whose prefix the

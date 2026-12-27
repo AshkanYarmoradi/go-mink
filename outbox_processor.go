@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go-mink.dev/adapters"
 )
 
 // ProcessorOption configures an OutboxProcessor.
@@ -102,7 +105,9 @@ func WithProcessorLogger(logger Logger) ProcessorOption {
 }
 
 // OutboxProcessor polls the outbox store for pending messages and publishes
-// them via registered publishers. It handles retries, dead-lettering, and cleanup.
+// them via registered publishers. It uses FencedOutboxStore when available
+// to reject stale completions and failures. Publishers still need idempotent
+// delivery because a reclaimed message may already have reached its destination.
 type OutboxProcessor struct {
 	store      OutboxStore
 	publishers map[string]Publisher
@@ -269,7 +274,8 @@ func (p *OutboxProcessor) processBatch(ctx context.Context) error {
 		messagesByPrefix[prefix] = append(messagesByPrefix[prefix], msg)
 	}
 
-	// Publish each group
+	// Finish every destination even if a different group lost its claim.
+	var failures []error
 	for prefix, msgs := range messagesByPrefix {
 		publisher, ok := p.publishers[prefix]
 		if !ok {
@@ -286,39 +292,66 @@ func (p *OutboxProcessor) processBatch(ctx context.Context) error {
 				digest := destinationDigest(msg.Destination)
 				p.logger.Error("No publisher for destination",
 					"id", msg.ID, "destination_digest", digest, "destination_length", len(msg.Destination))
-				if err := p.store.MarkFailed(ctx, msg.ID, fmt.Errorf("%w: destination digest %s", ErrPublisherNotFound, digest)); err != nil {
-					p.logger.Error("Failed to mark message as failed", "id", msg.ID, "error", err)
+				err := fmt.Errorf("%w: destination digest %s", ErrPublisherNotFound, digest)
+				if markErr := p.failClaim(ctx, msg.Claim(), err); markErr != nil {
+					failures = append(failures, markErr)
 				}
 				p.metrics.RecordMessageFailed(UnregisteredDestinationLabel)
 			}
 			continue
 		}
 
+		// Publishers receive mutable messages. Capture ownership before calling
+		// application code so it cannot change the IDs or attempts we settle.
+		claims := make([]adapters.OutboxClaim, len(msgs))
+		for i, msg := range msgs {
+			claims[i] = msg.Claim()
+		}
 		if err := publisher.Publish(ctx, msgs); err != nil {
-			// Mark all messages in this group as failed
-			for _, msg := range msgs {
-				if markErr := p.store.MarkFailed(ctx, msg.ID, err); markErr != nil {
-					p.logger.Error("Failed to mark message as failed", "id", msg.ID, "error", markErr)
+			for _, claim := range claims {
+				if markErr := p.failClaim(ctx, claim, err); markErr != nil {
+					failures = append(failures, markErr)
 				}
 				p.metrics.RecordMessageProcessed(prefix, false)
 				p.metrics.RecordMessageFailed(prefix)
 			}
-		} else {
-			// Mark all messages as completed
-			ids := make([]string, len(msgs))
-			for i, msg := range msgs {
-				ids[i] = msg.ID
-				p.metrics.RecordMessageProcessed(prefix, true)
-			}
-			if err := p.store.MarkCompleted(ctx, ids); err != nil {
-				p.logger.Error("Failed to mark messages as completed", "error", err)
-				return fmt.Errorf("failed to mark messages as completed: %w", err)
-			}
+			continue
+		}
+		for range claims {
+			p.metrics.RecordMessageProcessed(prefix, true)
+		}
+		if err := p.completeClaims(ctx, claims); err != nil {
+			p.logger.Error("Failed to mark messages as completed", "error", err)
+			failures = append(failures, fmt.Errorf("failed to mark messages as completed: %w", err))
 		}
 	}
-
 	p.metrics.RecordBatchDuration(time.Since(start))
+	return errors.Join(failures...)
+}
+
+func (p *OutboxProcessor) failClaim(ctx context.Context, claim adapters.OutboxClaim, cause error) error {
+	var err error
+	if store, ok := p.store.(adapters.FencedOutboxStore); ok {
+		err = store.FailClaim(ctx, claim, cause)
+	} else {
+		err = p.store.MarkFailed(ctx, claim.ID, cause)
+	}
+	if err != nil {
+		p.logger.Error("Failed to mark message as failed", "id", claim.ID, "error", err)
+		return fmt.Errorf("failed to mark message as failed: %w", err)
+	}
 	return nil
+}
+
+func (p *OutboxProcessor) completeClaims(ctx context.Context, claims []adapters.OutboxClaim) error {
+	if store, ok := p.store.(adapters.FencedOutboxStore); ok {
+		return store.CompleteClaims(ctx, claims)
+	}
+	ids := make([]string, len(claims))
+	for i, claim := range claims {
+		ids[i] = claim.ID
+	}
+	return p.store.MarkCompleted(ctx, ids)
 }
 
 // runMaintenance performs reclaim, retry, and dead-letter operations.

@@ -201,11 +201,11 @@ help within a single process, but cannot register old events on a cold start.
 See [ADR-007](/docs/adr/json-serialization) for compatibility rules.
 
 The PostgreSQL event table requires JSON. A binary serializer that reports
-its format triggers `mink.ErrBinarySerializerUnsupported` on the direct
-store's `Append` and `SaveAggregate` before an attempted write. Use JSON
-with PostgreSQL and with field encryption. The outbox wrapper has its own
-write path. Configure compatible serializers and explicit event registrations
-when using it.
+its format triggers `mink.ErrBinarySerializerUnsupported` on `Append` and
+`SaveAggregate` before an attempted write. Use JSON with PostgreSQL and
+with field encryption. [Outbox writes](/docs/advanced/advanced-patterns#outbox-pattern)
+share the same validation, event registration and preparation. A failed
+route transform prevents the entire batch from being stored.
 
 ## Metadata
 
