@@ -10,12 +10,7 @@
 // skips the calling test rather than failing it, so unit-only environments stay
 // green.
 //
-// There is intentionally no StartKafka (or other broker) helper here: Kafka
-// integration tests connect directly using the TEST_KAFKA_BROKERS environment
-// variable and skip themselves when it is unset. If you need real
-// container provisioning (lifecycle managed from within the test), add
-// testcontainers-go as a dependency; this package deliberately avoids that
-// dependency to keep the default build lightweight.
+// StartKafka connects to an existing broker configured via TEST_KAFKA_BROKERS.
 package containers
 
 import (
@@ -31,6 +26,7 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"go-mink.dev/adapters/postgres"
 )
 
 // Validation errors.
@@ -594,46 +590,20 @@ func NewFullStackTest(t *testing.T) *FullStackTest {
 	}
 }
 
-// SetupMinkSchema creates the mink event store schema.
+// SetupMinkSchema initializes the PostgreSQL event store and its default
+// idempotency store in this fixture's schema. It leaves the shared DB open.
+// Pass postgres.WithSchema(fst.Schema()) when constructing an adapter.
 func (fst *FullStackTest) SetupMinkSchema() {
 	fst.t.Helper()
-
-	// Create events table
-	fst.Exec(`
-		CREATE TABLE IF NOT EXISTS events (
-			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-			stream_id VARCHAR(255) NOT NULL,
-			version BIGINT NOT NULL,
-			type VARCHAR(255) NOT NULL,
-			data JSONB NOT NULL,
-			metadata JSONB DEFAULT '{}',
-			global_position BIGSERIAL,
-			timestamp TIMESTAMPTZ DEFAULT NOW(),
-			UNIQUE(stream_id, version)
-		)
-	`)
-
-	// Create index for efficient stream queries
-	fst.Exec(`CREATE INDEX IF NOT EXISTS idx_events_stream ON events(stream_id, version)`)
-	fst.Exec(`CREATE INDEX IF NOT EXISTS idx_events_global ON events(global_position)`)
-	fst.Exec(`CREATE INDEX IF NOT EXISTS idx_events_type ON events(type)`)
-
-	// Create checkpoints table
-	fst.Exec(`
-		CREATE TABLE IF NOT EXISTS checkpoints (
-			projection_name VARCHAR(255) PRIMARY KEY,
-			position BIGINT NOT NULL,
-			updated_at TIMESTAMPTZ DEFAULT NOW()
-		)
-	`)
-
-	// Create idempotency table
-	fst.Exec(`
-		CREATE TABLE IF NOT EXISTS idempotency_keys (
-			key VARCHAR(255) PRIMARY KEY,
-			result JSONB NOT NULL,
-			created_at TIMESTAMPTZ DEFAULT NOW(),
-			expires_at TIMESTAMPTZ
-		)
-	`)
+	adapter, err := postgres.NewAdapterWithBorrowedDB(fst.DB(), postgres.WithSchema(fst.Schema()))
+	if err != nil {
+		fst.t.Fatalf("Create PostgreSQL adapter: %v", err)
+	}
+	defer func() { _ = adapter.Close() }()
+	if err := adapter.Initialize(fst.Context()); err != nil {
+		fst.t.Fatalf("Initialize event store: %v", err)
+	}
+	if err := postgres.NewIdempotencyStoreFromAdapter(adapter).Initialize(fst.Context()); err != nil {
+		fst.t.Fatalf("Initialize idempotency store: %v", err)
+	}
 }
