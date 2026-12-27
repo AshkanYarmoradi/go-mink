@@ -458,20 +458,24 @@ a replay can repeat that command.
 
 ### Saga Manager
 
-`Start` blocks until cancellation, subscription closure or startup failure.
+`Start` blocks until cancellation, subscription closure or an operational error.
 Supply `WithSagaStore` and `WithCommandBus`. The store's event adapter must
 implement `adapters.SubscriptionAdapter` for this path. Use `StartAsync` when
 the application needs to manage the loop from another goroutine.
 `Stop()` waits for the loop to exit.
 
-:::warning Delivery and restart
-In v1.1.39 the manager advances its in-memory position even after logging
-individual processing failures. It records the last event position **plus
-one**, but both built-in subscriptions resume **after** the supplied
-position. Reusing the manager's position unchanged can skip the next
-event. For reliable recovery, resume from an independently verified last
-successful position or replay from an earlier known point. Reconcile
-failures before treating the stream as processed.
+`Position()` is the last successfully handled global position. Persist it
+outside the manager and pass it to `SetPosition` before restarting. An
+unresolved delivery error stops the loop before advancing the cursor.
+After correcting the error, call `Start` again. Manual `ProcessEvent` tries
+all matching saga types and returns unresolved errors without moving the
+cursor. A persisted compensation outcome counts as handled.
+
+:::warning Upgrading saved cursors
+Through v1.1.39 the loop stored the **next** position. Subtract one from
+a nonzero cursor known to use that convention. Leave zero unchanged.
+Older loops could advance past errors. Reconcile failures and replay from
+an earlier verified checkpoint when the saved progress is uncertain.
 :::
 
 ### Usage Example
@@ -502,8 +506,7 @@ return manager.Start(ctx)
 - **Correlation ids are type-scoped.** A correlation id that already belongs to a saga of a
   *different* type is never hydrated into — or overwritten by — this saga: with a store that
   implements `FindByCorrelationIDAndType` both types coexist, otherwise processing fails
-  with `mink.ErrSagaTypeMismatch` (the event loop logs it and continues; `StartSaga`
-  returns it).
+  with `mink.ErrSagaTypeMismatch`.
 - **Retry capture never persists decrypted PII.** With `WithSagaRetryCapture()`, a
   field-encrypted trigger event is captured as a *locator* (stream id, version, global
   position, type, id, timestamp) rather than as its decrypted payload. `RetrySaga` /
@@ -531,8 +534,10 @@ The optional timeout sweep selects `Running` sagas whose last update is
 at or before the cutoff. It does not select already compensating sagas.
 `WithSagaSweepInterval` configures the cadence. If omitted, the manager
 uses its poll interval with a one-second minimum. A zero timeout disables
-the sweep. The per-saga lock is local to one manager. Coordinate workers
-and make compensation idempotent when several processes share storage.
+the sweep. The manager reloads each candidate, checks its status and age
+again, and saves `Compensating` with the current version before dispatch.
+Only the winner of that optimistic write compensates. After a crash,
+reconcile interrupted compensation before retrying external effects.
 
 ```go
 manager := mink.NewSagaManager(store,
