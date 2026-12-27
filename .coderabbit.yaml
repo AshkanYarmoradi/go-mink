@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  profile: assertive
+  high_level_summary_in_walkthrough: true
+  review_details: true
+  # GitHub requires the app's check. Report review errors as failures.
+  review_progress: true
+  fail_commit_status: true
+  auto_approvals:
+    enabled: false
+    allow_author_approval: false
+  auto_review:
+    base_branches:
+      - "^develop$"
+      - "^main$"
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 0
+  slop_detection:
+    include_all_authors: true
+  path_instructions:
+    - path: "**/*.go"
+      instructions: |
+        Check that retries preserve event order and idempotency. Look for
+        checkpoints advancing before writes commit and for differences between
+        the memory and PostgreSQL adapters. Flag sensitive event data in logs,
+        errors, and exports. Ask for a regression test when behavior changes.
+    - path: "adapters/postgres/**/*.go"
+      instructions: |
+        Check that queries bind values and quote identifiers, respect tenant
+        boundaries, and use the caller's transaction. Check that cursors close,
+        iteration errors propagate, and migrations match generated DDL.
+    - path: ".github/workflows/*.{yml,yaml}"
+      instructions: |
+        Check token permissions, handling of untrusted pull request input,
+        and whether fork code can access secrets or publish releases.
+
+knowledge_base:
+  automatic_linking_mode: disabled
