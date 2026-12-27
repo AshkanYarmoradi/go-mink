@@ -24,8 +24,10 @@ func completeTokens(s string) bool {
 	return scanTokens(s, true)
 }
 
-func scanTokens(s string, allowBatch bool) bool {
+func scanTokens(input string, allowBatch bool) bool {
+	s := input
 	for len(s) > 0 {
+		var ok bool
 		switch {
 		case s[0] == 0 || (s[0] == ';' && !allowBatch):
 			return false
@@ -36,23 +38,52 @@ func scanTokens(s string, allowBatch bool) bool {
 			}
 			s = s[i+1:]
 		case strings.HasPrefix(s, "/*"):
-			s = skipMigrationComment(s)
-			if len(s) == 0 && allowBatch {
+			s, ok = afterBlockComment(s)
+			if !ok {
 				return false
 			}
 		case s[0] == '\'' || s[0] == '"':
-			var ok bool
 			s, ok = afterQuoted(s)
 			if !ok {
 				return false
 			}
-		case s[0] == '$' && len(s) > 1 && (s[1] < '0' || s[1] > '9'):
-			return false
+		case s[0] == '$' && (len(s) == 1 || s[1] < '0' || s[1] > '9'):
+			if !allowBatch {
+				return false
+			}
+			s, ok = afterDollarQuoted(input, len(input)-len(s))
+			if !ok {
+				return false
+			}
 		default:
 			s = s[1:]
 		}
 	}
 	return true
+}
+
+// A dollar sign attached to an unquoted identifier is part of its name.
+// Script delimiters must match exactly, including the case of the tag.
+func afterDollarQuoted(input string, start int) (string, bool) {
+	if start > 0 && (tagByte(input[start-1]) || input[start-1] == '$') {
+		return "", false
+	}
+	tag, body, ok := strings.Cut(input[start+1:], "$")
+	if !ok {
+		return "", false
+	}
+	for i := 0; i < len(tag); i++ {
+		if !tagByte(tag[i]) {
+			return "", false
+		}
+	}
+	_, tail, closed := strings.Cut(body, input[start:start+len(tag)+2])
+	return tail, closed
+}
+
+func tagByte(c byte) bool {
+	return c == '_' || c >= utf8.RuneSelf || c >= 'A' && c <= 'Z' ||
+		c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
 }
 
 func afterQuoted(s string) (string, bool) {
