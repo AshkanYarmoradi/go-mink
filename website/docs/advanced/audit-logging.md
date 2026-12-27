@@ -293,19 +293,24 @@ retention periods.
 
 ### Erasing a subject (GDPR)
 
-`Cleanup` is time-based. For the **right to erasure**, remove a specific subject's rows
-via the optional `SubjectAuditPurger` (implemented by both stores) — audit entries are
-plaintext, so crypto-shredding the *events* does not reach them:
+`Cleanup` is time-based. For the **right to erasure**, handle actions performed
+by the subject separately from actions targeting resources the subject owns.
+Both built-in stores implement `SubjectAuditActorPurger` and
+`SubjectAuditFootprintPurger`.
 
 ```go
-// Directly on the store:
-n, _ := store.DeleteAuditBySubject(ctx, "user-123") // deletes rows where actor OR aggregate_id == subject
+// Remove only entries performed by this actor.
+n, err := auditStore.DeleteAuditByActor(ctx, "user-123")
 
 // Or wire it into DataEraser so the audit trail is erased alongside the events:
-mink.NewDataEraser(store, mink.WithSubjectStore(mink.NewAuditSubjectEraser(auditStore)))
+mink.NewDataEraser(store,
+    mink.WithEraseSubjectResolver(mink.NewSubjectResolver(store)),
+    mink.WithSubjectStore(mink.NewAuditSubjectEraser(auditStore)),
+)
 ```
 
-See [Sibling stores](/docs/security#sibling-stores--audit-saga-snapshots-outbox-idempotency).
+The legacy `DeleteAuditBySubject` matches both actor and aggregate ID. Use it only
+if both identify the same owner. See [Sibling stores](/docs/security#sibling-stores--audit-saga-snapshots-outbox-idempotency).
 
 ---
 
@@ -355,8 +360,19 @@ CREATE TABLE IF NOT EXISTS mink_audit (
 -- indexes on: timestamp, command_type, actor, tenant_id, aggregate_id, correlation_id
 ```
 
-The indexes back the `AuditQuery` filters. The table is **append-only** — the store
-never updates or deletes entries except via `Cleanup`.
+Ordinary entries use the indexed columns and a JSON object for metadata. If a
+field or metadata string contains NUL or invalid UTF-8, the store keeps the
+original bytes in a one-element JSON array in `metadata`. The same fallback
+applies to values passed directly to `Append` that exceed a column's width.
+The array holds base64-encoded exceptional fields and metadata key/value pairs.
+An affected text column is null, or empty for the required `command_type`.
+`Find`, `Count` and subject erasure match the original values, including entries
+with a mix of ordinary and encoded fields. Use these APIs when inspecting the
+trail. Raw SQL on a text column alone can miss encoded values. Treat the full
+metadata column as sensitive because base64 preserves the original bytes.
+
+The store never updates existing entries. Retention cleanup and subject erasure
+can delete them.
 
 ---
 
@@ -397,7 +413,7 @@ features:
 sensitive: restrict access, and avoid placing secrets in command metadata if you
 enable `IncludeMetadata` — or strip them with `MetadataFilter`. Because those fields are
 stored in **plaintext**, an erasure request must reach them too — use
-[`DeleteAuditBySubject` / `NewAuditSubjectEraser`](#erasing-a-subject-gdpr), which also
+[`NewAuditSubjectEraser`](#erasing-a-subject-gdpr), which also
 purges rows keyed by the subject's *exclusive* footprint streams (`mink.SubjectFootprintIDs`;
 streams shared with other subjects are skipped and reported), reaches the raw aggregate id
 the `AggregateID` column actually holds only under `mink.WithDerivedAggregateIDs()` (safe

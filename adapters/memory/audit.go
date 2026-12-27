@@ -182,27 +182,15 @@ func (s *AuditStore) Cleanup(ctx context.Context, olderThan time.Duration) (int6
 	return removed, nil
 }
 
-// DeleteAuditBySubject removes audit entries attributable to subjectID — those whose
-// Actor or AggregateID equals subjectID — for GDPR erasure of the audit trail. Returns
-// the number removed. Implements adapters.SubjectAuditPurger.
+// DeleteAuditBySubject matches both Actor and AggregateID for legacy callers.
+// Use DeleteAuditByActor when the subject does not also own the aggregate.
 func (s *AuditStore) DeleteAuditBySubject(ctx context.Context, subjectID string) (int64, error) {
 	if subjectID == "" {
 		return 0, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	kept := make([]*adapters.AuditEntry, 0, len(s.entries))
-	var removed int64
-	for _, entry := range s.entries {
-		if entry.Actor == subjectID || entry.AggregateID == subjectID {
-			removed++
-			continue
-		}
-		kept = append(kept, entry)
-	}
-	s.entries = kept
-	return removed, nil
+	return s.deleteAuditEntries(ctx, func(entry *adapters.AuditEntry) bool {
+		return entry.Actor == subjectID || entry.AggregateID == subjectID
+	})
 }
 
 // Len returns the number of entries in the store.

@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -108,7 +107,8 @@ func (s *AuditStore) Close() error {
 	return nil
 }
 
-// Append writes a single audit entry.
+// Append writes a single audit entry. Text that PostgreSQL cannot represent
+// round-trips through the metadata column without changing the caller's entry.
 func (s *AuditStore) Append(ctx context.Context, entry *adapters.AuditEntry) error {
 	if entry == nil {
 		return adapters.ErrNilAuditEntry
@@ -139,31 +139,26 @@ func (s *AuditStore) Append(ctx context.Context, entry *adapters.AuditEntry) err
 		tsVal = time.Now()
 	}
 
-	var metadataVal interface{}
-	if len(entry.Metadata) > 0 {
-		raw, err := json.Marshal(entry.Metadata)
-		if err != nil {
-			return fmt.Errorf("mink/postgres/audit: failed to marshal metadata: %w", err)
-		}
-		if json.Valid(raw) {
-			metadataVal = raw
-		}
+	row := *entry
+	metadataVal, err := encodeAuditMetadata(&row)
+	if err != nil {
+		return fmt.Errorf("mink/postgres/audit: failed to marshal metadata: %w", err)
 	}
 
-	_, err := s.db.ExecContext(ctx, query,
+	_, err = s.db.ExecContext(ctx, query,
 		idVal,
 		tsVal,
-		entry.CommandType,
-		nullableString(entry.CommandID),
-		nullableString(entry.AggregateID),
-		nullableInt64(entry.Version),
-		nullableString(entry.Actor),
-		nullableString(entry.TenantID),
-		nullableString(entry.CorrelationID),
-		nullableString(entry.CausationID),
-		entry.Success,
-		nullableString(entry.Error),
-		entry.DurationMs,
+		row.CommandType,
+		nullableString(row.CommandID),
+		nullableString(row.AggregateID),
+		nullableInt64(row.Version),
+		nullableString(row.Actor),
+		nullableString(row.TenantID),
+		nullableString(row.CorrelationID),
+		nullableString(row.CausationID),
+		row.Success,
+		nullableString(row.Error),
+		row.DurationMs,
 		metadataVal,
 	)
 	if err != nil {
@@ -185,21 +180,17 @@ func buildAuditWhere(q adapters.AuditQuery) (string, []interface{}) {
 		conds = append(conds, fmt.Sprintf(fragment, len(args)))
 	}
 
-	if q.CommandType != "" {
-		add("command_type = $%d", q.CommandType)
+	addText := func(column, value string) {
+		if value != "" {
+			expr, bound := auditFilter(column, value)
+			add(expr+" = $%d", bound)
+		}
 	}
-	if q.Actor != "" {
-		add("actor = $%d", q.Actor)
-	}
-	if q.TenantID != "" {
-		add("tenant_id = $%d", q.TenantID)
-	}
-	if q.AggregateID != "" {
-		add("aggregate_id = $%d", q.AggregateID)
-	}
-	if q.CorrelationID != "" {
-		add("correlation_id = $%d", q.CorrelationID)
-	}
+	addText("command_type", q.CommandType)
+	addText("actor", q.Actor)
+	addText("tenant_id", q.TenantID)
+	addText("aggregate_id", q.AggregateID)
+	addText("correlation_id", q.CorrelationID)
 	if !q.From.IsZero() {
 		add("timestamp >= $%d", q.From)
 	}
@@ -313,10 +304,8 @@ func scanAuditEntry(rows *sql.Rows) (*adapters.AuditEntry, error) {
 	entry.CausationID = causationID.String
 	entry.Error = errorMsg.String
 
-	if len(metadata) > 0 {
-		if err := json.Unmarshal(metadata, &entry.Metadata); err != nil {
-			return nil, fmt.Errorf("mink/postgres/audit: failed to unmarshal metadata for entry %s: %w", entry.ID, err)
-		}
+	if err := decodeAuditMetadata(&entry, metadata); err != nil {
+		return nil, fmt.Errorf("mink/postgres/audit: failed to unmarshal metadata for entry %s: %w", entry.ID, err)
 	}
 
 	return &entry, nil
@@ -358,27 +347,10 @@ func (s *AuditStore) Cleanup(ctx context.Context, olderThan time.Duration) (int6
 	return count, nil
 }
 
-// DeleteAuditBySubject removes audit entries attributable to subjectID — those whose
-// actor or aggregate_id equals subjectID — for GDPR erasure of the audit trail. Returns
-// the number removed. Implements adapters.SubjectAuditPurger.
+// DeleteAuditBySubject matches both Actor and AggregateID for legacy callers.
+// Use DeleteAuditByActor when the subject does not also own the aggregate.
 func (s *AuditStore) DeleteAuditBySubject(ctx context.Context, subjectID string) (int64, error) {
-	if subjectID == "" {
-		return 0, nil
-	}
-	tableQ := s.fullTableName()
-	query := `DELETE FROM ` + tableQ + ` WHERE actor = $1 OR aggregate_id = $1`
-
-	result, err := s.db.ExecContext(ctx, query, subjectID)
-	if err != nil {
-		return 0, fmt.Errorf("mink/postgres/audit: failed to delete entries by subject: %w", err)
-	}
-
-	count, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("mink/postgres/audit: failed to get affected rows: %w", err)
-	}
-
-	return count, nil
+	return s.deleteAuditEntries(ctx, subjectID, []string{subjectID})
 }
 
 // Clear removes all entries from the store.

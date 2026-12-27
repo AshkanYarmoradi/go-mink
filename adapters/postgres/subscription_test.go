@@ -1,7 +1,11 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +13,17 @@ import (
 	"github.com/stretchr/testify/require"
 	"go-mink.dev/adapters"
 )
+
+func TestSubscriptionLogSingleLine(t *testing.T) {
+	var out bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&out)
+	cfg := subscriptionConfig{}
+	cfg.handleError(errors.New("failed\nagain"), "category\r\nnext\x1b")
+	assert.Equal(t, 1, strings.Count(out.String(), "\n"))
+	assert.Contains(t, out.String(), `category\r\nnext\x1b`)
+	assert.Contains(t, out.String(), `failed\nagain`)
+}
 
 // setupSubscriptionAdapter creates an initialized adapter with the given schema for subscription tests.
 // It returns the adapter, a context, and the connection string (for creating additional adapters in subtests).

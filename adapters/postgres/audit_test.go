@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"os"
 	"regexp"
 	"strings"
@@ -68,6 +70,96 @@ func auditIDs(entries []*adapters.AuditEntry) []string {
 		out[i] = e.ID
 	}
 	return out
+}
+
+func TestAuditMetadataEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		row      adapters.AuditEntry
+		envelope bool
+	}{
+		{"plain", adapters.AuditEntry{Metadata: map[string]string{"fields": "unchanged"}}, false},
+		{"unicode boundary", adapters.AuditEntry{Actor: strings.Repeat("日", 255)}, false},
+		{"over column width", adapters.AuditEntry{Actor: strings.Repeat("日", 256)}, true},
+		{"NUL", adapters.AuditEntry{CommandID: "cmd\x00id"}, true},
+		{"invalid UTF-8", adapters.AuditEntry{Error: "bad\xff"}, true},
+		{"metadata", adapters.AuditEntry{Metadata: map[string]string{
+			"\xff": "a", "\xfe": "b", "�": "c", "\x00": "d", "plain": "e\x00",
+		}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := tc.row
+			raw, err := encodeAuditMetadata(&row)
+			require.NoError(t, err)
+			if len(raw) != 0 {
+				require.True(t, json.Valid(raw))
+				assert.NotContains(t, string(raw), `\u0000`)
+				assert.Equal(t, tc.envelope, raw[0] == '[')
+			}
+			for column, field := range auditTextFields(&row) {
+				assert.True(t, auditColumnSupported(column, *field))
+			}
+			row.Metadata = nil
+			require.NoError(t, decodeAuditMetadata(&row, raw))
+			assert.Equal(t, tc.row, row)
+		})
+	}
+}
+
+func TestAuditStore_UnsupportedTextRoundTrip(t *testing.T) {
+	store := setupAuditTestStore(t)
+	ctx := context.Background()
+	entry := adapters.AuditEntry{
+		CommandType: "Create\x00Order", CommandID: strings.Repeat("c", 254) + "\x00",
+		AggregateID: "stream\xff", Actor: "a\x00b", TenantID: "tenant\xff",
+		CorrelationID: "corr\x00", CausationID: "cause\xff", Error: "err\x00or\xff",
+		Metadata: map[string]string{"\xfe": "x", "\xff": "y", "nul\x00": "z\x00", "key": "bad\xff"},
+	}
+	original := entry
+	require.NoError(t, store.Append(ctx, &entry))
+	assert.Equal(t, original, entry)
+	// A literal that looks like the encoded value is a different identity.
+	literal := adapters.AuditEntry{
+		CommandType: "Plain", Actor: base64.StdEncoding.EncodeToString([]byte(entry.Actor)),
+		AggregateID: base64.StdEncoding.EncodeToString([]byte(entry.AggregateID)),
+		Metadata:    map[string]string{"0": `{"fields":{"actor":"YQBi"}}`},
+	}
+	require.NoError(t, store.Append(ctx, &literal))
+	q := adapters.AuditQuery{
+		CommandType: entry.CommandType, Actor: entry.Actor, TenantID: entry.TenantID,
+		AggregateID: entry.AggregateID, CorrelationID: entry.CorrelationID,
+	}
+	rows, err := store.Find(ctx, q)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	original.Timestamp = rows[0].Timestamp
+	original.ID = rows[0].ID
+	assert.Equal(t, original, *rows[0])
+	count, err := store.Count(ctx, adapters.AuditQuery{Actor: entry.Actor})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), count)
+	n, err := store.DeleteAuditByActor(ctx, entry.Actor)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n)
+
+	require.NoError(t, store.Append(ctx, &entry))
+	require.NoError(t, store.Append(ctx, &adapters.AuditEntry{CommandType: "Plain", AggregateID: "ordinary"}))
+	ids := []string{"ordinary", entry.AggregateID}
+	n, err = store.CountAuditBySubject(ctx, entry.Actor, ids)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), n)
+	n, err = store.DeleteAuditByAggregateIDs(ctx, ids)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), n)
+	require.NoError(t, store.Append(ctx, &entry))
+	n, err = store.DeleteAuditBySubject(ctx, entry.AggregateID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n)
+	rows, err = store.Find(ctx, adapters.AuditQuery{})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, literal.Actor, rows[0].Actor)
+	assert.Equal(t, literal.AggregateID, rows[0].AggregateID)
 }
 
 func TestAuditStore_DeleteAuditBySubject(t *testing.T) {
