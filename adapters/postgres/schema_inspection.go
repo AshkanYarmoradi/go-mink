@@ -2,11 +2,6 @@ package postgres
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"reflect"
-
-	mink "go-mink.dev"
 	"go-mink.dev/adapters"
 )
 
@@ -36,26 +31,7 @@ func (q migrationQueries) InspectSchema(ctx context.Context, schema string, tabl
 // result omits missing tables. Provide literal schema and table names without
 // SQL quoting. The caller retains transaction ownership.
 func InspectSchema(ctx context.Context, q adapters.MigrationQuerier, schema string, tables ...string) (map[string]adapters.TableInfo, error) {
-	if q == nil || (reflect.ValueOf(q).Kind() == reflect.Pointer && reflect.ValueOf(q).IsNil()) {
-		return nil, fmt.Errorf("%w: schema inspection requires a query executor", mink.ErrInvalidQuery)
-	}
-	if len(tables) == 0 || !catalogName(schema) {
-		return nil, fmt.Errorf("%w: schema inspection requires a schema and at least one table", mink.ErrInvalidQuery)
-	}
-	for _, table := range tables {
-		if !catalogName(table) {
-			return nil, fmt.Errorf("%w: invalid catalog table name %q", mink.ErrInvalidQuery, table)
-		}
-	}
-	var raw []byte
-	if err := q.QueryRowContext(ctx, inspectSchemaSQL, schema, textArrayLiteral(tables)).Scan(&raw); err != nil {
-		return nil, fmt.Errorf("mink/postgres: inspect schema %q: %w", schema, err)
-	}
-	var result map[string]adapters.TableInfo
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return nil, fmt.Errorf("mink/postgres: decode schema %q: %w", schema, err)
-	}
-	return result, nil
+	return inspectRelations[adapters.TableInfo](ctx, q, inspectSchemaSQL, schema, tables)
 }
 
 // Aggregate once per table so the existing single-row verifier can inspect

@@ -56,6 +56,7 @@ type ReadModelOption func(*readModelConfig)
 
 type readModelConfig struct {
 	schema      string
+	spelling    bool
 	tableName   string
 	idField     string
 	autoMigrate bool
@@ -65,6 +66,18 @@ type readModelConfig struct {
 func WithReadModelSchema(schema string) ReadModelOption {
 	return func(c *readModelConfig) {
 		c.schema = schema
+		c.spelling = false
+	}
+}
+
+// WithSchemaSpelling resolves one PostgreSQL identifier spelling. Unquoted
+// ASCII letters fold to lowercase. Double quotes preserve the physical name.
+// An empty spelling leaves the table unqualified on each operation, using
+// the connection's search_path. That mode requires WithAutoMigrate(false).
+func WithSchemaSpelling(schema string) ReadModelOption {
+	return func(c *readModelConfig) {
+		c.schema = schema
+		c.spelling = true
 	}
 }
 
@@ -241,7 +254,14 @@ func NewPostgresRepositoryContext[T any](ctx context.Context, db *sql.DB, opts .
 	}
 
 	// Validate identifiers
-	if err := validateSchemaName(config.schema); err != nil {
+	if config.spelling {
+		if config.schema != "" {
+			config.schema = physicalIdentifier(config.schema)
+			if !catalogName(config.schema) {
+				return nil, fmt.Errorf("%w: invalid schema spelling", ErrInvalidSchemaName)
+			}
+		}
+	} else if err := validateSchemaName(config.schema); err != nil {
 		return nil, err
 	}
 	if err := validateIdentifier(config.tableName, "table"); err != nil {
@@ -419,6 +439,9 @@ func parseFieldTag(field reflect.StructField) (ColumnType, bool) {
 // A required column on a populated table needs a declared default or an
 // explicit backfill. Existing columns and constraints are not rewritten.
 func (r *PostgresRepository[T]) Migrate(ctx context.Context) error {
+	if r.config.schema == "" {
+		return fmt.Errorf("%w: migration requires an explicit schema", ErrInvalidSchemaName)
+	}
 	// Use the very same definitions for fresh tables and added columns.
 	columns := make([]string, len(r.tableSchema.Columns), len(r.tableSchema.Columns)+1)
 	var keys []string
@@ -611,8 +634,11 @@ func (r *PostgresRepository[T]) GetAll(ctx context.Context) ([]*T, error) {
 	return r.Find(ctx, mink.Query{})
 }
 
-// TableName returns the fully qualified table name.
+// TableName returns a display name qualified by the schema when configured.
 func (r *PostgresRepository[T]) TableName() string {
+	if r.config.schema == "" {
+		return r.config.tableName
+	}
 	return fmt.Sprintf("%s.%s", r.config.schema, r.config.tableName)
 }
 

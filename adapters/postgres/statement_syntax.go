@@ -108,14 +108,18 @@ func afterQuoted(s string) (string, bool) {
 // fold to lower case. Double-quoted names retain their exact spelling.
 // Use Ident instead when you already have the physical name.
 func SpelledIdent(name string) SQLPart {
+	return Ident(physicalIdentifier(name))
+}
+
+func physicalIdentifier(name string) string {
 	if !utf8.ValidString(name) {
-		return invalidPart()
+		return ""
 	}
 	if strings.HasPrefix(name, `"`) {
 		if tail, ok := afterQuoted(name); !ok || tail != "" {
-			return invalidPart()
+			return ""
 		}
-		return Ident(strings.ReplaceAll(name[1:len(name)-1], `""`, `"`))
+		return strings.ReplaceAll(name[1:len(name)-1], `""`, `"`)
 	}
 	var b strings.Builder
 	for i, r := range name {
@@ -125,9 +129,9 @@ func SpelledIdent(name string) SQLPart {
 		case r >= 'a' && r <= 'z' || r == '_' || r >= 128:
 		case i > 0 && (r == '$' || r >= '0' && r <= '9'):
 		default:
-			return invalidPart()
+			return ""
 		}
 		b.WriteRune(r)
 	}
-	return Ident(b.String())
+	return b.String()
 }
