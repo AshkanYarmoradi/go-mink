@@ -16,7 +16,8 @@ type clockValue struct {
 }
 
 // TransactionTime returns a timestamptz expression fixed at transaction start.
-// It can be used in Where and in ClaimRows and UpdateKey assignments.
+// It can be used in Where, InsertPlan rows and ClaimRows, UpdateKey and
+// UpdateJoined assignments.
 func TransactionTime() clockValue { return clockValue{} }
 
 // WallTime reads the PostgreSQL wall clock at evaluation time. Separate
@@ -34,6 +35,14 @@ func (c clockValue) Add(d time.Duration) clockValue {
 }
 
 func (c clockValue) sql(field reflect.StructField, bind func(any) string) (string, error) {
+	expr := "pg_catalog.transaction_timestamp()"
+	if c.wall {
+		expr = "pg_catalog.clock_timestamp()"
+	}
+	return c.offsetSQL(expr, field, bind)
+}
+
+func (c clockValue) offsetSQL(expr string, field reflect.StructField, bind func(any) string) (string, error) {
 	if scalarType(field.Type) != reflect.TypeFor[time.Time]() || comparisonFamily(field) != "TIMESTAMPTZ" {
 		return "", fmt.Errorf("%w: server clock needs a timestamptz field", mink.ErrInvalidQuery)
 	}
@@ -42,10 +51,6 @@ func (c clockValue) sql(field reflect.StructField, bind func(any) string) (strin
 	us := c.offset.Microseconds()
 	if c.invalid || us < -(1<<53) || us > 1<<53 {
 		return "", fmt.Errorf("%w: clock offset requires exact whole microseconds", mink.ErrInvalidQuery)
-	}
-	expr := "pg_catalog.transaction_timestamp()"
-	if c.wall {
-		expr = "pg_catalog.clock_timestamp()"
 	}
 	if us != 0 {
 		expr = "(" + expr + " + " + bind(us) + "::bigint * INTERVAL '1 microsecond')"

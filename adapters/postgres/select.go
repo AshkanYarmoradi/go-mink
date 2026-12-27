@@ -535,24 +535,21 @@ func (p projection) scan(rows *sql.Rows, dst any) error {
 }
 
 func selectRows[R any](ctx context.Context, exec dbExecutor, p projection, query string, args []any) ([]R, error) {
-	if err := requireExecutor(exec); err != nil {
-		return nil, err
-	}
-	rows, err := exec.QueryContext(ctx, query, args...)
+	rows, err := queryProjection[R](ctx, exec, p, query, args)
 	if err != nil {
-		return nil, fmt.Errorf("mink/postgres: query: %w", err)
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	var result []R
 	for rows.Next() {
-		var row R
-		if err := p.scan(rows, &row); err != nil {
-			return nil, fmt.Errorf("mink/postgres: scan result: %w", err)
+		row, err := rows.Scan()
+		if err != nil {
+			return nil, err
 		}
 		result = append(result, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("mink/postgres: read results: %w", err)
+		return nil, err
 	}
 	return result, nil
 }
