@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
+	"go-mink.dev/adapters/memory"
 	"go-mink.dev/adapters/postgres"
 	"go-mink.dev/cli/config"
 	"go-mink.dev/cli/styles"
@@ -125,7 +126,7 @@ Requires a configured non-memory driver and a reachable database (DATABASE_URL).
 			}
 			defer env.Close()
 
-			result, err := env.Adapter.CheckSchema(ctx, env.Config.EventStore.TableName)
+			result, err := env.diagnostics.CheckSchema(ctx, env.Config.EventStore.TableName)
 			if err != nil {
 				return fmt.Errorf("failed to validate schema: %w", err)
 			}
@@ -141,36 +142,24 @@ Requires a configured non-memory driver and a reachable database (DATABASE_URL).
 	}
 }
 
-// generateSchemaFromAdapter uses the adapter's schema generation capability.
+// generateSchemaFromAdapter is an offline operation. Never infer the SQL
+// dialect from a connection failure or use a fallback for an unknown driver.
 func generateSchemaFromAdapter(ctx context.Context, cfg *config.Config) (string, error) {
-	// Create a temporary adapter just to get the schema
-	factory, err := NewAdapterFactory(cfg)
-	if err != nil {
-		// For schema generation without database, use fallback
-		return generateFallbackSchema(cfg), nil
+	if err := ensureContext(ctx).Err(); err != nil {
+		return "", err
 	}
-
-	adapter, err := factory.CreateAdapter(ctx)
-	if err != nil {
-		// If we can't create adapter, use fallback schema
+	switch cfg.Database.Driver {
+	case "postgres", "postgresql":
 		return generateFallbackSchema(cfg), nil
+	case "memory":
+		adapter := memory.NewAdapter()
+		defer func() { _ = adapter.Close() }()
+		return adapter.GenerateSchema(cfg.Project.Name, cfg.EventStore.TableName, cfg.EventStore.SnapshotTableName, cfg.EventStore.OutboxTableName), nil
+	default:
+		return "", fmt.Errorf("schema generation unsupported for driver %q", cfg.Database.Driver)
 	}
-	defer func() {
-		if closer, ok := adapter.(interface{ Close() error }); ok {
-			_ = closer.Close()
-		}
-	}()
-
-	return adapter.GenerateSchema(
-		cfg.Project.Name,
-		cfg.EventStore.TableName,
-		cfg.EventStore.SnapshotTableName,
-		cfg.EventStore.OutboxTableName,
-	), nil
 }
 
-// generateFallbackSchema generates a basic PostgreSQL schema when adapter is not available.
-// This is used when DATABASE_URL is not set but user still wants to see the schema.
 func generateFallbackSchema(cfg *config.Config) string {
 	return postgres.GenerateSchema(
 		cfg.Project.Name,

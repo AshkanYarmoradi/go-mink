@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 	mink "go-mink.dev"
+	"go-mink.dev/adapters"
 	"go-mink.dev/cli/styles"
 	"go-mink.dev/cli/ui"
 )
@@ -51,7 +52,7 @@ mink.NewDataEraser(...).Erase and mink.NewRetentionManager(...).Apply.`,
 // subcommands can drive the real subject-resolution and retention APIs. No
 // encryption provider is configured — the CLI never revokes keys.
 func gdprStore(ctx context.Context) (*mink.EventStore, func(), error) {
-	adapter, cleanup, err := getAdapter(ctx)
+	adapter, cleanup, err := getCapability[adapters.EventStoreAdapter](ctx)
 	if err != nil {
 		return nil, nil, err
 	}
