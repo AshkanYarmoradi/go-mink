@@ -134,27 +134,18 @@ func runPollingLoop[P any](
 	}
 }
 
-// safePositionClause delays rows whose current transaction ID is too recent
-// relative to the snapshot. Position allocation precedes commit, so visible
-// rows alone do not prove that earlier writers have finished. This filter is
-// per row. It does not establish a complete prefix when transaction IDs and
-// positions are allocated out of order or a rewrite changes an older row's
-// xmin. Coordinate rewrites with consumers before advancing checkpoints.
-const safePositionClause = ` AND age(xmin) > age(pg_snapshot_xmin(pg_current_snapshot())::text::xid)`
-
-// positionScanQuery shares the transaction-age filter across position reads.
-// extraWhere adds predicates and limitParam names the bind parameter for LIMIT.
+// positionScanQuery limits the page after applying the indexed feed filters.
 func positionScanQuery(schemaQ, extraWhere, limitParam string) string {
 	return `
 		SELECT event_id, stream_id, version, event_type, data, metadata, global_position, timestamp
 		FROM ` + schemaQ + `.events
-		WHERE global_position > $1` + safePositionClause + extraWhere + `
+		WHERE global_position > $1` + extraWhere + `
 		ORDER BY global_position ASC
 		LIMIT ` + limitParam
 }
 
 // LoadFromPosition loads events after fromPosition in ascending order.
-// See safePositionClause for the limitations of the transaction-age filter.
+// A position gap may delay the suffix until outstanding writers finish.
 func (a *PostgresAdapter) LoadFromPosition(ctx context.Context, fromPosition uint64, limit int) ([]adapters.StoredEvent, error) {
 	if a.closed.Load() {
 		return nil, ErrAdapterClosed
@@ -162,15 +153,7 @@ func (a *PostgresAdapter) LoadFromPosition(ctx context.Context, fromPosition uin
 
 	limit = adapters.DefaultLimit(limit, 1000)
 
-	query := positionScanQuery(a.schemaQ, "", "$2")
-
-	rows, err := a.db.QueryContext(ctx, query, fromPosition, limit)
-	if err != nil {
-		return nil, fmt.Errorf("mink/postgres: failed to load events: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	return a.scanEvents(rows)
+	return a.readFeed(ctx, fromPosition, limit, "", nil)
 }
 
 // LoadFromPositionFiltered applies type, stream and category predicates before
@@ -184,21 +167,8 @@ func (a *PostgresAdapter) LoadFromPositionFiltered(ctx context.Context, fromPosi
 	limit = adapters.DefaultLimit(limit, 1000)
 
 	// Placeholders: $1 is fromPosition; filter predicates start at $2; limit is last.
-	extraWhere, filterArgs, nextIdx := buildFeedFilterWhere(filter, 2)
-	query := positionScanQuery(a.schemaQ, extraWhere, "$"+strconv.Itoa(nextIdx))
-
-	args := make([]any, 0, len(filterArgs)+2)
-	args = append(args, fromPosition)
-	args = append(args, filterArgs...)
-	args = append(args, limit)
-
-	rows, err := a.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("mink/postgres: failed to load filtered events: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	return a.scanEvents(rows)
+	extraWhere, filterArgs, _ := buildFeedFilterWhere(filter, 2)
+	return a.readFeed(ctx, fromPosition, limit, extraWhere, filterArgs)
 }
 
 // buildFeedFilterWhere renders the AND-composed WHERE fragment for a FeedFilter with
@@ -333,17 +303,7 @@ func (a *PostgresAdapter) SubscribeCategory(ctx context.Context, category string
 
 // loadCategoryEvents loads events for a specific category from a position.
 func (a *PostgresAdapter) loadCategoryEvents(ctx context.Context, category string, fromPosition uint64, limit int) ([]adapters.StoredEvent, error) {
-	query := positionScanQuery(a.schemaQ, " AND stream_id LIKE $2", "$3")
-
-	// Escape LIKE metacharacters in the category so a name containing % or _ matches
-	// only its own streams (the trailing -% stays the intended wildcard).
-	rows, err := a.db.QueryContext(ctx, query, fromPosition, escapeLikePattern(category)+"-%", limit)
-	if err != nil {
-		return nil, fmt.Errorf("mink/postgres: failed to load category events: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	return a.scanEvents(rows)
+	return a.readFeed(ctx, fromPosition, limit, " AND stream_id LIKE $2", []any{escapeLikePattern(category) + "-%"})
 }
 
 // scanEvents scans rows into StoredEvent slice.
