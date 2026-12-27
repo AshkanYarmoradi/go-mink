@@ -111,6 +111,25 @@ Please follow these steps to have your contribution considered by the maintainer
 2.  Follow the [styleguides](#styleguides).
 3.  After you submit your pull request, verify that all status checks are passing.
 
+### CodeRabbit reviews
+
+CodeRabbit reviews new pull requests on every branch, including drafts. Read
+the walkthrough and inline comments alongside the compiler, test, and lint
+results. The [review configuration](.coderabbit.yaml) covers correctness,
+project conventions, API compatibility, and regression tests.
+
+After pushing updates, comment `@coderabbitai full review` when the PR is ready.
+Automatic incremental reviews are off to reserve free capacity for full reviews.
+If CodeRabbit reports a quota limit, wait for the time in its comment and then
+request the full review. The shorter `@coderabbitai review` can be incremental.
+
+For `develop` and `main`, the [CodeRabbit full review check](.github/workflows/coderabbit.yml)
+requires a successful app check and a review from the bot covering the PR range
+through the latest commit. Missing, skipped, neutral, and incremental-only results
+block merging. If the check timed out, re-run the failed job after the review
+finishes. If the bot omits or changes its commit range format, the check blocks
+until a maintainer verifies the review and updates the workflow.
+
 ## Styleguides
 
 ### Git Commit Messages
