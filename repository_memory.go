@@ -2,11 +2,15 @@ package mink
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"sync"
 )
 
 // InMemoryRepository provides an in-memory implementation of ReadModelRepository.
-// Useful for testing and prototyping.
+// Use plain data structs that can be copied by value. Reads and writes also
+// copy exported top-level pointers, maps and slices one level deep. Deeper
+// references and private fields must be treated as immutable.
 type InMemoryRepository[T any] struct {
 	data  map[string]*T
 	mu    sync.RWMutex
@@ -14,7 +18,7 @@ type InMemoryRepository[T any] struct {
 }
 
 // NewInMemoryRepository creates a new in-memory repository.
-// The getID function extracts the ID from a read model.
+// The getID function must return a stable ID without modifying the model.
 func NewInMemoryRepository[T any](getID func(*T) string) *InMemoryRepository[T] {
 	return &InMemoryRepository[T]{
 		data:  make(map[string]*T),
@@ -37,8 +41,7 @@ func NewInMemoryRepositoryFor[T any]() *InMemoryRepository[T] {
 }
 
 // Get retrieves a read model by ID.
-// The returned pointer is a shallow copy of the stored model, so mutating it
-// does not affect repository state (use Update for that).
+// The returned snapshot follows the InMemoryRepository ownership rules.
 func (r *InMemoryRepository[T]) Get(ctx context.Context, id string) (*T, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -50,7 +53,6 @@ func (r *InMemoryRepository[T]) Get(ctx context.Context, id string) (*T, error) 
 }
 
 // GetMany retrieves multiple read models by their IDs.
-// Returned pointers are shallow copies of the stored models.
 func (r *InMemoryRepository[T]) GetMany(ctx context.Context, ids []string) ([]*T, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -66,8 +68,7 @@ func (r *InMemoryRepository[T]) GetMany(ctx context.Context, ids []string) ([]*T
 
 // Find queries read models with the given criteria. Filters (AND-combined),
 // ordering, offset, and limit are all applied. When no OrderBy is supplied the
-// results are ordered by ID for deterministic pagination. Returned pointers are
-// shallow copies of the stored models.
+// results are ordered by ID for deterministic pagination.
 func (r *InMemoryRepository[T]) Find(ctx context.Context, query Query) ([]*T, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -136,11 +137,12 @@ func (r *InMemoryRepository[T]) Insert(ctx context.Context, model *T) error {
 		return ErrAlreadyExists
 	}
 
-	r.data[id] = model
+	r.data[id] = copyModel(model)
 	return nil
 }
 
-// Update modifies an existing read model.
+// Update edits a snapshot under the repository lock. A change to the ID
+// returns ErrInvalidQuery without publishing the edited snapshot.
 func (r *InMemoryRepository[T]) Update(ctx context.Context, id string, updateFn func(*T)) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -150,7 +152,12 @@ func (r *InMemoryRepository[T]) Update(ctx context.Context, id string, updateFn 
 		return ErrNotFound
 	}
 
-	updateFn(model)
+	next := copyModel(model)
+	updateFn(next)
+	if r.getID(next) != id {
+		return fmt.Errorf("%w: an update cannot change the model ID", ErrInvalidQuery)
+	}
+	r.data[id] = copyModel(next)
 	return nil
 }
 
@@ -160,7 +167,7 @@ func (r *InMemoryRepository[T]) Upsert(ctx context.Context, model *T) error {
 	defer r.mu.Unlock()
 
 	id := r.getID(model)
-	r.data[id] = model
+	r.data[id] = copyModel(model)
 	return nil
 }
 
@@ -235,7 +242,6 @@ func (r *InMemoryRepository[T]) Exists(ctx context.Context, id string) (bool, er
 }
 
 // GetAll returns all read models in the repository.
-// Returned pointers are shallow copies of the stored models.
 func (r *InMemoryRepository[T]) GetAll(ctx context.Context) ([]*T, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -247,12 +253,25 @@ func (r *InMemoryRepository[T]) GetAll(ctx context.Context) ([]*T, error) {
 	return results, nil
 }
 
-// copyModel returns a shallow copy of a stored model so callers cannot mutate
-// repository state by holding the returned pointer.
+// copyModel shares the same one-level copy boundary as guarded assignments.
+// Private fields and arbitrary nested object graphs remain caller-managed.
 func copyModel[T any](m *T) *T {
 	if m == nil {
 		return nil
 	}
 	cp := *m
+	v := reflect.ValueOf(&cp).Elem()
+	if v.Kind() == reflect.Struct {
+		for i := range v.NumField() {
+			f := v.Field(i)
+			if !f.CanSet() {
+				continue
+			}
+			switch f.Kind() {
+			case reflect.Pointer, reflect.Map, reflect.Slice:
+				f.Set(cloneReadModelValue(f))
+			}
+		}
+	}
 	return &cp
 }

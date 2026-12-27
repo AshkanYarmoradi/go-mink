@@ -479,11 +479,16 @@ skips missing IDs. Memory preserves the requested order and repeats.
 PostgreSQL uses `IN`, so callers needing that behavior should index the
 results by ID and reconstruct the requested sequence.
 
-The memory repository keeps pointers supplied to `Insert` and `Upsert`.
-Its ordinary reads return shallow copies. Treat inputs and nested
-references as immutable after writing. Do not retain or mutate a model
-outside the `Update` callback or call the same repository from inside
-that callback, which runs under its write lock.
+Use plain, copyable data structs with the memory repository. It takes a
+snapshot on reads and writes, copying exported top-level pointers, maps
+and slices one level deep. You can reuse a `[]byte` input after `Insert`.
+For a `map[string][]byte` the map is separate but the byte slices are
+shared. Keep deeper references, interface contents and private fields
+immutable, or replace them with independently copied values.
+
+`Update` edits a snapshot under the write lock. Do not call the repository
+from the callback. A changed ID returns `mink.ErrInvalidQuery`. Use an ID
+extractor that reads a stable identifier without mutating the model.
 
 ### PostgreSQL Repository
 
