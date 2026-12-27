@@ -136,15 +136,16 @@ func hasMigrationSQL(s string) bool {
 			}
 			s = s[end:]
 		case strings.HasPrefix(s, "/*"):
-			s = skipMigrationComment(s)
+			s, _ = afterBlockComment(s)
 		default:
 			return s != ""
 		}
 	}
 }
 
-// PostgreSQL block comments can nest.
-func skipMigrationComment(s string) string {
+// PostgreSQL block comments can nest. Only a matching outer delimiter
+// completes the comment, even when it consumes the last byte.
+func afterBlockComment(s string) (string, bool) {
 	depth := 1
 	for i := 2; i < len(s)-1; i++ {
 		switch s[i : i+2] {
@@ -154,10 +155,10 @@ func skipMigrationComment(s string) string {
 		case "*/":
 			depth--
 			if depth == 0 {
-				return s[i+2:]
+				return s[i+2:], true
 			}
 			i++
 		}
 	}
-	return ""
+	return "", false
 }

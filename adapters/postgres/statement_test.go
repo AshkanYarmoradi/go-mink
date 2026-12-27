@@ -45,6 +45,58 @@ func TestStatementDefinitions(t *testing.T) {
 	require.ErrorIs(t, err, ErrStatementHandle)
 }
 
+func TestStatementTokenBoundaries(t *testing.T) {
+	for _, template := range []literal{
+		"SELECT /* note */{{}}",
+		"SELECT /* outer /* nested */ */{{}}",
+		"SELECT $$text$$; CREATE TABLE {{}} (id int)",
+		"SELECT $tag_1$'; /* -- $$ $tag_1$, {{}}",
+		"SELECT $é$quoted$é$, {{}}",
+		"SELECT $1, {{}}",
+	} {
+		got, err := Fragment(template, Ident("id")).SQL()
+		require.NoError(t, err, template)
+		require.Equal(t, strings.Replace(string(template), "{{}}", `"id"`, 1), got)
+	}
+	for _, template := range []literal{
+		"SELECT /* /* nested */ {{}} */",
+		"SELECT $$ {{}} $$",
+		"SELECT $body$ $$ {{}} $body$",
+		"SELECT $tag$text$TAG$, {{}}",
+		"SELECT $bad-tag$text$bad-tag$, {{}}",
+		"SELECT name$tag$ /* $tag$ {{}} */",
+		"SELECT ${{}}",
+	} {
+		_, err := Fragment(template, Ident("id")).SQL()
+		require.ErrorIs(t, err, mink.ErrInvalidQuery, template)
+	}
+	require.True(t, singleStatement("SELECT 1 /* closed */"))
+	require.False(t, singleStatement("SELECT 1 /* open"))
+	require.False(t, singleStatement("SELECT 1 /* /* nested */"))
+	require.False(t, singleStatement("SELECT $$text$$"))
+}
+
+func TestStatementTokenBoundariesInTx(t *testing.T) {
+	db := getTestDBWithCleanup(t)
+	ctx := t.Context()
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	var value string
+	err = Native("fixture.unclosed", One, InTx, "SELECT 1 /* open").QueryRow(ctx, tx).Scan(&value)
+	require.ErrorIs(t, err, mink.ErrInvalidQuery)
+
+	column := Ident("value")
+	_, err = Privileged("fixture.tokens", Script, InTx,
+		"CREATE TEMP TABLE token_values AS SELECT $body$note; /*$body$ AS {{}}", column).Exec(ctx, tx)
+	require.NoError(t, err)
+	err = Native("fixture.read", One, InTx, "SELECT /* outer /* nested */ */{{}} FROM token_values", column).
+		QueryRow(ctx, tx).Scan(&value)
+	require.NoError(t, err)
+	require.Equal(t, "note; /*", value)
+}
+
 func TestStatementCallerOwnership(t *testing.T) {
 	db := getTestDBWithCleanup(t)
 	db.SetMaxOpenConns(2)
