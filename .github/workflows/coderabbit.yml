@@ -1,0 +1,89 @@
+name: Verify CodeRabbit review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  # A manual full review after a quota reset can unblock the same commit.
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  checks: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  review:
+    name: CodeRabbit full review
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Never check out or execute PR code. A neutral or skipped app check
+      # satisfies GitHub's native rule, so require positive evidence here.
+      - name: Verify the app result and the reviewed commit range
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          node <<'NODE'
+          const {execFileSync} = require('node:child_process');
+          const {readFileSync} = require('node:fs');
+          const {setTimeout: sleep} = require('node:timers/promises');
+          const {pull_request: pr} = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
+          const head = pr.head.sha;
+          const base = pr.base.sha;
+          const repo = 'repos/' + process.env.GITHUB_REPOSITORY;
+
+          function get(path, ...flags) {
+            return execFileSync('gh', ['api', repo + path, ...flags], {
+              encoding: 'utf8', maxBuffer: 32 * 1024 * 1024
+            }).trim();
+          }
+
+          function latestRun() {
+            const result = JSON.parse(get('/commits/' + head +
+              '/check-runs?app_id=347564&check_name=CodeRabbit&filter=latest'));
+            return result.check_runs
+              .filter(r => r.app?.id === 347564 && r.name === 'CodeRabbit' && r.head_sha === head)
+              .sort((a, b) => b.id - a.id)[0];
+          }
+
+          function hasFullReview() {
+            // CodeRabbit's check alone does not distinguish an incremental
+            // review. Require the bot's own range on this PR and commit.
+            const reviews = JSON.parse(get('/pulls/' + pr.number + '/reviews?per_page=100',
+              '--paginate', '--slurp')).flat();
+            const starts = reviews
+              .filter(r => r.user?.id === 136622811 && r.user.type === 'Bot' &&
+                r.commit_id === head && r.state !== 'DISMISSED')
+              .map(r => r.body?.match(/^Reviewing files that changed from the base of the PR and between ([0-9a-f]{40}) and ([0-9a-f]{40})\.$/m))
+              .filter(m => m && m[2] === head)
+              .map(m => m[1]);
+            if (starts.includes(base)) return true;
+            // The target may have advanced since the PR branched.
+            return starts.length > 0 && starts.includes(get('/compare/' + base + '...' + head,
+              '--jq', '.merge_base_commit.sha'));
+          }
+
+          async function verify() {
+            for (let attempt = 0; attempt < 72; attempt++) {
+              const run = latestRun();
+              if (run?.status === 'completed') {
+                if (run.conclusion !== 'success') throw Error('CodeRabbit result was ' + run.conclusion);
+                if (!hasFullReview()) throw Error('No full review range for this PR and commit');
+                console.log('Verified CodeRabbit full review for ' + head);
+                return;
+              }
+              if (!run && attempt >= 6) throw Error('No CodeRabbit check for ' + head);
+              await sleep(15000);
+            }
+            throw Error('Timed out waiting for CodeRabbit');
+          }
+
+          verify().catch(error => {
+            console.error('::error::' + error.message.split('\n')[0]);
+            console.error('Request @coderabbitai full review when capacity is available. ' +
+              'Re-run this job once the review finishes if needed.');
+            process.exitCode = 1;
+          });
+          NODE

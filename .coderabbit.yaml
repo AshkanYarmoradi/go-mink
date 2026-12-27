@@ -3,6 +3,8 @@ reviews:
   profile: assertive
   high_level_summary_in_walkthrough: true
   review_details: true
+  # The required GitHub workflow verifies the commit range in the review.
+  review_info: true
   # GitHub requires the app's check. Report review errors as failures.
   review_progress: true
   fail_commit_status: true
@@ -14,8 +16,8 @@ reviews:
     drafts: true
     base_branches:
       - ".*"
-    auto_incremental_review: true
-    auto_pause_after_reviewed_commits: 0
+    # Reserve limited review capacity for full reviews after a push.
+    auto_incremental_review: false
   slop_detection:
     include_all_authors: true
   pre_merge_checks:
