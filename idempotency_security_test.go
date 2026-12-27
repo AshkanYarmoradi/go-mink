@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go-mink.dev/adapters/memory"
 )
 
 // emptyKeyIdempotentCommand implements IdempotentCommand but never sets a key:
@@ -31,6 +32,197 @@ func countingHandler(calls *int) MiddlewareFunc {
 		*calls++
 		return NewSuccessResult("agg-"+TenantIDFromContext(ctx), int64(*calls)), nil
 	}
+}
+
+type cancellationTestStore struct {
+	*memory.IdempotencyStore
+	checkContext func(context.Context)
+	failWrite    bool
+}
+
+func (s *cancellationTestStore) FinalizeReservation(ctx context.Context, reservation, result *IdempotencyRecord) (bool, error) {
+	s.checkContext(ctx)
+	if s.failWrite && result != nil {
+		return false, context.DeadlineExceeded
+	}
+	return s.IdempotencyStore.FinalizeReservation(ctx, reservation, result)
+}
+
+func TestIdempotencyMiddleware_FinalizesAfterCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		handlerErr  error
+		storeErrors bool
+		failWrite   bool
+		wantRecord  bool
+	}{
+		{name: "persist success", wantRecord: true},
+		{name: "persist retained error", handlerErr: context.Canceled, storeErrors: true, wantRecord: true},
+		{name: "release after cancellation", handlerErr: context.Canceled},
+		{name: "release after failed write", failWrite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := WithActor(context.Background(), "caller")
+			ctx, cancel := context.WithCancel(parent)
+			defer cancel()
+			var attempts int
+			store := &cancellationTestStore{
+				IdempotencyStore: memory.NewIdempotencyStore(),
+				failWrite:        tc.failWrite,
+				checkContext: func(finalCtx context.Context) {
+					attempts++
+					assert.NoError(t, finalCtx.Err())
+					assert.Equal(t, "caller", ActorFromContext(finalCtx))
+					deadline, ok := finalCtx.Deadline()
+					require.True(t, ok)
+					assert.LessOrEqual(t, time.Until(deadline), reservationFinalizationTimeout)
+				},
+			}
+			defer func() { _ = store.Close() }()
+			cfg := DefaultIdempotencyConfig(store)
+			cfg.StoreErrors = tc.storeErrors
+			run := IdempotencyMiddleware(cfg)(func(handlerCtx context.Context, _ Command) (CommandResult, error) {
+				cancel()
+				require.ErrorIs(t, handlerCtx.Err(), context.Canceled)
+				if tc.handlerErr != nil {
+					return NewErrorResult(tc.handlerErr), tc.handlerErr
+				}
+				return NewSuccessResult("committed", 1), nil
+			})
+			cmd := idempotentTestCommand{IdempotencyID: "req"}
+			_, err := run(ctx, cmd)
+			require.ErrorIs(t, err, tc.handlerErr)
+			if tc.failWrite {
+				assert.Equal(t, 2, attempts)
+			} else {
+				assert.Equal(t, 1, attempts)
+			}
+			got, err := store.Get(parent, cmd.IdempotencyID)
+			require.NoError(t, err)
+			if !tc.wantRecord {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, tc.handlerErr == nil, got.Success)
+			if tc.handlerErr != nil {
+				assert.Equal(t, tc.handlerErr.Error(), got.Error)
+			} else {
+				assert.Equal(t, "committed", got.AggregateID)
+			}
+		})
+	}
+}
+
+func TestIdempotencyMiddleware_LateHandlerCannotFinalizeSuccessor(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		fail        bool
+		storeErrors bool
+	}{
+		{name: "late success"},
+		{name: "late failure", fail: true},
+		{name: "late retained failure", fail: true, storeErrors: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cmd := idempotentTestCommand{IdempotencyID: "retry"}
+			for _, completed := range []bool{false, true} {
+				store := memory.NewIdempotencyStore()
+				t.Cleanup(func() { _ = store.Close() })
+				cfg := DefaultIdempotencyConfig(store)
+				cfg.StoreErrors = tc.storeErrors
+				mw := IdempotencyMiddleware(cfg)
+				first := mw(func(ctx context.Context, c Command) (CommandResult, error) {
+					// Expire this lease in storage while the handler is still
+					// running, then let a retry win before returning.
+					lease, err := store.Get(ctx, cmd.IdempotencyID)
+					require.NoError(t, err)
+					require.NotNil(t, lease)
+					lease.ExpiresAt = time.Now().Add(-time.Hour)
+					require.NoError(t, store.Store(ctx, lease))
+					if completed {
+						retry := mw(func(context.Context, Command) (CommandResult, error) {
+							return NewSuccessResult("winner", 2), nil
+						})
+						got, err := retry(ctx, c)
+						require.NoError(t, err)
+						require.Equal(t, "winner", got.AggregateID)
+					} else {
+						retry := newProcessingRecord(lease.Key, c.CommandType(), time.Hour)
+						require.NotEqual(t, lease.Response, retry.Response)
+						ok, err := store.StoreIfAbsent(ctx, retry)
+						require.NoError(t, err)
+						require.True(t, ok)
+					}
+					if tc.fail {
+						err := errors.New("handler failed")
+						return NewErrorResult(err), err
+					}
+					return NewSuccessResult("stale", 1), nil
+				})
+				_, err := first(ctx, cmd)
+				assert.Equal(t, tc.fail, err != nil)
+				current, err := store.Get(ctx, cmd.IdempotencyID)
+				require.NoError(t, err)
+				require.NotNil(t, current)
+				if completed {
+					assert.Equal(t, "winner", current.AggregateID)
+					assert.Empty(t, current.Response)
+				} else {
+					assert.True(t, isProcessingRecord(current))
+				}
+			}
+		})
+	}
+}
+
+// staleLookupStore returns an expired snapshot on the first read while
+// the backing store already contains a retry's live record.
+type staleLookupStore struct {
+	*memory.IdempotencyStore
+	first bool
+}
+
+func (s *staleLookupStore) Get(ctx context.Context, key string) (*IdempotencyRecord, error) {
+	if !s.first {
+		s.first = true
+		return &IdempotencyRecord{Key: key, ExpiresAt: time.Now().Add(-time.Hour)}, nil
+	}
+	return s.IdempotencyStore.Get(ctx, key)
+}
+
+func TestIdempotencyMiddleware_StaleLookupCannotDeleteSuccessor(t *testing.T) {
+	ctx := context.Background()
+	store := &staleLookupStore{IdempotencyStore: memory.NewIdempotencyStore()}
+	defer func() { _ = store.Close() }()
+	cmd := idempotentTestCommand{IdempotencyID: "retry"}
+	current := NewIdempotencyRecord(cmd.IdempotencyID, cmd.CommandType(), NewSuccessResult("winner", 2), time.Hour)
+	require.NoError(t, store.Store(ctx, current))
+	calls := 0
+	run := IdempotencyMiddleware(DefaultIdempotencyConfig(store))(countingHandler(&calls))
+	got, err := run(ctx, cmd)
+	require.NoError(t, err)
+	assert.Zero(t, calls)
+	assert.Equal(t, "winner", got.AggregateID)
+}
+
+type failedReservationStore struct {
+	*mockIdempotencyStore
+}
+
+func (s *failedReservationStore) StoreIfAbsent(context.Context, *IdempotencyRecord) (bool, error) {
+	return false, errors.New("store unavailable")
+}
+
+func TestIdempotencyMiddleware_FailOpenDoesNotStoreUnreservedResult(t *testing.T) {
+	store := &failedReservationStore{newMockIdempotencyStore()}
+	calls := 0
+	run := IdempotencyMiddleware(DefaultIdempotencyConfig(store))(countingHandler(&calls))
+	_, err := run(context.Background(), idempotentTestCommand{IdempotencyID: "retry"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, calls)
+	assert.Empty(t, store.records)
 }
 
 // --- Empty client key -------------------------------------------------------
@@ -171,6 +363,58 @@ func TestIdempotencyMiddleware_NoTenant_KeyIsUnscoped(t *testing.T) {
 
 	_, ok := store.records["req-1"]
 	assert.True(t, ok, "without a tenant the client key is used verbatim")
+}
+
+func TestIdempotencyMiddleware_UnscopedKeysCannotClaimTenantResults(t *testing.T) {
+	for _, tc := range []struct {
+		name, scope, key string
+	}{
+		{"ordinary", "tenant-a", "req-1"},
+		{"long key", "tenant-a", strings.Repeat("x", 500)},
+		{"truncated scope", strings.Repeat("日", 200), "req-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tenant := WithTenantID(context.Background(), tc.scope)
+			cmd := idempotentTestCommand{IdempotencyID: tc.key}
+			encoded := EffectiveIdempotencyKey(cmd.CommandType(), tc.scope, tc.key)
+			unscoped := idempotentTestCommand{IdempotencyID: encoded}
+			for _, tenantFirst := range []bool{false, true} {
+				calls := 0
+				store := newMockIdempotencyStore()
+				run := IdempotencyMiddleware(DefaultIdempotencyConfig(store))(func(ctx context.Context, _ Command) (CommandResult, error) {
+					calls++
+					return NewSuccessResult(strconv.FormatBool(TenantIDFromContext(ctx) != ""), 1), nil
+				})
+				for _, scoped := range []bool{tenantFirst, !tenantFirst, tenantFirst, !tenantFirst} {
+					ctx, input := context.Background(), unscoped
+					if scoped {
+						ctx, input = tenant, cmd
+					}
+					got, err := run(ctx, input)
+					require.NoError(t, err)
+					assert.Equal(t, strconv.FormatBool(scoped), got.AggregateID)
+				}
+				assert.Equal(t, 2, calls)
+				assert.Len(t, store.records, 2)
+			}
+		})
+	}
+}
+
+func TestEffectiveIdempotencyKey_ReservedForms(t *testing.T) {
+	const cmd = "CreateOrder"
+	escaped := EffectiveIdempotencyKey(cmd, "", "1:a|req")
+	assert.Equal(t, "0:|1:a|req", escaped)
+	assert.NotEqual(t, escaped, EffectiveIdempotencyKey(cmd, "", escaped))
+
+	for _, scope := range []string{"", "a"} {
+		longKey := EffectiveIdempotencyKey(cmd, scope, strings.Repeat("x", 500))
+		input := strings.TrimPrefix(longKey, "1:a|")
+		assert.NotEqual(t, longKey, EffectiveIdempotencyKey(cmd, scope, input))
+	}
+	longKey := strings.Repeat("x", 500)
+	assert.NotEqual(t, EffectiveIdempotencyKey("1:a|"+cmd, "", "1:a|"+longKey),
+		EffectiveIdempotencyKey(cmd, "a", longKey))
 }
 
 func TestIdempotencyMiddleware_CustomScope(t *testing.T) {

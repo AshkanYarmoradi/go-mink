@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"go-mink.dev/adapters"
 )
 
 // ExportFilter determines whether a stored event should be included in a data export.
@@ -28,7 +26,7 @@ type ExportHandler func(ctx context.Context, event ExportedEvent) error
 // There are two enumeration strategies:
 //   - Stream-based: provide explicit stream IDs in ExportRequest.Streams.
 //   - Scan-based: provide an ExportFilter and the exporter scans all events.
-//     Requires the adapter to implement SubscriptionAdapter.
+//     Requires EventInventoryAdapter or SubscriptionAdapter.
 type DataExporter struct {
 	store     *EventStore
 	batchSize int
@@ -107,7 +105,7 @@ type ExportRequest struct {
 
 	// Filter selects which events to include.
 	// When Streams is empty, the exporter scans all events and applies this filter
-	// (requires the adapter to implement SubscriptionAdapter).
+	// (requires EventInventoryAdapter or SubscriptionAdapter).
 	// When Streams is provided, the filter is applied within each stream; when it is
 	// nil, the subject-or-unattributable default described on Streams is applied instead.
 	Filter ExportFilter
@@ -401,28 +399,13 @@ func (e *DataExporter) exportFromStreams(ctx context.Context, req ExportRequest,
 
 // exportFromScan scans all events in global position order and applies the filter.
 func (e *DataExporter) exportFromScan(ctx context.Context, req ExportRequest, handler ExportHandler, revokedCache map[string]bool) error {
-	if _, ok := e.store.Adapter().(adapters.SubscriptionAdapter); !ok {
+	if !e.store.supportsInventory() {
 		return ErrExportScanNotSupported
 	}
 
 	e.logger.Info("starting scan-based export", "subjectID", req.SubjectID, "batchSize", e.batchSize)
 
-	var position uint64
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		batch, err := e.store.LoadEventsFromPosition(ctx, position, e.batchSize)
-		if err != nil {
-			return NewExportError(req.SubjectID,
-				fmt.Errorf("failed to scan events from position %d: %w", position, err))
-		}
-
-		if len(batch) == 0 {
-			break
-		}
-
+	err := e.store.scanInventory(ctx, e.batchSize, func(batch []StoredEvent) error {
 		for _, se := range batch {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -442,9 +425,11 @@ func (e *DataExporter) exportFromScan(ctx context.Context, req ExportRequest, ha
 			}
 		}
 
-		position = batch[len(batch)-1].GlobalPosition
+		return nil
+	}, nil)
+	if err != nil {
+		return NewExportError(req.SubjectID, err)
 	}
-
 	return nil
 }
 

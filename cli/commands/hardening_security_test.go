@@ -24,24 +24,21 @@ func TestExpandConfigEnv_AllowedReferences(t *testing.T) {
 	t.Setenv("MINK_TEST_DSN", "postgres://mink")
 	t.Setenv("DATABASE_URL", "postgres://database")
 	t.Setenv("DB_URL", "postgres://db")
-	t.Setenv("PGPASSWORD", "pgpw")
 	t.Setenv("POSTGRES_URL", "postgres://postgres")
-	require.NoError(t, os.Unsetenv("MINK_UNSET_VARIABLE_FOR_TEST"))
+	t.Setenv("MINK_UNSET_URL", "")
 
 	tests := []struct {
 		name string
 		in   string
 		want string
 	}{
-		{"no reference passes through", "postgres://localhost:5432/db?sslmode=disable", "postgres://localhost:5432/db?sslmode=disable"},
+		{"independently trusted literal", "postgres://database", "postgres://database"},
 		{"brace syntax", "${DATABASE_URL}", "postgres://database"},
 		{"bare syntax", "$DATABASE_URL", "postgres://database"},
 		{"MINK_ prefix", "${MINK_TEST_DSN}", "postgres://mink"},
 		{"DB_ prefix", "${DB_URL}", "postgres://db"},
-		{"PG prefix spliced into a DSN", "postgres://u:${PGPASSWORD}@h/d", "postgres://u:pgpw@h/d"},
 		{"POSTGRES prefix", "$POSTGRES_URL", "postgres://postgres"},
-		{"several allowed references", "${DB_URL}?p=${PGPASSWORD}", "postgres://db?p=pgpw"},
-		{"allowed but unset expands to empty, like os.ExpandEnv", "${MINK_UNSET_VARIABLE_FOR_TEST}", ""},
+		{"unset connection", "${MINK_UNSET_URL}", ""},
 		{"empty value", "", ""},
 	}
 	for _, tt := range tests {
@@ -63,12 +60,11 @@ func TestExpandConfigEnv_DeniedReferences(t *testing.T) {
 		in      string
 		wantVar string
 	}{
-		{"brace syntax", "postgres://${OTHER_SECRET}@h/d", "OTHER_SECRET"},
-		{"bare syntax", "postgres://$OTHER_SECRET@h/d", "OTHER_SECRET"},
+		{"brace syntax", "${OTHER_SECRET}", "OTHER_SECRET"},
+		{"bare syntax", "$OTHER_SECRET", "OTHER_SECRET"},
 		{"well-known secret", "${AWS_SECRET_ACCESS_KEY}", "AWS_SECRET_ACCESS_KEY"},
-		{"HOME", "${HOME}/db", "HOME"},
-		{"positional parameter", "postgres://u:p$1@h/d", "1"},
-		{"first denied name is reported", "${DATABASE_URL}${AWS_SECRET_ACCESS_KEY}${OTHER_SECRET}", "AWS_SECRET_ACCESS_KEY"},
+		{"HOME", "${HOME}", "HOME"},
+		{"individual credential", "${PGPASSWORD}", "PGPASSWORD"},
 		{"prefix must match from the start", "${XDATABASE_URL}", "XDATABASE_URL"},
 	}
 	for _, tt := range tests {
@@ -93,8 +89,8 @@ func TestExpandConfigEnv_OperatorWidening(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "postgres://custom", got)
 	got, err = expandConfigEnv("$OTHER_SECRET")
-	require.NoError(t, err)
-	assert.Equal(t, "s3cr3t", got)
+	require.Error(t, err)
+	assert.Empty(t, got)
 	_, err = expandConfigEnv("${UNRELATED_VAR}")
 	require.Error(t, err, "widening is per prefix, not global")
 	assert.Contains(t, err.Error(), `"UNRELATED_VAR"`)
@@ -113,14 +109,14 @@ func TestConfigEnvAllowed(t *testing.T) {
 		extra []string
 		want  bool
 	}{
-		{"MINK_X", nil, true},
-		{"mink_lowercase", nil, true},
+		{"MINK_X", nil, false},
+		{"mink_lowercase_url", nil, true},
 		{"DATABASE_URL", nil, true},
 		{"database_url", nil, true},
 		{"DB_DSN", nil, true},
-		{"PGHOST", nil, true},
-		{"pguser", nil, true},
-		{"POSTGRES_PASSWORD", nil, true},
+		{"PGHOST", nil, false},
+		{"pguser", nil, false},
+		{"POSTGRES_PASSWORD", nil, false},
 		{"POSTGRESQL_URL", nil, true},
 		{"DATABASE", nil, false},
 		{"DB", nil, false},

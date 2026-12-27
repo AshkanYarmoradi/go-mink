@@ -73,11 +73,8 @@ type VerificationReport struct {
 	ResidualStores []SubjectStoreResidual
 
 	// UncheckedStores names the registered sibling stores whose residual rows could
-	// NOT be counted: the SubjectErasable does not implement SubjectResidualCounter, or
-	// its underlying store lacks the counter extension (ErrResidualCountUnsupported).
-	// They are neither proven clean nor proven dirty; the report says so instead of
-	// certifying from the event log alone. They do not by themselves block Verified —
-	// read them before relying on a verified report.
+	// NOT be fully counted. An absent counter, incomplete ownership mapping or
+	// exclusion of shared rows prevents verification.
 	UncheckedStores []string
 
 	// Notes are PII-free, human-readable explanations of what limited the
@@ -95,15 +92,15 @@ type VerificationReport struct {
 //
 // Verified is true only when the certificate could positively attest the erasure:
 // every event attributed to the subject that was checked is unrecoverable, every
-// registered sibling store that could be counted is clean, the footprint is complete,
+// registered sibling store was counted and is clean, the footprint is complete,
 // every key revoked, the marker (if configured) written, and no read model or sibling
 // store failed. The events checked are the ones the erasure attributed to the subject
 // (persisted tag or tagger-derived) BEFORE revoking — so a derived-only encrypted event,
 // unattributable once shredded, is still attested — plus any attributable event found in
-// the subject's streams afterwards. An erasure that checked ZERO such events but revoked
-// keys or targeted streams (a KeyIDs-only, explicit-Streams or untagged-legacy erasure)
-// is NOT verified — nothing could be attested — and Notes says so; a genuinely empty
-// footprint (no streams, no keys) is verified with a "nothing to erase" note.
+// the subject's streams afterwards. Only complete subject resolution can establish
+// a genuinely empty footprint and qualify for a "nothing to erase" certificate.
+// A verified explicit selection attests only its selected scope. Notes records
+// this limitation, and the subject's full discovery index is retained.
 type ErasureCertificate struct {
 	SubjectID     string    `json:"subjectId"`
 	VerifiedAt    time.Time `json:"verifiedAt"`
@@ -156,9 +153,8 @@ type CertificateSink func(ctx context.Context, cert ErasureCertificate) error
 // A report must attest SOMETHING: when the resolver yields no event attributed to the
 // subject to check (EventsChecked == 0), the report is Vacuous — Verified is false and a
 // note says so — rather than a positive attestation built on zero evidence. Sibling-store
-// residual counts cover the subject id and the subject's exclusive streams only; when the
-// footprint has streams shared with other subjects, a note says those stores' rows on
-// the shared streams were not counted.
+// residual counts exclude shared streams for stores keyed by resource. A zero
+// count over incomplete selectors cannot verify a store.
 func (e *DataEraser) Verify(ctx context.Context, subjectID string) (*VerificationReport, error) {
 	if subjectID == "" {
 		return nil, ErrErasureSubjectRequired
@@ -182,7 +178,7 @@ func (e *DataEraser) Verify(ctx context.Context, subjectID string) (*Verificatio
 		rep.Notes = append(rep.Notes, cleartextNote(n))
 	}
 	rep.Notes = append(rep.Notes, residualNotes(rep)...)
-	if n := len(fp.SharedStreams); n > 0 && (len(counted) > 0 || len(rep.ResidualStores) > 0) {
+	if n := len(fp.SharedStreams); n > 0 && (len(counted) > 0 || len(rep.ResidualStores) > 0 || len(rep.UncheckedStores) > 0) {
 		rep.Notes = append(rep.Notes, sharedStreamsCountNote(n, len(fp.Streams)))
 	}
 	if rep.EventsChecked == 0 {
@@ -201,7 +197,7 @@ const vacuousVerifyNote = "no events attributed to the subject were resolved; no
 // sharedStreamsCountNote explains that sibling-store residual counts exclude the
 // footprint streams shared with other subjects (PII-free: counts only).
 func sharedStreamsCountNote(shared, total int) string {
-	return fmt.Sprintf("%d of %d footprint stream(s) are shared with other subjects; sibling-store residual counts cover only the subject id and the exclusive streams", shared, total)
+	return fmt.Sprintf("%d of %d footprint stream(s) are shared with other subjects; resource selectors exclude shared streams", shared, total)
 }
 
 // clean reports whether the report shows no residual PII (including
@@ -212,6 +208,7 @@ func (r *VerificationReport) clean() bool {
 		len(r.ResidualRecoverable) == 0 &&
 		len(r.ResidualCleartext) == 0 &&
 		len(r.ResidualStores) == 0 &&
+		len(r.UncheckedStores) == 0 &&
 		!r.Partial
 }
 
@@ -237,7 +234,7 @@ func residualNotes(rep *VerificationReport) []string {
 		notes = append(notes, fmt.Sprintf("sibling store %q still holds %d row(s) attributable to the subject", rs.Name, rs.Count))
 	}
 	if len(rep.UncheckedStores) > 0 {
-		notes = append(notes, fmt.Sprintf("%d sibling store(s) could not be counted and are not attested: %v", len(rep.UncheckedStores), rep.UncheckedStores))
+		notes = append(notes, fmt.Sprintf("%d sibling store(s) could not be counted completely and are not attested: %v", len(rep.UncheckedStores), rep.UncheckedStores))
 	}
 	return notes
 }
@@ -310,6 +307,9 @@ func (e *DataEraser) buildCertificate(ctx context.Context, subjectID string, res
 
 	vr := e.attestEvidence(ctx, subjectID, result, d)
 	d.gateVacuous(vr.EventsChecked, result)
+	if !result.resolvedFootprint && vr.EventsChecked > 0 {
+		d.note("verification covers only the explicitly selected scope; the subject's full footprint was not resolved")
+	}
 	d.gateKeyOutcome(result)
 
 	// When a marker stream is configured, the certificate must not claim verified
@@ -407,17 +407,14 @@ func attestableStores(storesVerified []string, outcomes []SubjectErasureOutcome)
 	return kept
 }
 
-// gateVacuous enforces that a certificate attests SOMETHING. When keys were revoked (or
-// failed to revoke) or streams were targeted but not one event attributed to the subject
-// could be checked — a KeyIDs-only, explicit-Streams or untagged-legacy erasure — the
-// certificate is vacuous and must not claim verification. A genuinely empty footprint
-// (nothing resolved, nothing revoked) is honestly "nothing to erase".
+// gateVacuous allows a zero-event attestation only when a complete subject
+// lookup established that there was nothing to erase.
 func (d *certificateDraft) gateVacuous(eventsChecked int, result *ErasureResult) {
 	if eventsChecked > 0 {
 		return
 	}
 	attempted := len(result.KeysRevoked) > 0 || len(result.KeysFailed) > 0 || len(result.Streams) > 0
-	if attempted {
+	if !result.resolvedFootprint || result.Partial || attempted {
 		d.block("no events attributed to the subject could be verified: the erasure was scoped by key ids, explicit streams or unattributable events, so the certificate cannot attest that the subject's events are unrecoverable")
 		return
 	}

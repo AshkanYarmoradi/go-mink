@@ -31,7 +31,7 @@ func NewOutboxStore() *OutboxStore {
 	}
 }
 
-// Schedule stores outbox messages for later processing.
+// Schedule stores new pending messages with zero delivery attempts.
 func (s *OutboxStore) Schedule(ctx context.Context, messages []*adapters.OutboxMessage) error {
 	select {
 	case <-ctx.Done():
@@ -57,6 +57,7 @@ func (s *OutboxStore) Schedule(ctx context.Context, messages []*adapters.OutboxM
 			msg.MaxAttempts = 5
 		}
 		msg.Status = adapters.OutboxPending
+		msg.Attempts = 0
 
 		copied := s.copyMessage(msg)
 		s.messages[copied.ID] = copied

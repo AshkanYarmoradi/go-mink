@@ -42,6 +42,44 @@ func TestOutboxStore_Schedule(t *testing.T) {
 	}
 }
 
+func TestOutboxStore_ScheduleResetsAttempts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		inTx bool
+	}{
+		{"Schedule", false},
+		{"ScheduleInTx", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewOutboxStore()
+			ctx := context.Background()
+			messages := []*adapters.OutboxMessage{
+				{Attempts: -1000, MaxAttempts: 1},
+				{Attempts: 1000, MaxAttempts: 1},
+			}
+			if tc.inTx {
+				require.NoError(t, store.ScheduleInTx(ctx, nil, messages))
+			} else {
+				require.NoError(t, store.Schedule(ctx, messages))
+			}
+
+			claimed, err := store.FetchPending(ctx, 2)
+			require.NoError(t, err)
+			require.Len(t, claimed, 2)
+			for _, msg := range claimed {
+				assert.Equal(t, 1, msg.Attempts)
+				require.NoError(t, store.MarkFailed(ctx, msg.ID, errors.New("delivery failed")))
+			}
+			retried, err := store.RetryFailed(ctx, 5)
+			require.NoError(t, err)
+			assert.Zero(t, retried)
+			moved, err := store.MoveToDeadLetter(ctx, 5)
+			require.NoError(t, err)
+			assert.Equal(t, int64(2), moved)
+		})
+	}
+}
+
 func TestOutboxStore_ScheduleInTx(t *testing.T) {
 	store := NewOutboxStore()
 	ctx := context.Background()

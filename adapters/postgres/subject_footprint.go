@@ -16,6 +16,7 @@ var (
 	_ adapters.SubjectOutboxFootprintPurger      = (*OutboxStore)(nil)
 	_ adapters.SubjectOutboxCounter              = (*OutboxStore)(nil)
 	_ adapters.SubjectAuditFootprintPurger       = (*AuditStore)(nil)
+	_ adapters.SubjectAuditActorPurger           = (*AuditStore)(nil)
 	_ adapters.SubjectAuditCounter               = (*AuditStore)(nil)
 	_ adapters.SubjectIdempotencyFootprintPurger = (*IdempotencyStore)(nil)
 	_ adapters.SubjectIdempotencyCounter         = (*IdempotencyStore)(nil)
@@ -124,21 +125,52 @@ func (s *OutboxStore) CountOutboxByAggregateIDs(ctx context.Context, aggregateID
 // AuditStore
 // ---------------------------------------------------------------------------
 
+// DeleteAuditByActor removes only entries performed by the given subject.
+func (s *AuditStore) DeleteAuditByActor(ctx context.Context, subjectID string) (int64, error) {
+	return s.deleteAuditEntries(ctx, subjectID, nil)
+}
+
 // DeleteAuditByAggregateIDs removes audit entries whose aggregate_id equals any of
 // aggregateIDs (the STREAM ids the audited commands targeted) and returns the count
 // removed. An empty slice returns (0, nil) without touching the database. Implements
 // adapters.SubjectAuditFootprintPurger.
 func (s *AuditStore) DeleteAuditByAggregateIDs(ctx context.Context, aggregateIDs []string) (int64, error) {
-	ids := dedupeIDs(aggregateIDs)
-	if len(ids) == 0 {
+	return s.deleteAuditEntries(ctx, "", aggregateIDs)
+}
+
+func (s *AuditStore) deleteAuditEntries(ctx context.Context, subjectID string, aggregateIDs []string) (int64, error) {
+	where, args := auditSubjectWhere(subjectID, aggregateIDs)
+	if where == "" {
 		return 0, nil
 	}
 	result, err := s.db.ExecContext(ctx,
-		`DELETE FROM `+s.fullTableName()+` WHERE aggregate_id = ANY($1::text[])`, textArrayLiteral(ids))
+		`DELETE FROM `+s.fullTableName()+` WHERE `+where, args...)
 	if err != nil {
-		return 0, fmt.Errorf("mink/postgres/audit: failed to delete entries by aggregate ids: %w", err)
+		return 0, fmt.Errorf("mink/postgres/audit: failed to delete entries by subject: %w", err)
 	}
 	return result.RowsAffected()
+}
+
+// auditSubjectWhere keeps verification and deletion on the same actor and
+// aggregate identities, including a mix of plain and encoded aggregate IDs.
+func auditSubjectWhere(subjectID string, aggregateIDs []string) (string, []any) {
+	var conds []string
+	var args []any
+	if subjectID != "" {
+		column, value := auditFilter("actor", subjectID)
+		args = append(args, value)
+		conds = append(conds, column+" = $1")
+	}
+	groups := make(map[string][]string)
+	for _, id := range dedupeIDs(aggregateIDs) {
+		column, value := auditFilter("aggregate_id", id)
+		groups[column] = append(groups[column], value)
+	}
+	for column, ids := range groups {
+		args = append(args, textArrayLiteral(ids))
+		conds = append(conds, fmt.Sprintf("%s = ANY($%d::text[])", column, len(args)))
+	}
+	return strings.Join(conds, " OR "), args
 }
 
 // CountAuditBySubject returns the number of audit entries whose actor equals
@@ -147,25 +179,14 @@ func (s *AuditStore) DeleteAuditByAggregateIDs(ctx context.Context, aggregateIDs
 // empty slice disables the aggregate_id predicate; when both are empty it returns
 // (0, nil) without touching the database. Implements adapters.SubjectAuditCounter.
 func (s *AuditStore) CountAuditBySubject(ctx context.Context, subjectID string, aggregateIDs []string) (int64, error) {
-	ids := dedupeIDs(aggregateIDs)
-	if subjectID == "" && len(ids) == 0 {
+	where, args := auditSubjectWhere(subjectID, aggregateIDs)
+	if where == "" {
 		return 0, nil
-	}
-
-	var conds []string
-	var args []interface{}
-	if subjectID != "" {
-		args = append(args, subjectID)
-		conds = append(conds, fmt.Sprintf("actor = $%d", len(args)))
-	}
-	if len(ids) > 0 {
-		args = append(args, textArrayLiteral(ids))
-		conds = append(conds, fmt.Sprintf("aggregate_id = ANY($%d::text[])", len(args)))
 	}
 
 	var n int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM `+s.fullTableName()+` WHERE `+strings.Join(conds, " OR "), args...).Scan(&n)
+		`SELECT COUNT(*) FROM `+s.fullTableName()+` WHERE `+where, args...).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("mink/postgres/audit: failed to count entries by subject: %w", err)
 	}

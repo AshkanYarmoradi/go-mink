@@ -108,7 +108,7 @@ that does not implement its purger is reported as `Skipped`, never an error. The
 and PostgreSQL stores implement all of these.
 
 ```go
-// Delete a data subject's rows from a sibling store (matched on the noted column).
+// Legacy capabilities for callers with a shared ownership namespace.
 type SubjectAuditPurger interface {        // audit trail — actor OR aggregate_id == subject
     DeleteAuditBySubject(ctx context.Context, subjectID string) (int64, error)
 }
@@ -122,18 +122,14 @@ type SubjectIdempotencyPurger interface {  // idempotency records — aggregate_
     DeleteIdempotencyBySubject(ctx context.Context, subjectID string) (int64, error)
 }
 
-// Footprint-aware counterparts (preferred when present). The rows the library writes are
-// NOT keyed by the bare subject id — the outbox's AggregateID is the producing STREAM id
-// ("User-u1", never "u1"); the audit/idempotency AggregateID is the raw aggregate id
-// ("u1") — so mink's erasers pass mink.SubjectFootprintIDs(subject, fp): the subject id
-// plus every EXCLUSIVE footprint stream (streams shared with other subjects are skipped —
-// never purged nor counted — and reported as SharedStreamsSkipped), and the aggregate id
-// after the first '-' of each exclusive stream ONLY when the eraser is configured with
-// mink.WithDerivedAggregateIDs (none by default). The saga purger/counter receives the
-// same set as candidate correlation ids; counters receive the identical set during
-// verification. Contract: an empty/all-empty id slice returns (0, nil) without touching
-// the store; ids are de-duplicated and matched exactly; counters return the number of
-// matching rows.
+// Built-in erasers use actor IDs only for actor matches.
+type SubjectAuditActorPurger interface {
+    DeleteAuditByActor(ctx context.Context, subjectID string) (int64, error)
+}
+
+// Resource selectors are exclusive stream IDs. WithDerivedAggregateIDs also
+// enables globally unique raw aggregate IDs for audit, saga and idempotency.
+// De-duplicate and match IDs exactly. Empty or all-empty lists are no-ops.
 type SubjectOutboxFootprintPurger interface {
     DeleteOutboxByAggregateIDs(ctx context.Context, aggregateIDs []string) (int64, error)
 }
@@ -174,9 +170,8 @@ type SagaCorrelationTypeFinder interface {
 Wrap a store as a `mink.SubjectErasable` with `mink.NewAuditSubjectEraser`,
 `NewSagaSubjectEraser`, `NewOutboxSubjectEraser`, `NewIdempotencySubjectEraser`, or
 `NewSnapshotSubjectEraser`, then register it on the eraser via `WithSubjectStore`. The
-built-in erasers use the footprint purger when the store implements it (reporting
-`FootprintAware`), fall back to the id-equality purger otherwise, and expose the counters
-through `mink.SubjectResidualCounter`. See the
+built-in erasers report missing purgers as `Skipped` and expose the counters through
+`mink.SubjectResidualCounter`. An unchecked store prevents verification. See the
 [GDPR guide](/docs/security#sibling-stores--audit-saga-snapshots-outbox-idempotency).
 
 :::note PostgreSQL implementation

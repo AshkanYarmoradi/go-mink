@@ -17,9 +17,11 @@ import (
 // mockKMSRevocationClient extends mockKMSClient with the optional revocation API.
 type mockKMSRevocationClient struct {
 	*mockKMSClient
-	state     types.KeyState
-	scheduled int
-	notFound  bool // simulate a CMK whose deletion has completed (DescribeKey → NotFound)
+	state             types.KeyState
+	scheduled         int
+	notFound          bool
+	deletionConfirmed bool
+	confirmErr        error
 
 	// canonicalID is the KeyMetadata.KeyId DescribeKey reports, mirroring how AWS
 	// resolves an alias/ARN input to the bare key id. Empty echoes the input id.
@@ -33,6 +35,10 @@ type mockKMSRevocationClient struct {
 	describeCall *ctxFacts
 	// describeFunc overrides DescribeKey when set (error injection, blocking, ...).
 	describeFunc func(ctx context.Context, params *kms.DescribeKeyInput) (*kms.DescribeKeyOutput, error)
+}
+
+func (m *mockKMSRevocationClient) ConfirmKeyDeletion(context.Context, string) (bool, error) {
+	return m.deletionConfirmed, m.confirmErr
 }
 
 // ctxFacts is what a test double records about the context a call arrived with —
@@ -105,6 +111,76 @@ func (m *mockKMSRevocationClient) GenerateDataKey(ctx context.Context, params *k
 	return m.mockKMSClient.GenerateDataKey(ctx, params, o...)
 }
 
+func TestProvider_ResolveKeyIdentity(t *testing.T) {
+	keyID, keyARN := "key-1", "arn:aws:kms:eu-west-1:123456789012:key/key-1"
+	rc := newRevocationMock()
+	rc.describeFunc = func(context.Context, *kms.DescribeKeyInput) (*kms.DescribeKeyOutput, error) {
+		return &kms.DescribeKeyOutput{KeyMetadata: &types.KeyMetadata{KeyId: &keyID, Arn: &keyARN}}, nil
+	}
+	p := New(WithKMSClient(rc))
+	for _, ref := range []string{keyID, keyARN} {
+		id, err := p.ResolveKeyIdentity(context.Background(), ref)
+		require.NoError(t, err)
+		assert.Equal(t, keyARN, id)
+	}
+	_, err := p.ResolveKeyIdentity(context.Background(), "arn:aws:kms:eu-west-1:999999999999:key/key-1")
+	require.Error(t, err)
+	_, err = p.ResolveKeyIdentity(context.Background(), "alias/mutable")
+	require.Error(t, err)
+	for _, invalid := range []string{"key-1", "arn:aws:kms:eu-west-1:123456789012:alias/key-1", "arn:aws:kms:eu-west-1:123456789012:key/other"} {
+		keyARN = invalid
+		_, err = p.ResolveKeyIdentity(context.Background(), keyID)
+		require.Error(t, err)
+	}
+	rc.describeFunc = func(context.Context, *kms.DescribeKeyInput) (*kms.DescribeKeyOutput, error) {
+		return &kms.DescribeKeyOutput{}, nil
+	}
+	_, err = p.ResolveKeyIdentity(context.Background(), "key-1")
+	require.Error(t, err)
+	assert.Zero(t, rc.scheduled)
+}
+
+func TestProvider_GuardedRevokePreservesKeyARN(t *testing.T) {
+	keyID, keyARN := "key-1", "arn:aws:kms:eu-west-1:123456789012:key/key-1"
+	rc := newRevocationMock()
+	rc.describeFunc = func(_ context.Context, in *kms.DescribeKeyInput) (*kms.DescribeKeyOutput, error) {
+		if derefString(in.KeyId) != keyARN {
+			return nil, &types.NotFoundException{}
+		}
+		return &kms.DescribeKeyOutput{KeyMetadata: &types.KeyMetadata{
+			KeyId: &keyID, Arn: &keyARN, KeyState: types.KeyStateEnabled,
+		}}, nil
+	}
+	p := New(WithKMSClient(rc))
+	defer func() { _ = p.Close() }()
+	id, err := p.ResolveKeyIdentity(context.Background(), keyARN)
+	require.NoError(t, err)
+	require.Equal(t, keyARN, id)
+	require.NoError(t, p.RevokeKey(id))
+	require.Equal(t, []string{keyARN}, rc.scheduledIDs)
+}
+
+func TestProvider_ResolveKeyIdentityAfterDeletion(t *testing.T) {
+	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, notFound: true, deletionConfirmed: true}
+	p := New(WithKMSClient(rc))
+	defer func() { _ = p.Close() }()
+	for _, ref := range []string{"key-1", "arn:aws:kms:eu-west-1:123456789012:key/key-1"} {
+		id, err := p.ResolveKeyIdentity(context.Background(), ref)
+		require.Empty(t, id)
+		require.ErrorIs(t, err, ErrKeyPermanentlyDeleted)
+		require.ErrorIs(t, err, encryption.ErrKeyPermanentlyDeleted)
+	}
+	_, err := p.ResolveKeyIdentity(context.Background(), "alias/missing")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, encryption.ErrKeyPermanentlyDeleted)
+	rc.describeFunc = func(context.Context, *kms.DescribeKeyInput) (*kms.DescribeKeyOutput, error) {
+		return nil, context.DeadlineExceeded
+	}
+	_, err = p.ResolveKeyIdentity(context.Background(), "key-1")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, rc.scheduled)
+}
+
 func TestProvider_RevokeMakesDecryptFail(t *testing.T) {
 	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}}
 	p := New(WithKMSClient(rc))
@@ -160,7 +236,7 @@ func TestProvider_RevokeKey(t *testing.T) {
 func TestProvider_IsRevoked_DeletedKeyIsRevoked(t *testing.T) {
 	// Once AWS finishes deleting the CMK, DescribeKey returns NotFound. That terminal
 	// crypto-shred state must read as revoked, not surface as an error.
-	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, notFound: true}
+	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, notFound: true, deletionConfirmed: true}
 	p := New(WithKMSClient(rc))
 	defer func() { _ = p.Close() }()
 

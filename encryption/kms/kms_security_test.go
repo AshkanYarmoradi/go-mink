@@ -58,7 +58,7 @@ func newRecoverableMock() *mockKMSRecoverableClient {
 	return &mockKMSRecoverableClient{mockKMSRevocationClient: newRevocationMock()}
 }
 
-// --- StatefulRevocable: PendingDeletion is recoverable, NotFound is permanent ---
+// --- StatefulRevocable: PendingDeletion is recoverable, confirmed deletion is permanent ---
 
 func TestProvider_RevocationState_MapsKMSKeyStates(t *testing.T) {
 	tests := []struct {
@@ -72,12 +72,12 @@ func TestProvider_RevocationState_MapsKMSKeyStates(t *testing.T) {
 		{"disabled is reversible", types.KeyStateDisabled, false, encryption.NotRevoked, false},
 		{"pending import", types.KeyStatePendingImport, false, encryption.NotRevoked, false},
 		{"pending deletion is still recoverable", types.KeyStatePendingDeletion, false, encryption.SoftRevoked, true},
-		{"deleted (NotFound) is permanent", "", true, encryption.Revoked, true},
+		{"confirmed deletion is permanent", "", true, encryption.Revoked, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rc := newRevocationMock()
-			rc.state, rc.notFound = tt.state, tt.notFound
+			rc.state, rc.notFound, rc.deletionConfirmed = tt.state, tt.notFound, tt.notFound
 			p := New(WithKMSClient(rc))
 			defer func() { _ = p.Close() }()
 
@@ -106,7 +106,7 @@ func TestProvider_RevocationState_GetRevocationStatePrefersStateful(t *testing.T
 	require.NoError(t, err)
 	assert.Equal(t, encryption.SoftRevoked, state)
 
-	rc.notFound = true // AWS finished the deletion
+	rc.notFound, rc.deletionConfirmed = true, true // AWS finished the deletion
 	state, err = encryption.GetRevocationState(p, "k")
 	require.NoError(t, err)
 	assert.Equal(t, encryption.Revoked, state)
@@ -165,7 +165,7 @@ func TestProvider_PendingDeletion_DecryptStillMapsToErrKeyRevoked(t *testing.T) 
 	_, err = p.DecryptDataKey(ctx, "k", []byte("enc:x"))
 	assert.ErrorIs(t, err, encryption.ErrKeyRevoked)
 
-	rc.notFound = true // deletion completed
+	rc.notFound, rc.deletionConfirmed = true, true // deletion completed
 	_, err = p.Decrypt(ctx, "k", []byte("enc:x"))
 	assert.ErrorIs(t, err, encryption.ErrKeyRevoked)
 }
@@ -252,7 +252,7 @@ func TestProvider_SoftRevokeKey_IdempotentAndUnsupported(t *testing.T) {
 	})
 	t.Run("already deleted", func(t *testing.T) {
 		rc := newRevocationMock()
-		rc.notFound = true
+		rc.notFound, rc.deletionConfirmed = true, true
 		p := New(WithKMSClient(rc))
 		defer func() { _ = p.Close() }()
 		require.NoError(t, p.SoftRevokeKey("k", 7*24*time.Hour))
@@ -345,7 +345,7 @@ func TestProvider_UnrevokeKey_DisabledKeyIsEnabledOnly(t *testing.T) {
 
 func TestProvider_UnrevokeKey_DeletedKeyIsPermanent(t *testing.T) {
 	rc := newRecoverableMock()
-	rc.notFound = true
+	rc.notFound, rc.deletionConfirmed = true, true
 	p := New(WithKMSClient(rc))
 	defer func() { _ = p.Close() }()
 

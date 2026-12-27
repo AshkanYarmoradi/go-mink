@@ -226,6 +226,18 @@ func TestResolvePath_UnmountedVolumeFallsBackToLexicalPath(t *testing.T) {
 // Code generation through a symlinked output directory (generate.go)
 // ============================================================================
 
+func TestGenerate_OutputDirThroughAbsoluteSymlinkInsideProject(t *testing.T) {
+	env := setupTestEnv(t, "mink-gen-absolute-link-*")
+	target := filepath.Join(env.tmpDir, "real")
+	require.NoError(t, os.Mkdir(target, 0o755))
+	mustSymlink(t, target, filepath.Join(env.tmpDir, "alias"))
+	env.createConfig(withAggregatePackage(filepath.Join("alias", "domain")))
+
+	require.NoError(t, executeCmd(NewGenerateCommand(), []string{"aggregate", "Order", "--non-interactive"}))
+	assert.FileExists(t, filepath.Join(target, "domain", "order.go"))
+	assert.FileExists(t, filepath.Join(target, "domain", "order_test.go"))
+}
+
 func TestGenerate_OutputDirThroughSymlink_Rejected(t *testing.T) {
 	env := setupTestEnv(t, "mink-sec-gen-symlink-*")
 	outside := t.TempDir()

@@ -2,8 +2,12 @@ package commands
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -76,8 +80,8 @@ func newProjectionListCommand() *cobra.Command {
 
 			table := ui.NewTable("Name", "Position", "Status", "Last Updated")
 			for _, p := range projections {
-				status := ui.StatusBadge(p.Status)
-				table.AddRow(p.Name, fmt.Sprintf("%d", p.Position), status, p.UpdatedAt.Format("2006-01-02 15:04:05"))
+				status := ui.StatusBadge(terminalSafe(p.Status))
+				table.AddRow(terminalSafe(p.Name), fmt.Sprintf("%d", p.Position), status, p.UpdatedAt.Format("2006-01-02 15:04:05"))
 			}
 
 			styles.Println(table.Render())
@@ -109,7 +113,7 @@ func newProjectionStatusCommand() *cobra.Command {
 			}
 
 			if projection == nil {
-				return fmt.Errorf("projection '%s' not found", name)
+				return fmt.Errorf("projection '%s' not found", terminalSafe(name))
 			}
 
 			totalEvents, err := adapter.GetTotalEventCount(ctx)
@@ -118,13 +122,13 @@ func newProjectionStatusCommand() *cobra.Command {
 			}
 
 			styles.Println()
-			styles.Println(styles.Title.Render(fmt.Sprintf("%s Projection: %s", styles.IconDatabase, name)))
+			styles.Println(styles.Title.Render(fmt.Sprintf("%s Projection: %s", styles.IconDatabase, terminalSafe(name))))
 			styles.Println()
 
 			details := []string{
-				fmt.Sprintf("Name:        %s", projection.Name),
+				fmt.Sprintf("Name:        %s", terminalSafe(projection.Name)),
 				fmt.Sprintf("Position:    %d / %d", projection.Position, totalEvents),
-				fmt.Sprintf("Status:      %s", ui.StatusBadge(projection.Status)),
+				fmt.Sprintf("Status:      %s", ui.StatusBadge(terminalSafe(projection.Status))),
 				fmt.Sprintf("Last Update: %s", projection.UpdatedAt.Format(time.RFC3339)),
 			}
 
@@ -167,7 +171,7 @@ func newProjectionRebuildCommand() *cobra.Command {
 				return err
 			}
 			if projection == nil {
-				return fmt.Errorf("projection '%s' not found", name)
+				return fmt.Errorf("projection '%s' not found", terminalSafe(name))
 			}
 
 			// Confirm rebuild (skip if --yes flag)
@@ -176,7 +180,7 @@ func newProjectionRebuildCommand() *cobra.Command {
 				form := huh.NewForm(
 					huh.NewGroup(
 						huh.NewConfirm().
-							Title(fmt.Sprintf("Rebuild projection '%s'?", name)).
+							Title(fmt.Sprintf("Rebuild projection '%s'?", terminalSafe(name))).
 							Description("This will reset the checkpoint and replay all events").
 							Value(&confirmed),
 					),
@@ -193,7 +197,7 @@ func newProjectionRebuildCommand() *cobra.Command {
 			}
 
 			styles.Println()
-			styles.Printf("%s Rebuilding projection '%s'...\n\n", styles.IconPending, name)
+			styles.Printf("%s Rebuilding projection '%s'...\n\n", styles.IconPending, terminalSafe(name))
 
 			// Reset checkpoint to 0
 			if err := adapter.ResetProjectionCheckpoint(ctx, name); err != nil {
@@ -232,7 +236,7 @@ func setProjectionStatusCommand(use, short, status, successVerb string) *cobra.C
 				return err
 			}
 
-			styles.Println(styles.FormatSuccess(fmt.Sprintf("%s projection '%s'", successVerb, name)))
+			styles.Println(styles.FormatSuccess(fmt.Sprintf("%s projection '%s'", successVerb, terminalSafe(name))))
 			return nil
 		},
 	}
@@ -305,7 +309,7 @@ func newStreamListCommand() *cobra.Command {
 
 			table := ui.NewTable("Stream ID", "Events", "Last Event", "Last Updated")
 			for _, s := range streams {
-				table.AddRow(s.StreamID, fmt.Sprintf("%d", s.EventCount), s.LastEventType, s.LastUpdated.Format("2006-01-02 15:04"))
+				table.AddRow(terminalSafe(s.StreamID), fmt.Sprintf("%d", s.EventCount), terminalSafe(s.LastEventType), s.LastUpdated.Format("2006-01-02 15:04"))
 			}
 
 			styles.Println(table.Render())
@@ -347,26 +351,31 @@ func newStreamEventsCommand() *cobra.Command {
 			}
 
 			if len(events) == 0 {
-				styles.Println(styles.FormatInfo(fmt.Sprintf("No events in stream '%s'", streamID)))
+				styles.Println(styles.FormatInfo(fmt.Sprintf("No events in stream '%s'", terminalSafe(streamID))))
 				return nil
 			}
 
 			styles.Println()
-			styles.Println(styles.Title.Render(fmt.Sprintf("%s Stream: %s", styles.IconStream, streamID)))
+			styles.Println(styles.Title.Render(fmt.Sprintf("%s Stream: %s", styles.IconStream, terminalSafe(streamID))))
 			styles.Println()
 
 			for _, e := range events {
-				styles.Println(styles.Subtitle.Render(fmt.Sprintf("Event #%d: %s", e.Version, e.Type)))
-				styles.Println(styles.Muted.Render(fmt.Sprintf("  ID: %s", e.ID)))
+				styles.Println(styles.Subtitle.Render(fmt.Sprintf("Event #%d: %s", e.Version, terminalSafe(e.Type))))
+				styles.Println(styles.Muted.Render(fmt.Sprintf("  ID: %s", terminalSafe(e.ID))))
 				styles.Println(styles.Muted.Render(fmt.Sprintf("  Time: %s", e.Timestamp.Format(time.RFC3339))))
 				styles.Println()
 
 				// Pretty print JSON data
 				var prettyData bytes.Buffer
-				if err := json.Indent(&prettyData, e.Data, "  ", "  "); err == nil {
-					styles.Println(styles.Code.Render("  " + prettyData.String()))
+				if err := json.Indent(&prettyData, bytes.TrimSpace(e.Data), "  ", "  "); err == nil {
+					// Keep only the line breaks inserted by json.Indent.
+					lines := strings.Split(prettyData.String(), "\n")
+					for i, line := range lines {
+						lines[i] = terminalSafe(line)
+					}
+					styles.Println(styles.Code.Render("  " + strings.Join(lines, "\n")))
 				} else {
-					styles.Println(styles.Code.Render("  " + string(e.Data)))
+					styles.Println(styles.Code.Render("  " + terminalSafe(string(e.Data))))
 				}
 				styles.Println()
 				styles.Println(ui.Divider(60))
@@ -412,7 +421,7 @@ EventStore.UnregisteredStreamTypes, or WithStrictReplay, to catch this in code).
 				return err
 			}
 			if len(events) == 0 {
-				styles.Println(styles.FormatInfo(fmt.Sprintf("No events in stream '%s'", streamID)))
+				styles.Println(styles.FormatInfo(fmt.Sprintf("No events in stream '%s'", terminalSafe(streamID))))
 				return nil
 			}
 
@@ -427,11 +436,11 @@ EventStore.UnregisteredStreamTypes, or WithStrictReplay, to catch this in code).
 			sort.Strings(types)
 
 			styles.Println()
-			styles.Println(styles.Title.Render(fmt.Sprintf("%s Event types in %s", styles.IconStream, streamID)))
+			styles.Println(styles.Title.Render(fmt.Sprintf("%s Event types in %s", styles.IconStream, terminalSafe(streamID))))
 			styles.Println()
 			table := ui.NewTable("Event Type", "Count")
 			for _, t := range types {
-				table.AddRow(t, fmt.Sprintf("%d", counts[t]))
+				table.AddRow(terminalSafe(t), fmt.Sprintf("%d", counts[t]))
 			}
 			styles.Println(table.Render())
 			styles.Println(styles.Muted.Render("Check each type is registered in your app; unregistered types are silently dropped on aggregate replay."))
@@ -441,6 +450,16 @@ EventStore.UnregisteredStreamTypes, or WithStrictReplay, to catch this in code).
 
 	cmd.Flags().IntVarP(&maxEvents, "max-events", "n", 100000, "Maximum events to scan")
 	return cmd
+}
+
+// Reserve ~ for encoded IDs, so a literal ID cannot collide with an encoded one.
+var plainExportID = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,199}$`)
+
+func streamExportName(id string) string {
+	if plainExportID.MatchString(id) && filepath.IsLocal(id+".json") {
+		return id + ".json"
+	}
+	return fmt.Sprintf("stream~%x.json", sha256.Sum256([]byte(id)))
 }
 
 func newStreamExportCommand() *cobra.Command {
@@ -499,23 +518,28 @@ func newStreamExportCommand() *cobra.Command {
 				return err
 			}
 
-			if output == "" {
-				output = streamID + ".json"
+			// Only an explicit output path authorizes replacing a file.
+			// Both modes write owner-only files because events may contain PII.
+			path := output
+			if path == "" {
+				path = streamExportName(streamID)
+				err = config.CreateSecureFile(path, func(w io.Writer) error {
+					_, err := w.Write(data)
+					return err
+				})
+			} else {
+				err = config.WriteSecureFile(path, data)
 			}
-
-			// Event payloads can carry PII, so the export is written
-			// owner-read/write only — also when it replaces an existing, more
-			// permissive file (see config.WriteSecureFile).
-			if err := config.WriteSecureFile(output, data); err != nil {
+			if err != nil {
 				return err
 			}
 
-			styles.Println(styles.FormatSuccess(fmt.Sprintf("Exported %d events to %s", len(events), output)))
+			styles.Println(styles.FormatSuccess(fmt.Sprintf("Exported %d events to %s", len(events), terminalSafe(path))))
 			return nil
 		},
 	}
 
-	cmd.Flags().StringVarP(&output, "output", "o", "", "Output file (default: <stream-id>.json)")
+	cmd.Flags().StringVarP(&output, "output", "o", "", "Output file to replace (default: new local JSON file named from the stream ID)")
 
 	return cmd
 }
@@ -565,7 +589,7 @@ func newStreamStatsCommand() *cobra.Command {
 				styles.Println()
 				styles.Println(styles.Subtitle.Render("  Top Event Types:"))
 				for i, t := range stats.TopEventTypes {
-					styles.Printf("    %d. %s (%d)\n", i+1, t.Type, t.Count)
+					styles.Printf("    %d. %s (%d)\n", i+1, terminalSafe(t.Type), t.Count)
 				}
 			}
 

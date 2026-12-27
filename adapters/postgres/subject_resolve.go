@@ -24,7 +24,7 @@ const pgInvalidTextRepresentation = "22P02"
 
 // ErrSubjectTagMalformed is the sentinel behind *SubjectTagMalformedError:
 // StreamsBySubject returns it when its Go-side fallback scan meets a row whose
-// $subjects tag cannot be parsed AND whose raw tag text contains the subject id —
+// $subjects tag cannot be parsed and whose text contains the ID or an escape —
 // a row that might name the subject. Dropping such a row would make the result
 // silently partial, and an erasure footprint must never be silently partial, so
 // resolution fails loudly instead. Repair (or re-tag) the offending rows and retry.
@@ -38,7 +38,7 @@ var ErrSubjectTagMalformed = errors.New("mink/postgres: malformed $subjects tag 
 type SubjectTagMalformedError struct {
 	// SubjectID is the subject whose resolution was refused.
 	SubjectID string
-	// Rows is the number of malformed tag rows whose raw text contains SubjectID.
+	// Rows counts malformed rows for which membership cannot be excluded.
 	Rows int
 	// Streams is the number of distinct streams those rows belong to, none of which
 	// was resolved for the subject through a well-formed row.
@@ -89,9 +89,8 @@ func sqlState(err error) string {
 // single malformed tag on ANY row (one that is not even this subject's) would make the
 // whole statement — and therefore resolution for every subject — fail. When PostgreSQL
 // reports that cast failure (SQLSTATE 22P02) the adapter falls back to reading the raw
-// tag text and parsing it in Go. A malformed row whose raw text does not contain the
-// subject id (verbatim or in its JSON-escaped spelling) cannot name the subject and is
-// skipped. A malformed row that DOES contain the id, on a stream the subject was not
+// tag text and parsing it in Go. A malformed row containing the subject id or
+// any escape sequence, on a stream the subject was not
 // resolved to through a well-formed row, might name the subject: then the call fails
 // with a *SubjectTagMalformedError (errors.Is ErrSubjectTagMalformed) instead of
 // returning a silently partial footprint. For well-formed data the fallback returns
@@ -152,18 +151,8 @@ func (a *PostgresAdapter) streamsBySubjectScan(ctx context.Context, subjectID st
 	tagExpr := `metadata->'custom'->>'` + mink.SubjectTagsKey + `'`
 	query := `SELECT stream_id, ` + tagExpr + ` FROM ` + a.schemaQ + `.events
 		WHERE ` + tagExpr + ` IS NOT NULL`
-	var args []interface{}
-	if appearsVerbatimInJSON(subjectID) {
-		// Cheap server-side pre-filter: when no JSON encoder would escape any byte of
-		// the id, a well-formed tag naming the subject must contain the id verbatim,
-		// so rows that do not can be skipped before they cross the wire. It is only a
-		// necessary condition; exact membership is still decided below. (A malformed
-		// row skipped here cannot mention the subject either, by the same argument.)
-		query += ` AND strpos(` + tagExpr + `, $1) > 0`
-		args = append(args, subjectID)
-	}
-
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	// JSON escapes may encode even plain ASCII. Decode before testing membership.
+	rows, err := a.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("mink/postgres: streams by subject %q (scan): %w", subjectID, err)
 	}
@@ -213,42 +202,8 @@ func (a *PostgresAdapter) streamsBySubjectScan(ctx context.Context, subjectID st
 	return streams, nil
 }
 
-// tagMayName reports whether the raw text of a malformed $subjects tag might name
-// subjectID: it contains the id verbatim, or in the JSON-escaped spelling a corrupted
-// (truncated, mis-quoted) but originally well-formed tag would carry. It is a
-// deliberately conservative necessary condition — a false positive fails loudly and is
-// repaired, a false negative would be a silent hole in an erasure footprint.
+// tagMayName conservatively attributes a malformed tag. With a broken JSON
+// escape there is no reliable way to exclude even a plain ASCII subject.
 func tagMayName(raw, subjectID string) bool {
-	if strings.Contains(raw, subjectID) {
-		return true
-	}
-	enc, err := json.Marshal(subjectID)
-	if err != nil || len(enc) < 2 {
-		return false
-	}
-	escaped := string(enc[1 : len(enc)-1]) // strip the surrounding quotes
-	return escaped != subjectID && strings.Contains(raw, escaped)
-}
-
-// appearsVerbatimInJSON reports whether s is non-empty and consists only of bytes that
-// no JSON encoder escapes, so the JSON encoding of any string containing s also
-// contains s byte-for-byte. Besides the JSON-mandated escapes ('"', '\', control
-// characters) it excludes the optional escapes some encoders apply ('<', '>', '&', the
-// apostrophe and '/') and all non-ASCII bytes (which may be emitted as backslash-u
-// escapes).
-func appearsVerbatimInJSON(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < 0x20 || c > 0x7e {
-			return false
-		}
-		switch c {
-		case '"', '\\', '<', '>', '&', '\'', '/':
-			return false
-		}
-	}
-	return true
+	return strings.Contains(raw, subjectID) || strings.Contains(raw, "\\")
 }

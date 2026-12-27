@@ -11,6 +11,7 @@ var (
 	_ adapters.SubjectOutboxFootprintPurger      = (*OutboxStore)(nil)
 	_ adapters.SubjectOutboxCounter              = (*OutboxStore)(nil)
 	_ adapters.SubjectAuditFootprintPurger       = (*AuditStore)(nil)
+	_ adapters.SubjectAuditActorPurger           = (*AuditStore)(nil)
 	_ adapters.SubjectAuditCounter               = (*AuditStore)(nil)
 	_ adapters.SubjectIdempotencyFootprintPurger = (*IdempotencyStore)(nil)
 	_ adapters.SubjectIdempotencyCounter         = (*IdempotencyStore)(nil)
@@ -97,6 +98,16 @@ func (s *OutboxStore) CountOutboxByAggregateIDs(ctx context.Context, aggregateID
 // AuditStore
 // ---------------------------------------------------------------------------
 
+// DeleteAuditByActor removes only entries performed by the given subject.
+func (s *AuditStore) DeleteAuditByActor(ctx context.Context, subjectID string) (int64, error) {
+	if subjectID == "" {
+		return 0, nil
+	}
+	return s.deleteAuditEntries(ctx, func(entry *adapters.AuditEntry) bool {
+		return entry.Actor == subjectID
+	})
+}
+
 // DeleteAuditByAggregateIDs removes audit entries whose AggregateID equals any of
 // aggregateIDs (the STREAM ids the audited commands targeted) and returns the count
 // removed. An empty slice returns (0, nil) without touching the store. Implements
@@ -106,6 +117,13 @@ func (s *AuditStore) DeleteAuditByAggregateIDs(ctx context.Context, aggregateIDs
 	if set == nil {
 		return 0, nil
 	}
+	return s.deleteAuditEntries(ctx, func(entry *adapters.AuditEntry) bool {
+		_, match := set[entry.AggregateID]
+		return match
+	})
+}
+
+func (s *AuditStore) deleteAuditEntries(ctx context.Context, match func(*adapters.AuditEntry) bool) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -116,7 +134,7 @@ func (s *AuditStore) DeleteAuditByAggregateIDs(ctx context.Context, aggregateIDs
 	kept := make([]*adapters.AuditEntry, 0, len(s.entries))
 	var removed int64
 	for _, entry := range s.entries {
-		if _, ok := set[entry.AggregateID]; ok {
+		if match(entry) {
 			removed++
 			continue
 		}

@@ -116,14 +116,15 @@ func executeRoot(rootCmd *cobra.Command) error {
 	if err == nil {
 		return nil
 	}
+	message := styles.FormatError(terminalSafe(err.Error()))
 	if cmd != nil && (cmd.Name() == "db" || (cmd.Parent() != nil && cmd.Parent().Name() == "db")) {
 		// Keep diagnostics out of redirected dumps, including on flag errors.
-		_, _ = fmt.Fprintln(styles.NewWriter(rootCmd.ErrOrStderr()), styles.FormatError(err.Error()))
+		_, _ = fmt.Fprintln(styles.NewWriter(rootCmd.ErrOrStderr()), message)
 		if cmd.Name() == "ready" {
 			return readyError{err}
 		}
 	} else {
-		styles.Println(styles.FormatError(err.Error()))
+		styles.Println(message)
 	}
 	return err
 }

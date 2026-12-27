@@ -490,7 +490,6 @@ scan:
 			return nil, err
 		}
 		if !dryRun {
-			m.revoke(report)
 			// Settle the Shred accounting now that the key decisions are known: a match is
 			// acted on iff its key was revoked in this sweep; otherwise it is a residual
 			// (Skipped) and its position must not be settled behind the checkpoint.
@@ -617,72 +616,58 @@ func (m *RetentionManager) act(ctx context.Context, p RetentionPolicy, se Stored
 // no scan is made. A scan failure is fatal: exclusivity cannot be proven, so nothing may be
 // revoked.
 func (m *RetentionManager) guardSharedKeys(ctx context.Context, candidates map[string]struct{}, policies []RetentionPolicy, now time.Time, report *RetentionReport) error {
-	outOfScope := map[string]int{}
+	var cfg *FieldEncryptionConfig
 	if !m.allowSharedKey {
-		var err error
-		outOfScope, err = m.detectSharedShredKeys(ctx, candidates, policies, now)
-		if err != nil {
-			return err
-		}
+		cfg = m.store.EncryptionConfig()
 	}
-	for k := range candidates {
-		if n, shared := outOfScope[k]; shared {
-			report.SharedKeysSkipped = append(report.SharedKeysSkipped, k)
-			report.Errors = append(report.Errors, &RetentionSharedKeyError{KeyID: k, OutOfScope: n})
-			continue
-		}
-		report.KeysToRevoke = append(report.KeysToRevoke, k)
+	g, err := newKeyGuard(ctx, cfg, candidates)
+	if err != nil {
+		return err
 	}
-	sort.Strings(report.KeysToRevoke)
-	sort.Strings(report.SharedKeysSkipped)
+	outOfScope := map[string]int{}
+	finish := func() error {
+		for k := range candidates {
+			if n, shared := outOfScope[k]; shared {
+				report.SharedKeysSkipped = append(report.SharedKeysSkipped, k)
+				report.Errors = append(report.Errors, &RetentionSharedKeyError{KeyID: k, OutOfScope: n})
+				continue
+			}
+			report.KeysToRevoke = append(report.KeysToRevoke, k)
+		}
+		sort.Strings(report.KeysToRevoke)
+		sort.Strings(report.SharedKeysSkipped)
+		if !report.DryRun {
+			m.revoke(report, g)
+		}
+		return nil
+	}
+	if m.allowSharedKey {
+		return finish()
+	}
+	scan := func(batch []StoredEvent) error {
+		return tallyOutOfScopeKeys(ctx, batch, g, policies, now, outOfScope)
+	}
+	if report.DryRun {
+		err = m.store.scanInventory(ctx, m.batchSize, scan, nil)
+		if err == nil {
+			return finish()
+		}
+	} else {
+		err = m.store.scanInventory(ctx, m.batchSize, scan, finish)
+	}
+	if err != nil {
+		return fmt.Errorf("mink: retention shared-key scan: %w", err)
+	}
 	return nil
 }
 
-// detectSharedShredKeys scans the whole store and returns, for each candidate key that
-// also protects events no Shred policy covers, the number of such out-of-scope events.
-// Keys absent from the result are exclusive to the sweep's scope. It mirrors the
-// DataEraser's shared-key check, with "covered by a Shred policy" in place of "tagged for
-// the subject".
-func (m *RetentionManager) detectSharedShredKeys(ctx context.Context, candidates map[string]struct{}, policies []RetentionPolicy, now time.Time) (map[string]int, error) {
-	outOfScope := map[string]int{}
-	var position uint64
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		batch, err := m.store.LoadEventsFromPosition(ctx, position, m.batchSize)
-		if err != nil {
-			return nil, fmt.Errorf("mink: retention shared-key scan from %d: %w", position, err)
-		}
-		if len(batch) == 0 {
-			break
-		}
-		tallyOutOfScopeKeys(batch, candidates, policies, now, outOfScope)
-		position = batch[len(batch)-1].GlobalPosition
-		if len(batch) < m.batchSize {
-			break
-		}
-	}
-	return outOfScope, nil
-}
-
-// tallyOutOfScopeKeys is detectSharedShredKeys' per-batch step: for every event in
-// batch encrypted (complete envelope) under a candidate key, it adds one to that key's
-// count in outOfScope when no Shred policy covers the event on this sweep. Plaintext
-// events and events under non-candidate keys are ignored.
-func tallyOutOfScopeKeys(batch []StoredEvent, candidates map[string]struct{}, policies []RetentionPolicy, now time.Time, outOfScope map[string]int) {
-	for _, se := range batch {
-		if !HasEncryptionEnvelope(se.Metadata) {
-			continue // plaintext: a revocation does not touch it
-		}
-		keyID := GetEncryptionKeyID(se.Metadata)
-		if _, want := candidates[keyID]; !want {
-			continue
-		}
+// tallyOutOfScopeKeys counts references to each candidate outside this sweep.
+func tallyOutOfScopeKeys(ctx context.Context, batch []StoredEvent, g *keyGuard, policies []RetentionPolicy, now time.Time, outOfScope map[string]int) error {
+	return g.visit(ctx, batch, func(se StoredEvent, ref string) {
 		if !coveredByShred(se, policies, now) {
-			outOfScope[keyID]++
+			outOfScope[ref]++
 		}
-	}
+	})
 }
 
 // coveredByShred reports whether at least one ActionShred policy matches se on this sweep
@@ -699,7 +684,7 @@ func coveredByShred(se StoredEvent, policies []RetentionPolicy, now time.Time) b
 }
 
 // revoke crypto-shreds every key in report.KeysToRevoke (the guard-approved set).
-func (m *RetentionManager) revoke(report *RetentionReport) {
+func (m *RetentionManager) revoke(report *RetentionReport, g *keyGuard) {
 	if len(report.KeysToRevoke) == 0 {
 		return
 	}
@@ -709,7 +694,7 @@ func (m *RetentionManager) revoke(report *RetentionReport) {
 		return
 	}
 	for _, k := range report.KeysToRevoke {
-		if err := cfg.RevokeKey(k); err != nil {
+		if err := g.revoke(cfg, k); err != nil {
 			report.Errors = append(report.Errors, fmt.Errorf("revoke key %q: %w", k, err))
 			continue
 		}

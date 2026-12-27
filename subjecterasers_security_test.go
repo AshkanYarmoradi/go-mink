@@ -13,10 +13,8 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Legacy-only wrappers: embedding the store INTERFACE promotes only its methods, so
-// the wave-1 footprint purger / counter methods are hidden and the erasers must fall
-// back to the bare-subject-id purge (and report the store as uncountable).
-// ---------------------------------------------------------------------------
+// Legacy-only wrappers hide footprint-aware purgers. The built-in erasers
+// must skip these stores without using bare subject IDs as resource IDs.
 
 type legacyOutboxStore struct {
 	adapters.OutboxStore
@@ -54,7 +52,7 @@ func (l legacyIdempotencyStore) DeleteIdempotencyBySubject(ctx context.Context, 
 	return l.inner.DeleteIdempotencyBySubject(ctx, id)
 }
 
-// footprintOnlyAuditStore offers the footprint purger but NOT the legacy actor purger.
+// footprintOnlyAuditStore offers the footprint purger without actor cleanup.
 type footprintOnlyAuditStore struct {
 	adapters.AuditStore
 	inner *memory.AuditStore
@@ -76,12 +74,6 @@ func (erroringOutboxStore) DeleteOutboxBySubject(context.Context, string) (int64
 	return 0, errStoreDown
 }
 
-type erroringLegacyOutboxStore struct{ adapters.OutboxStore }
-
-func (erroringLegacyOutboxStore) DeleteOutboxBySubject(context.Context, string) (int64, error) {
-	return 0, errStoreDown
-}
-
 type erroringAuditStore struct{ adapters.AuditStore }
 
 func (erroringAuditStore) DeleteAuditByAggregateIDs(context.Context, []string) (int64, error) {
@@ -96,7 +88,7 @@ type erroringAuditActorStore struct {
 func (e erroringAuditActorStore) DeleteAuditByAggregateIDs(ctx context.Context, ids []string) (int64, error) {
 	return e.inner.DeleteAuditByAggregateIDs(ctx, ids)
 }
-func (erroringAuditActorStore) DeleteAuditBySubject(context.Context, string) (int64, error) {
+func (erroringAuditActorStore) DeleteAuditByActor(context.Context, string) (int64, error) {
 	return 0, errStoreDown
 }
 
@@ -106,21 +98,9 @@ func (erroringSagaStore) DeleteSagasByCorrelationIDs(context.Context, []string) 
 	return 0, errStoreDown
 }
 
-type erroringLegacySagaStore struct{ adapters.SagaStore }
-
-func (erroringLegacySagaStore) DeleteSagasBySubject(context.Context, string) (int64, error) {
-	return 0, errStoreDown
-}
-
 type erroringIdempotencyStore struct{ adapters.IdempotencyStore }
 
 func (erroringIdempotencyStore) DeleteIdempotencyByAggregateIDs(context.Context, []string) (int64, error) {
-	return 0, errStoreDown
-}
-
-type erroringLegacyIdempotencyStore struct{ adapters.IdempotencyStore }
-
-func (erroringLegacyIdempotencyStore) DeleteIdempotencyBySubject(context.Context, string) (int64, error) {
 	return 0, errStoreDown
 }
 
@@ -138,59 +118,114 @@ func TestSubjectFootprintIDs(t *testing.T) {
 		name        string
 		id          string
 		fp          *SubjectFootprint
-		want        []string // SubjectFootprintIDs: subject id + EXCLUSIVE stream ids
+		want        []string // SubjectFootprintIDs: EXCLUSIVE stream ids
 		wantDerived []string // SubjectFootprintIDsWithDerived: + aggregate ids derived from exclusive streams
 	}{
-		{name: "nil footprint yields the bare subject id", id: "u1", fp: nil, want: []string{"u1"}, wantDerived: []string{"u1"}},
-		{name: "empty footprint yields the bare subject id", id: "u1", fp: &SubjectFootprint{}, want: []string{"u1"}, wantDerived: []string{"u1"}},
+		{name: "nil footprint yields no IDs", id: "u1"},
+		{name: "empty footprint yields no IDs", id: "u1"},
 		{
 			name:        "stream ids are added; derived aggregate ids only on the derived variant",
 			id:          "u1",
 			fp:          &SubjectFootprint{Streams: []string{"User-u1", "Order-o1"}},
-			want:        []string{"u1", "User-u1", "Order-o1"},
-			wantDerived: []string{"u1", "User-u1", "Order-o1", "o1"},
+			want:        []string{"User-u1", "Order-o1"},
+			wantDerived: []string{"User-u1", "u1", "Order-o1", "o1"},
 		},
 		{
 			name:        "aggregate ids may themselves contain dashes (split on the FIRST dash)",
 			id:          "u1",
 			fp:          &SubjectFootprint{Streams: []string{"Order-ord-42-x"}},
-			want:        []string{"u1", "Order-ord-42-x"},
-			wantDerived: []string{"u1", "Order-ord-42-x", "ord-42-x"},
+			want:        []string{"Order-ord-42-x"},
+			wantDerived: []string{"Order-ord-42-x", "ord-42-x"},
 		},
 		{
 			name:        "streams without a type prefix, or with an empty part, derive nothing",
 			id:          "u1",
 			fp:          &SubjectFootprint{Streams: []string{"plain", "-u9", "User-", ""}},
-			want:        []string{"u1", "plain", "-u9", "User-"},
-			wantDerived: []string{"u1", "plain", "-u9", "User-"},
+			want:        []string{"plain", "-u9", "User-"},
+			wantDerived: []string{"plain", "-u9", "User-"},
 		},
 		{
 			name:        "duplicates collapse and empty ids are dropped",
 			id:          "u1",
 			fp:          &SubjectFootprint{Streams: []string{"User-u1", "User-u1", "X-u1"}},
-			want:        []string{"u1", "User-u1", "X-u1"},
-			wantDerived: []string{"u1", "User-u1", "X-u1"},
+			want:        []string{"User-u1", "X-u1"},
+			wantDerived: []string{"User-u1", "u1", "X-u1"},
 		},
 		{
 			name:        "shared streams are excluded, and nothing is derived from them",
 			id:          "u1",
 			fp:          &SubjectFootprint{Streams: []string{"Order-o1", "Shared-s1", "User-u1"}, SharedStreams: []string{"Shared-s1"}},
-			want:        []string{"u1", "Order-o1", "User-u1"},
-			wantDerived: []string{"u1", "Order-o1", "o1", "User-u1"},
+			want:        []string{"Order-o1", "User-u1"},
+			wantDerived: []string{"Order-o1", "o1", "User-u1", "u1"},
 		},
 		{
-			name:        "a footprint whose every stream is shared yields the bare subject id",
-			id:          "u1",
-			fp:          &SubjectFootprint{Streams: []string{"Shared-s1"}, SharedStreams: []string{"Shared-s1"}},
-			want:        []string{"u1"},
-			wantDerived: []string{"u1"},
+			name: "a footprint whose every stream is shared yields no resource IDs",
+			id:   "u1",
+			fp:   &SubjectFootprint{Streams: []string{"Shared-s1"}, SharedStreams: []string{"Shared-s1"}},
 		},
+		{
+			name:        "shared data protected against stream and derived ID collisions",
+			id:          "Order-123",
+			fp:          &SubjectFootprint{Streams: []string{"Order-123", "User-123", "User-Order-123", "123"}, SharedStreams: []string{"Order-123"}},
+			want:        []string{"User-123", "User-Order-123"},
+			wantDerived: []string{"User-123", "User-Order-123"},
+		},
+		{name: "another subject's footprint", id: "u1", fp: &SubjectFootprint{SubjectID: "u2", Streams: []string{"User-u2"}}},
 		{name: "empty subject id is dropped", id: "", fp: &SubjectFootprint{Streams: []string{"A-b"}}, want: []string{"A-b"}, wantDerived: []string{"A-b", "b"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, SubjectFootprintIDs(tt.id, tt.fp))
 			assert.Equal(t, tt.wantDerived, SubjectFootprintIDsWithDerived(tt.id, tt.fp))
+		})
+	}
+}
+
+func TestSubjectErasers_IdentityNeverSelectsResources(t *testing.T) {
+	ctx := context.Background()
+	for _, subject := range []string{"Order-shared", "shared", "unrelated"} {
+		t.Run(subject, func(t *testing.T) {
+			fp := &SubjectFootprint{
+				SubjectID: subject, Streams: []string{"Order-shared", "User-exclusive"},
+				SharedStreams: []string{"Order-shared"},
+			}
+			audit := memory.NewAuditStore()
+			saga := memory.NewSagaStore()
+			idem := memory.NewIdempotencyStore()
+			outbox := memory.NewOutboxStore()
+			now := time.Now()
+			require.NoError(t, audit.Append(ctx, &adapters.AuditEntry{ID: "actor", Actor: subject, Timestamp: now}))
+			for _, id := range []string{subject, "User-exclusive"} {
+				require.NoError(t, audit.Append(ctx, &adapters.AuditEntry{ID: id, Actor: "seller", AggregateID: id, Timestamp: now}))
+				require.NoError(t, saga.Save(ctx, &adapters.SagaState{ID: id, CorrelationID: id}))
+				require.NoError(t, idem.Store(ctx, &adapters.IdempotencyRecord{Key: id, AggregateID: id, ProcessedAt: now, ExpiresAt: now.Add(time.Hour)}))
+				require.NoError(t, outbox.Schedule(ctx, []*adapters.OutboxMessage{{AggregateID: id, EventType: "E", Destination: "webhook:x", Payload: []byte("{}")}}))
+			}
+			for _, eraser := range []SubjectErasable{
+				NewAuditSubjectEraser(audit), NewSagaSubjectEraser(saga),
+				NewIdempotencySubjectEraser(idem), NewOutboxSubjectEraser(outbox),
+			} {
+				out, err := eraser.EraseSubject(ctx, subject, fp)
+				require.NoError(t, err)
+				assert.Equal(t, 1, out.SharedStreamsSkipped)
+				if out.Name == "audit" {
+					assert.Equal(t, int64(2), out.Erased, "the actor and exclusive target rows")
+				} else {
+					assert.Equal(t, int64(1), out.Erased, out.Name)
+				}
+			}
+			count, err := audit.CountAuditBySubject(ctx, "", []string{subject})
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), count)
+			count, err = saga.CountSagasByCorrelationIDs(ctx, []string{subject})
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), count)
+			count, err = idem.CountIdempotencyByAggregateIDs(ctx, []string{subject})
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), count)
+			count, err = outbox.CountOutboxByAggregateIDs(ctx, []string{subject})
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), count)
 		})
 	}
 }
@@ -228,6 +263,57 @@ func TestOutboxSubjectEraser_FootprintAware_ReachesLibraryWrittenRows(t *testing
 	assert.Equal(t, 1, store.Count(), "the other subject's row survives")
 }
 
+func TestOutboxSubjectEraser_ExclusiveStreamMatchesSharedRawID(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		options []DataEraserOption
+	}{
+		{name: "default"},
+		{name: "derived aggregate IDs", options: []DataEraserOption{WithDerivedAggregateIDs()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _ := newPerSubjectKeyStore(t)
+			appendUser(t, ctx, store, "Order-1", "u1")
+			appendUser(t, ctx, store, "User-Order-1", "u1")
+			appendUser(t, ctx, store, "User-Order-1", "u2")
+			outbox := memory.NewOutboxStore()
+			for _, id := range []string{"Order-1", "User-Order-1", "1"} {
+				require.NoError(t, outbox.Schedule(ctx, []*adapters.OutboxMessage{
+					{AggregateID: id, EventType: "E", Destination: "webhook:x", Payload: []byte("{}")},
+				}))
+			}
+			saga := memory.NewSagaStore()
+			require.NoError(t, saga.Save(ctx, &adapters.SagaState{ID: "s1", CorrelationID: "Order-1"}))
+			resolver := NewSubjectResolver(store)
+			fp, err := resolver.Resolve(ctx, "u1")
+			require.NoError(t, err)
+			purger := NewOutboxSubjectEraser(outbox)
+			n, err := purger.(SubjectResidualCounter).CountSubjectResidual(ctx, "u2", fp)
+			require.ErrorIs(t, err, ErrResidualCountUnsupported)
+			assert.Zero(t, n)
+			skipped, err := purger.EraseSubject(ctx, "u2", fp)
+			require.NoError(t, err)
+			assert.Zero(t, skipped.Erased, "another subject's footprint cannot authorize deletion")
+
+			opts := []DataEraserOption{WithEraseSubjectResolver(resolver), WithSubjectStore(purger, NewSagaSubjectEraser(saga))}
+			eraser := NewDataEraser(store, append(opts, tc.options...)...)
+			before, err := eraser.Verify(ctx, "u1")
+			require.NoError(t, err)
+			assert.Equal(t, []SubjectStoreResidual{{Name: "outbox", Count: 1}}, before.ResidualStores)
+			res, err := eraser.Erase(ctx, ErasureRequest{SubjectID: "u1"})
+			require.NoError(t, err)
+			require.Len(t, res.SubjectStores, 2)
+			assert.Equal(t, int64(1), res.SubjectStores[0].Erased)
+			assert.Equal(t, 1, res.SubjectStores[0].SharedStreamsSkipped)
+			n, err = outbox.CountOutboxByAggregateIDs(ctx, []string{"User-Order-1", "1"})
+			require.NoError(t, err)
+			assert.Equal(t, int64(2), n, "shared stream and unrelated raw ID survive")
+			assert.Equal(t, 1, saga.Count(), "a correlation ID may name the shared aggregate")
+		})
+	}
+}
+
 func TestOutboxSubjectEraser_LegacyPath_WhenFootprintPurgerHidden(t *testing.T) {
 	ctx := context.Background()
 	inner := memory.NewOutboxStore()
@@ -241,8 +327,9 @@ func TestOutboxSubjectEraser_LegacyPath_WhenFootprintPurgerHidden(t *testing.T) 
 	out, err := NewOutboxSubjectEraser(legacy).EraseSubject(ctx, "u1", fp)
 	require.NoError(t, err)
 	assert.False(t, out.FootprintAware, "only the legacy bare-id purge is available")
-	assert.Equal(t, int64(1), out.Erased, "legacy equality reaches only the bare-subject-id row")
-	assert.Equal(t, 1, inner.Count(), "the library-written stream-keyed row is NOT reached by the legacy path")
+	assert.True(t, out.Skipped)
+	assert.Zero(t, out.Erased)
+	assert.Equal(t, 2, inner.Count())
 
 	// Neither interface: skipped.
 	out, err = NewOutboxSubjectEraser(struct{ adapters.OutboxStore }{}).EraseSubject(ctx, "u1", fp)
@@ -263,21 +350,22 @@ func TestAuditSubjectEraser_FootprintAware_ActorAndTargetRows(t *testing.T) {
 	out, err := NewAuditSubjectEraser(store).EraseSubject(ctx, "u1", fp)
 	require.NoError(t, err)
 	assert.True(t, out.FootprintAware)
-	assert.Equal(t, int64(3), out.Erased, "target rows (u1, User-u1) via the footprint pass + the actor row via the legacy pass, no double count")
-	assert.Equal(t, 1, store.Len(), "only the other subject's row remains")
+	assert.Equal(t, int64(2), out.Erased, "only the stream target and actor row are attributable")
+	assert.Equal(t, 2, store.Len())
 }
 
 func TestAuditSubjectEraser_FootprintOnlyStore_DoesNotReachActorRows(t *testing.T) {
 	ctx := context.Background()
 	inner := memory.NewAuditStore()
 	require.NoError(t, inner.Append(ctx, &adapters.AuditEntry{ID: "1", Actor: "u1", AggregateID: "Order-o1", Timestamp: time.Now()}))
-	require.NoError(t, inner.Append(ctx, &adapters.AuditEntry{ID: "2", Actor: "admin", AggregateID: "u1", Timestamp: time.Now()}))
+	require.NoError(t, inner.Append(ctx, &adapters.AuditEntry{ID: "2", Actor: "admin", AggregateID: "User-u1", Timestamp: time.Now()}))
 	fp := &SubjectFootprint{SubjectID: "u1", Streams: []string{"User-u1"}}
 
 	out, err := NewAuditSubjectEraser(footprintOnlyAuditStore{AuditStore: inner, inner: inner}).EraseSubject(ctx, "u1", fp)
 	require.NoError(t, err)
 	assert.True(t, out.FootprintAware)
-	assert.Equal(t, int64(1), out.Erased, "only the target-keyed row; actor matching needs SubjectAuditPurger")
+	assert.True(t, out.Skipped, "actor pass unsupported")
+	assert.Equal(t, int64(1), out.Erased, "only the target-keyed row")
 	assert.Equal(t, 1, inner.Len())
 }
 
@@ -291,8 +379,9 @@ func TestAuditSubjectEraser_LegacyPath_WhenFootprintPurgerHidden(t *testing.T) {
 	out, err := NewAuditSubjectEraser(legacyAuditStore{AuditStore: inner, inner: inner}).EraseSubject(ctx, "u1", fp)
 	require.NoError(t, err)
 	assert.False(t, out.FootprintAware)
-	assert.Equal(t, int64(1), out.Erased, "the legacy pass reaches the actor row only")
-	assert.Equal(t, 1, inner.Len(), "the stream-keyed row survives the legacy path")
+	assert.True(t, out.Skipped)
+	assert.Zero(t, out.Erased)
+	assert.Equal(t, 2, inner.Len())
 }
 
 func TestIdempotencySubjectEraser_FootprintAware(t *testing.T) {
@@ -307,18 +396,19 @@ func TestIdempotencySubjectEraser_FootprintAware(t *testing.T) {
 	out, err := NewIdempotencySubjectEraser(store).EraseSubject(ctx, "u1", fp)
 	require.NoError(t, err)
 	assert.True(t, out.FootprintAware)
-	assert.Equal(t, int64(2), out.Erased)
-	assert.Equal(t, 1, store.Len())
+	assert.Equal(t, int64(1), out.Erased)
+	assert.Equal(t, 2, store.Len())
 
-	// Legacy fallback.
+	// A legacy purger alone cannot establish resource ownership.
 	inner := memory.NewIdempotencyStore()
 	require.NoError(t, inner.Store(ctx, &adapters.IdempotencyRecord{Key: "k1", AggregateID: "u1", ProcessedAt: time.Now(), ExpiresAt: exp}))
 	require.NoError(t, inner.Store(ctx, &adapters.IdempotencyRecord{Key: "k2", AggregateID: "User-u1", ProcessedAt: time.Now(), ExpiresAt: exp}))
 	out, err = NewIdempotencySubjectEraser(legacyIdempotencyStore{IdempotencyStore: inner, inner: inner}).EraseSubject(ctx, "u1", fp)
 	require.NoError(t, err)
 	assert.False(t, out.FootprintAware)
-	assert.Equal(t, int64(1), out.Erased)
-	assert.Equal(t, 1, inner.Len(), "the stream-keyed record survives the legacy path")
+	assert.True(t, out.Skipped)
+	assert.Zero(t, out.Erased)
+	assert.Equal(t, 2, inner.Len())
 }
 
 func TestSagaSubjectEraser_FootprintAware(t *testing.T) {
@@ -344,15 +434,16 @@ func TestSagaSubjectEraser_FootprintAware(t *testing.T) {
 	assert.Equal(t, int64(1), out.Erased, "the saga correlated on the derived aggregate id")
 	assert.Equal(t, 1, store.Count(), "only u2's saga remains")
 
-	// Legacy fallback.
+	// A legacy purger alone cannot establish resource ownership.
 	inner := memory.NewSagaStore()
 	require.NoError(t, inner.Save(ctx, &adapters.SagaState{ID: "s1", CorrelationID: "User-u1"}))
 	require.NoError(t, inner.Save(ctx, &adapters.SagaState{ID: "s2", CorrelationID: "u1"}))
 	out, err = NewSagaSubjectEraser(legacySagaStore{SagaStore: inner, inner: inner}).EraseSubject(ctx, "u1", fp)
 	require.NoError(t, err)
 	assert.False(t, out.FootprintAware)
-	assert.Equal(t, int64(1), out.Erased)
-	assert.Equal(t, 1, inner.Count())
+	assert.True(t, out.Skipped)
+	assert.Zero(t, out.Erased)
+	assert.Equal(t, 2, inner.Count())
 }
 
 func TestSubjectErasers_PurgeErrorsPropagate(t *testing.T) {
@@ -363,13 +454,10 @@ func TestSubjectErasers_PurgeErrorsPropagate(t *testing.T) {
 		eraser SubjectErasable
 	}{
 		{"outbox footprint", NewOutboxSubjectEraser(erroringOutboxStore{})},
-		{"outbox legacy", NewOutboxSubjectEraser(erroringLegacyOutboxStore{})},
 		{"audit footprint", NewAuditSubjectEraser(erroringAuditStore{})},
 		{"audit actor pass", NewAuditSubjectEraser(erroringAuditActorStore{inner: memory.NewAuditStore()})},
 		{"saga footprint", NewSagaSubjectEraser(erroringSagaStore{})},
-		{"saga legacy", NewSagaSubjectEraser(erroringLegacySagaStore{})},
 		{"idempotency footprint", NewIdempotencySubjectEraser(erroringIdempotencyStore{})},
-		{"idempotency legacy", NewIdempotencySubjectEraser(erroringLegacyIdempotencyStore{})},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -393,12 +481,12 @@ func TestSubjectErasers_CountSubjectResidual(t *testing.T) {
 	}))
 	audit := memory.NewAuditStore()
 	require.NoError(t, audit.Append(ctx, &adapters.AuditEntry{ID: "1", Actor: "u1", Timestamp: time.Now()}))
-	require.NoError(t, audit.Append(ctx, &adapters.AuditEntry{ID: "2", Actor: "admin", AggregateID: "u1", Timestamp: time.Now()}))
+	require.NoError(t, audit.Append(ctx, &adapters.AuditEntry{ID: "2", Actor: "admin", AggregateID: "User-u1", Timestamp: time.Now()}))
 	require.NoError(t, audit.Append(ctx, &adapters.AuditEntry{ID: "3", Actor: "admin", AggregateID: "u2", Timestamp: time.Now()}))
 	idem := memory.NewIdempotencyStore()
 	require.NoError(t, idem.Store(ctx, &adapters.IdempotencyRecord{Key: "k1", AggregateID: "User-u1", ProcessedAt: time.Now(), ExpiresAt: exp}))
 	saga := memory.NewSagaStore()
-	require.NoError(t, saga.Save(ctx, &adapters.SagaState{ID: "s1", CorrelationID: "u1"}))
+	require.NoError(t, saga.Save(ctx, &adapters.SagaState{ID: "s1", CorrelationID: "User-u1"}))
 	snaps := memory.NewAdapter()
 	require.NoError(t, snaps.SaveSnapshot(ctx, "User-u1", 1, []byte(`{}`)))
 
@@ -425,6 +513,10 @@ func TestSubjectErasers_CountSubjectResidual(t *testing.T) {
 			require.NoError(t, err)
 
 			n, err = counter.CountSubjectResidual(ctx, "u1", fp)
+			if d, ok := tt.eraser.(derivedAggregateIDEnabler); ok {
+				assert.ErrorIs(t, err, ErrResidualCountUnsupported, "stream-only count cannot attest raw aggregate IDs")
+				n, err = d.withDerivedAggregateIDs().(SubjectResidualCounter).CountSubjectResidual(ctx, "u1", fp)
+			}
 			require.NoError(t, err)
 			assert.Equal(t, int64(0), n, "clean after erasure")
 		})
@@ -521,8 +613,7 @@ func TestDataEraser_FootprintAwareSiblingStores_EndToEnd(t *testing.T) {
 	assert.Empty(t, cert.StoresUnchecked)
 }
 
-// Without WithDerivedAggregateIDs the saga correlated on the bare order aggregate id is
-// out of reach — and the certificate honestly counts it as a residual.
+// A zero count over exclusive stream IDs cannot attest records keyed by raw IDs.
 func TestDataEraser_SiblingStores_DerivedIDsAreOptIn(t *testing.T) {
 	ctx := context.Background()
 	store, _ := newSubjectTestStore(t, "k")
@@ -531,19 +622,35 @@ func TestDataEraser_SiblingStores_DerivedIDsAreOptIn(t *testing.T) {
 	saga := memory.NewSagaStore()
 	require.NoError(t, saga.Save(ctx, &adapters.SagaState{ID: "s1", CorrelationID: "o1"}))
 	require.NoError(t, saga.Save(ctx, &adapters.SagaState{ID: "s2", CorrelationID: "Order-o1"}))
+	audit := memory.NewAuditStore()
+	require.NoError(t, audit.Append(ctx, &adapters.AuditEntry{ID: "a1", Actor: "admin", AggregateID: "o1", Timestamp: time.Now()}))
+	idem := memory.NewIdempotencyStore()
+	require.NoError(t, idem.Store(ctx, &adapters.IdempotencyRecord{Key: "k1", AggregateID: "o1", ProcessedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}))
+	idx := NewMemorySubjectIndex()
+	require.NoError(t, idx.IndexSubjects(ctx, "Order-o1", []string{"u1"}))
 
 	var cert ErasureCertificate
-	res, err := NewDataEraser(store,
+	eraser := NewDataEraser(store,
 		WithEraseSubjectResolver(NewSubjectResolver(store)),
-		WithSubjectStore(NewSagaSubjectEraser(saga)),
+		WithSubjectStore(NewSagaSubjectEraser(saga), NewAuditSubjectEraser(audit), NewIdempotencySubjectEraser(idem)),
+		WithSubjectIndexPurge(idx),
 		captureCert(&cert),
-	).Erase(ctx, ErasureRequest{SubjectID: "u1"})
+	)
+	res, err := eraser.Erase(ctx, ErasureRequest{SubjectID: "u1"})
 	require.NoError(t, err)
-	require.Len(t, res.SubjectStores, 1)
+	require.Len(t, res.SubjectStores, 3)
 	assert.Equal(t, int64(1), res.SubjectStores[0].Erased, "only the stream-id-correlated saga is purged by default")
 	assert.Equal(t, 1, saga.Count(), "the saga correlated on the bare aggregate id survives")
-	assert.True(t, cert.Verified, "the residual counter uses the same (exclusive, non-derived) id set, so the store counts clean")
-	assert.Equal(t, []string{"saga"}, cert.StoresVerified)
+	assert.Equal(t, 1, audit.Len())
+	assert.Equal(t, 1, idem.Len())
+	assert.False(t, cert.Verified)
+	assert.Empty(t, cert.StoresVerified)
+	assert.Equal(t, []string{"saga", "audit", "idempotency"}, cert.StoresUnchecked)
+	assert.False(t, res.SubjectIndexPurged)
+	rep, err := eraser.Verify(ctx, "u1")
+	require.NoError(t, err)
+	assert.False(t, rep.Verified)
+	assert.Equal(t, cert.StoresUnchecked, rep.UncheckedStores)
 }
 
 // The derived bare aggregate id is NOT type-qualified: "Order-123" and "User-123" both
@@ -648,7 +755,7 @@ func TestDataEraser_FootprintPurge_SkipsSharedStreams(t *testing.T) {
 	assert.False(t, cert.Verified, "rows for the subject may remain on the shared stream")
 	assert.True(t, notesContain(cert.Notes, `sibling store "outbox" left 1 footprint stream(s) shared with other subjects untouched`), "%v", cert.Notes)
 	assert.Equal(t, []string{"snapshot"}, cert.StoresVerified, "stores that skipped shared streams are not listed as verified")
-	assert.Empty(t, cert.StoresUnchecked)
+	assert.Equal(t, []string{"outbox", "saga"}, cert.StoresUnchecked)
 
 	// Verify counts over the same exclusive id set and says so.
 	rep, err := NewDataEraser(store,
@@ -657,6 +764,8 @@ func TestDataEraser_FootprintPurge_SkipsSharedStreams(t *testing.T) {
 	).Verify(ctx, "u1")
 	require.NoError(t, err)
 	assert.Empty(t, rep.ResidualStores, "the surviving rows are keyed by the shared stream, which is not counted")
+	assert.False(t, rep.Verified)
+	assert.Equal(t, []string{"outbox", "saga"}, rep.UncheckedStores)
 	assert.True(t, notesContain(rep.Notes, "1 of 2 footprint stream(s) are shared with other subjects"), "%v", rep.Notes)
 }
 

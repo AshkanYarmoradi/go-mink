@@ -72,7 +72,7 @@ func runDiagnose(cmd *cobra.Command, args []string) error {
 		}
 
 		if result.Message != "" {
-			styles.Printf("    %s\n", styles.Muted.Render(result.Message))
+			styles.Printf("    %s\n", styles.Muted.Render(terminalSafe(result.Message)))
 		}
 	}
 
@@ -91,7 +91,7 @@ func runDiagnose(cmd *cobra.Command, args []string) error {
 		styles.Println(styles.Subtitle.Render("Recommendations:"))
 		for _, r := range results {
 			if r.Recommendation != "" {
-				styles.Printf("  %s %s\n", styles.IconArrow, r.Recommendation)
+				styles.Printf("  %s %s\n", styles.IconArrow, terminalSafe(r.Recommendation))
 			}
 		}
 	}

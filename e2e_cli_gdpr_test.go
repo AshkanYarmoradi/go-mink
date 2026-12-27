@@ -43,12 +43,12 @@ func TestE2E_CLI_GDPRDiscoverVerify(t *testing.T) {
 	appendPerson(t, p, "alice", "alice.new@example.com")
 
 	// Point the CLI at this isolated schema via a mink.yaml in a temp working directory.
-	dbURL := os.Getenv("TEST_DATABASE_URL")
+	t.Setenv("DATABASE_URL", os.Getenv("TEST_DATABASE_URL"))
 	tmp := t.TempDir()
 	minkYAML := "" +
 		"version: \"1.0\"\n" +
 		"project:\n  name: \"e2e\"\n  module: \"example.com/e2e\"\n" +
-		"database:\n  driver: \"postgres\"\n  url: \"" + dbURL + "\"\n  schema: \"" + p.Schema + "\"\n"
+		"database:\n  driver: \"postgres\"\n  url: \"${DATABASE_URL}\"\n  schema: \"" + p.Schema + "\"\n"
 	require.NoError(t, os.WriteFile(filepath.Join(tmp, "mink.yaml"), []byte(minkYAML), 0o600))
 	t.Chdir(tmp) // Go 1.24+, auto-restored on cleanup
 

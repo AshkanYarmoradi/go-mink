@@ -80,6 +80,23 @@ func TestProvider_GenerateDataKey(t *testing.T) {
 	providertest.AssertGenerateDataKeyBasics(t, p, "master-key")
 }
 
+func TestProvider_GenerateDataKeyRecordsKMSIdentity(t *testing.T) {
+	arn := "arn:aws:kms:eu-west-1:123456789012:key/key-1"
+	p := newTestProvider(&mockKMSClient{
+		generateDataKeyFunc: func(_ context.Context, params *kms.GenerateDataKeyInput) (*kms.GenerateDataKeyOutput, error) {
+			require.Equal(t, "alias/current", *params.KeyId)
+			return &kms.GenerateDataKeyOutput{KeyId: &arn, Plaintext: make([]byte, 32)}, nil
+		},
+	})
+	defer func() { _ = p.Close() }()
+	dk, err := p.GenerateDataKey(context.Background(), "alias/current")
+	require.NoError(t, err)
+	require.Equal(t, arn, dk.KeyID)
+	arn = ""
+	_, err = p.GenerateDataKey(context.Background(), "alias/current")
+	require.Error(t, err)
+}
+
 func TestProvider_GenerateDataKey_RequestsAES256(t *testing.T) {
 	var capturedSpec types.DataKeySpec
 	p := newTestProvider(&mockKMSClient{

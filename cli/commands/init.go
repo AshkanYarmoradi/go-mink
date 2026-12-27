@@ -2,6 +2,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -169,13 +170,29 @@ Examples:
 			styles.Println(styles.Title.Render(styles.IconFolder + " Creating project structure..."))
 			styles.Println()
 
+			if err := os.MkdirAll(absDir, 0o755); err != nil {
+				return err
+			}
+			project, err := os.OpenRoot(absDir)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = project.Close() }()
 			for _, d := range dirs {
-				dirPath := filepath.Join(absDir, d)
-				if err := os.MkdirAll(dirPath, 0755); err != nil {
-					styles.Println(styles.FormatError(fmt.Sprintf("Failed to create %s: %v", d, err)))
-				} else {
-					styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", d)))
+				if !filepath.IsLocal(d) {
+					return fmt.Errorf("invalid project directory %q", d)
 				}
+				dir, err := openProjectSubdir(project, filepath.Join(absDir, d))
+				if err != nil {
+					return fmt.Errorf("create directory %q: %w", d, err)
+				}
+				// Leave existing placeholders (including links) untouched.
+				err = createProjectFile(dir, ".gitkeep", nil)
+				_ = dir.Close()
+				if err != nil && !errors.Is(err, os.ErrExist) {
+					return fmt.Errorf("create placeholder in %q: %w", d, err)
+				}
+				styles.Println(styles.FormatSuccess(fmt.Sprintf("Created %s", terminalSafe(d))))
 			}
 
 			// Create config file
@@ -189,13 +206,6 @@ Examples:
 				return fmt.Errorf("failed to create config file: %w", err)
 			}
 			styles.Println(styles.FormatSuccess("Created mink.yaml"))
-
-			// Create .gitkeep files for empty directories (plain, non-sensitive
-			// placeholders: the default 0644 is intentional here).
-			for _, d := range dirs {
-				gitkeepPath := filepath.Join(absDir, d, ".gitkeep")
-				_ = os.WriteFile(gitkeepPath, []byte(""), 0o644)
-			}
 
 			// Print next steps
 			styles.Println()
