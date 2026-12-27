@@ -84,6 +84,36 @@ func TestErase_StreamsScope_PartialOnlyForMixedStreams(t *testing.T) {
 	assert.Contains(t, res.Notes[0], "1 of 2 listed stream(s) hold no event attributable to any subject")
 }
 
+func TestErase_StreamsScope_OmittedSnapshotIsPartialWithoutCertificate(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newMixedKeyStore(t)
+	appendUser(t, ctx, store, "User-u1", "u1")
+	require.NoError(t, store.Append(ctx, "Legacy-l1", []interface{}{eraseUserCreated{Email: "old@example.com"}}))
+	snapshots := memory.NewAdapter()
+	streams := []string{"User-u1", "Legacy-l1"}
+	for _, stream := range streams {
+		require.NoError(t, snapshots.SaveSnapshot(ctx, stream, 1, []byte(`{"email":"old@example.com"}`)))
+	}
+
+	eraser := NewDataEraser(store, WithSubjectStore(NewSnapshotSubjectEraser(snapshots)))
+	res, err := eraser.Erase(ctx, ErasureRequest{SubjectID: "u1", Streams: streams})
+	require.NoError(t, err)
+	assert.True(t, res.Partial)
+	assert.True(t, res.Failed())
+	assert.True(t, notesContain(res.Notes, "sibling stores omitted 1 matched stream"))
+	for _, note := range res.Notes {
+		assert.NotContains(t, note, "Legacy-l1")
+	}
+	require.Len(t, res.SubjectStores, 1)
+	assert.Equal(t, int64(1), res.SubjectStores[0].Erased)
+	owned, err := snapshots.LoadSnapshot(ctx, "User-u1")
+	require.NoError(t, err)
+	assert.Nil(t, owned)
+	legacy, err := snapshots.LoadSnapshot(ctx, "Legacy-l1")
+	require.NoError(t, err)
+	assert.NotNil(t, legacy, "key discovery alone cannot establish snapshot ownership")
+}
+
 // A bare "$encryption_key_id" with no encrypted-fields list / wrapped DEK is plaintext
 // as far as crypto-shredding is concerned (HasEncryptionEnvelope): the eraser must not
 // revoke the key it names — that would shred everything else under a key protecting

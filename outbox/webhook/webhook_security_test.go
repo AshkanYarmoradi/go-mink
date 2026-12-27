@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -567,6 +568,29 @@ func TestRedactURL(t *testing.T) {
 			u, err := url.Parse(tt.raw)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, redactURL(u))
+		})
+	}
+}
+
+func TestRedactRequestError_PreservesTransportClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"temporary", &net.DNSError{Err: "private", IsTemporary: true}},
+		{"timeout", &net.DNSError{Err: "private", IsTimeout: true}},
+		{"permanent", &net.DNSError{Err: "private"}},
+		{"unclassified", errors.New("private")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := &url.Error{Op: "Post", URL: "https://example.com/private", Err: tc.cause}
+			err := redactRequestError(original, "https://example.com")
+			var redacted *url.Error
+			require.ErrorAs(t, err, &redacted)
+			assert.Equal(t, original.Temporary(), redacted.Temporary())
+			assert.Equal(t, original.Timeout(), redacted.Timeout())
+			assert.ErrorIs(t, err, tc.cause)
+			assert.NotContains(t, err.Error(), "private")
 		})
 	}
 }

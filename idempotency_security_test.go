@@ -34,6 +34,86 @@ func countingHandler(calls *int) MiddlewareFunc {
 	}
 }
 
+type cancellationTestStore struct {
+	*memory.IdempotencyStore
+	checkContext func(context.Context)
+	failWrite    bool
+}
+
+func (s *cancellationTestStore) FinalizeReservation(ctx context.Context, reservation, result *IdempotencyRecord) (bool, error) {
+	s.checkContext(ctx)
+	if s.failWrite && result != nil {
+		return false, context.DeadlineExceeded
+	}
+	return s.IdempotencyStore.FinalizeReservation(ctx, reservation, result)
+}
+
+func TestIdempotencyMiddleware_FinalizesAfterCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		handlerErr  error
+		storeErrors bool
+		failWrite   bool
+		wantRecord  bool
+	}{
+		{name: "persist success", wantRecord: true},
+		{name: "persist retained error", handlerErr: context.Canceled, storeErrors: true, wantRecord: true},
+		{name: "release after cancellation", handlerErr: context.Canceled},
+		{name: "release after failed write", failWrite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := WithActor(context.Background(), "caller")
+			ctx, cancel := context.WithCancel(parent)
+			defer cancel()
+			var attempts int
+			store := &cancellationTestStore{
+				IdempotencyStore: memory.NewIdempotencyStore(),
+				failWrite:        tc.failWrite,
+				checkContext: func(finalCtx context.Context) {
+					attempts++
+					assert.NoError(t, finalCtx.Err())
+					assert.Equal(t, "caller", ActorFromContext(finalCtx))
+					deadline, ok := finalCtx.Deadline()
+					require.True(t, ok)
+					assert.LessOrEqual(t, time.Until(deadline), reservationFinalizationTimeout)
+				},
+			}
+			defer func() { _ = store.Close() }()
+			cfg := DefaultIdempotencyConfig(store)
+			cfg.StoreErrors = tc.storeErrors
+			run := IdempotencyMiddleware(cfg)(func(handlerCtx context.Context, _ Command) (CommandResult, error) {
+				cancel()
+				require.ErrorIs(t, handlerCtx.Err(), context.Canceled)
+				if tc.handlerErr != nil {
+					return NewErrorResult(tc.handlerErr), tc.handlerErr
+				}
+				return NewSuccessResult("committed", 1), nil
+			})
+			cmd := idempotentTestCommand{IdempotencyID: "req"}
+			_, err := run(ctx, cmd)
+			require.ErrorIs(t, err, tc.handlerErr)
+			if tc.failWrite {
+				assert.Equal(t, 2, attempts)
+			} else {
+				assert.Equal(t, 1, attempts)
+			}
+			got, err := store.Get(parent, cmd.IdempotencyID)
+			require.NoError(t, err)
+			if !tc.wantRecord {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, tc.handlerErr == nil, got.Success)
+			if tc.handlerErr != nil {
+				assert.Equal(t, tc.handlerErr.Error(), got.Error)
+			} else {
+				assert.Equal(t, "committed", got.AggregateID)
+			}
+		})
+	}
+}
+
 func TestIdempotencyMiddleware_LateHandlerCannotFinalizeSuccessor(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

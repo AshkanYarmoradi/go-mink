@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 )
 
@@ -15,19 +14,17 @@ import (
 // Keep file operations relative to the returned handle so a replaced parent
 // symlink can't redirect a write after path validation.
 func openProjectDir(root, dir string) (*os.Root, error) {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return nil, err
-	}
-	rel, err := filepath.Rel(root, abs)
-	if err != nil || !filepath.IsLocal(rel) {
-		return nil, fmt.Errorf("path %q resolves outside %q", dir, root)
-	}
 	project, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = project.Close() }()
+	// os.Root rejects absolute links, even to a directory inside the
+	// project. Use the verified relative target for both operations.
+	rel, err := relativeInsideDir(root, dir)
+	if err != nil {
+		return nil, err
+	}
 	if err := project.MkdirAll(rel, 0o755); err != nil {
 		return nil, err
 	}
@@ -89,33 +86,34 @@ func replaceProjectFile(dir *os.Root, name string, data []byte) error {
 // ancestor of root, or to a sibling tree is rejected with an error that names
 // both the offending path and the root it had to stay in.
 func ensureInsideDir(root, path string) error {
+	_, err := relativeInsideDir(root, path)
+	return err
+}
+
+func relativeInsideDir(root, path string) (string, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
-		return fmt.Errorf("resolve root %q: %w", root, err)
+		return "", fmt.Errorf("resolve root %q: %w", root, err)
 	}
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return fmt.Errorf("resolve path %q: %w", path, err)
+		return "", fmt.Errorf("resolve path %q: %w", path, err)
 	}
 
 	realRoot, err := resolvePath(absRoot)
 	if err != nil {
-		return fmt.Errorf("resolve root %q: %w", root, err)
+		return "", fmt.Errorf("resolve root %q: %w", root, err)
 	}
 	realPath, err := resolvePath(absPath)
 	if err != nil {
-		return fmt.Errorf("resolve path %q: %w", path, err)
+		return "", fmt.Errorf("resolve path %q: %w", path, err)
 	}
 
 	rel, err := filepath.Rel(realRoot, realPath)
-	if err != nil {
-		// Different volumes (Windows) or otherwise unrelated: not inside.
-		return fmt.Errorf("path %q resolves outside %q", path, absRoot)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("path %q resolves outside %q", path, absRoot)
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("path %q resolves outside %q", path, absRoot)
-	}
-	return nil
+	return rel, nil
 }
 
 // resolvePath returns path with symbolic links evaluated. path must be

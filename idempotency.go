@@ -291,7 +291,14 @@ func isProcessingRecord(r *IdempotencyRecord) bool {
 	return r != nil && !r.Success && r.Error == adapters.IdempotencyProcessingMarker
 }
 
+const reservationFinalizationTimeout = 5 * time.Second
+
 func finalizeReservation(ctx context.Context, store IdempotencyStore, reservation, result *IdempotencyRecord) error {
+	// The handler may already have committed its effects when the caller
+	// disconnects. Give each write or cleanup attempt its own bounded lifetime.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reservationFinalizationTimeout)
+	defer cancel()
+
 	if fenced, ok := store.(IdempotencyReservationStore); ok {
 		_, err := fenced.FinalizeReservation(ctx, reservation, result)
 		return err
@@ -336,6 +343,8 @@ func DefaultIdempotencyConfig(store IdempotencyStore) IdempotencyConfig {
 // Other stores must implement it for atomic protection against a late handler
 // overwriting or releasing a successor's reservation. Without it, ownership
 // is checked before the write on a best-effort basis.
+// After the handler returns, saving its result and releasing a failed
+// reservation each get up to five seconds independent of caller cancellation.
 func IdempotencyMiddleware(config IdempotencyConfig) Middleware {
 	if config.TTL <= 0 {
 		config.TTL = 24 * time.Hour

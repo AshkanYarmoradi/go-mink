@@ -17,9 +17,11 @@ import (
 // mockKMSRevocationClient extends mockKMSClient with the optional revocation API.
 type mockKMSRevocationClient struct {
 	*mockKMSClient
-	state     types.KeyState
-	scheduled int
-	notFound  bool // simulate a CMK whose deletion has completed (DescribeKey → NotFound)
+	state             types.KeyState
+	scheduled         int
+	notFound          bool
+	deletionConfirmed bool
+	confirmErr        error
 
 	// canonicalID is the KeyMetadata.KeyId DescribeKey reports, mirroring how AWS
 	// resolves an alias/ARN input to the bare key id. Empty echoes the input id.
@@ -33,6 +35,10 @@ type mockKMSRevocationClient struct {
 	describeCall *ctxFacts
 	// describeFunc overrides DescribeKey when set (error injection, blocking, ...).
 	describeFunc func(ctx context.Context, params *kms.DescribeKeyInput) (*kms.DescribeKeyOutput, error)
+}
+
+func (m *mockKMSRevocationClient) ConfirmKeyDeletion(context.Context, string) (bool, error) {
+	return m.deletionConfirmed, m.confirmErr
 }
 
 // ctxFacts is what a test double records about the context a call arrived with —
@@ -155,7 +161,7 @@ func TestProvider_GuardedRevokePreservesKeyARN(t *testing.T) {
 }
 
 func TestProvider_ResolveKeyIdentityAfterDeletion(t *testing.T) {
-	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, notFound: true}
+	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, notFound: true, deletionConfirmed: true}
 	p := New(WithKMSClient(rc))
 	defer func() { _ = p.Close() }()
 	for _, ref := range []string{"key-1", "arn:aws:kms:eu-west-1:123456789012:key/key-1"} {
@@ -230,7 +236,7 @@ func TestProvider_RevokeKey(t *testing.T) {
 func TestProvider_IsRevoked_DeletedKeyIsRevoked(t *testing.T) {
 	// Once AWS finishes deleting the CMK, DescribeKey returns NotFound. That terminal
 	// crypto-shred state must read as revoked, not surface as an error.
-	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, notFound: true}
+	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, notFound: true, deletionConfirmed: true}
 	p := New(WithKMSClient(rc))
 	defer func() { _ = p.Close() }()
 

@@ -33,7 +33,7 @@ import (
 const DefaultRevocationTimeout = 30 * time.Second
 
 // ErrKeyPermanentlyDeleted is returned by UnrevokeKey when the CMK's scheduled
-// deletion has already completed (DescribeKey → NotFoundException): AWS has
+// deletion has been independently confirmed: AWS has
 // destroyed the key material and the revocation can no longer be undone. It is a
 // specialization of encryption.ErrKeyRevoked — a KeyPermanentlyDeletedError
 // matches both with errors.Is — so callers that already classify revoked keys keep
@@ -106,6 +106,15 @@ type KMSRevocationClient interface {
 	DescribeKey(ctx context.Context, params *kms.DescribeKeyInput, optFns ...func(*kms.Options)) (*kms.DescribeKeyOutput, error)
 }
 
+// KMSDeletionConfirmer optionally verifies completed destruction of a missing
+// key from a trusted record in the original account and region. Implement it
+// on the injected client to recognize historical deletions. Return false for
+// unknown or ambiguous references, including bare IDs with no known owner.
+// The provider never calls this method for a mutable alias.
+type KMSDeletionConfirmer interface {
+	ConfirmKeyDeletion(ctx context.Context, keyID string) (bool, error)
+}
+
 // KMSDeletionCanceller is an OPTIONAL extension of KMSRevocationClient. When the
 // injected client also implements it, UnrevokeKey can restore a CMK that is still
 // inside its pending-deletion window (CancelKeyDeletion leaves the key Disabled,
@@ -133,10 +142,9 @@ var (
 // RecoverableRevocable): a CMK pending deletion blocks decryption immediately —
 // IsRevoked reports true and Decrypt surfaces ErrKeyRevoked — but AWS keeps the key
 // material recoverable via CancelKeyDeletion for the 7–30 day pending window, so
-// RevocationState reports it as encryption.SoftRevoked. Only once AWS has finished
-// the deletion (DescribeKey → NotFoundException) is the key reported as
-// encryption.Revoked, which is what erasure verification needs before it certifies
-// data as permanently erased. A merely Disabled CMK is fully reversible (EnableKey)
+// RevocationState reports it as encryption.SoftRevoked. After deletion,
+// KMSDeletionConfirmer must verify permanent destruction before the provider
+// reports encryption.Revoked and erasure verification can certify the result. A merely Disabled CMK is fully reversible (EnableKey)
 // and is NotRevoked.
 type Provider struct {
 	client            KMSClient
@@ -302,7 +310,7 @@ func (p *Provider) DecryptDataKey(ctx context.Context, keyID string, encryptedKe
 // targets the same key. A missing alias returns ErrAliasNotFound.
 // The call is bounded by the revocation timeout. Note that AWS keeps the key
 // recoverable for the pending window: RevocationState reports SoftRevoked until
-// the deletion completes.
+// deletion is independently confirmed.
 func (p *Provider) RevokeKey(keyID string) error {
 	return p.scheduleDeletion(keyID, p.defaultWindowDays())
 }
@@ -330,7 +338,7 @@ func (p *Provider) SoftRevokeKey(keyID string, graceWindow time.Duration) error 
 //     UnrevokeKey leaves behind when CancelKeyDeletion succeeded but EnableKey
 //     failed, so simply calling UnrevokeKey again completes the restore.
 //   - Enabled (or any other state) → nothing to undo; returns nil.
-//   - Already deleted (DescribeKey → NotFound) → the key material is gone and the
+//   - Confirmed deleted → the key material is gone and the
 //     revocation is permanent: returns a *KeyPermanentlyDeletedError (errors.Is
 //     matches ErrKeyPermanentlyDeleted and encryption.ErrKeyRevoked).
 //
@@ -373,7 +381,7 @@ func (p *Provider) UnrevokeKey(keyID string) error {
 }
 
 // IsRevoked reports whether decryption under keyID is blocked: its CMK is pending
-// deletion or already deleted (NotFound). A merely-disabled CMK is reversible via
+// deletion or confirmed deleted. A merely-disabled CMK is reversible via
 // EnableKey, so it is NOT reported as revoked. It implements encryption.Revocable.
 //
 // A key pending deletion is reported as revoked even though AWS can still restore
@@ -383,8 +391,8 @@ func (p *Provider) UnrevokeKey(keyID string) error {
 //
 // keyID is resolved through DescribeKey at call time. For an alias the answer
 // describes the key the alias points at NOW: re-pointing the alias after an
-// erasure changes what IsRevoked reports, and a deleted alias is indistinguishable
-// from a deleted key (both are NotFound → revoked). Erasure verification should
+// erasure changes what IsRevoked reports, and a deleted alias returns an error.
+// Erasure verification should
 // therefore be run against the key ARNs stamped in event metadata, never against
 // alias names (see WithDefaultKeyID).
 func (p *Provider) IsRevoked(keyID string) (bool, error) {
@@ -401,12 +409,11 @@ func (p *Provider) IsRevoked(keyID string) (bool, error) {
 //   - KeyStatePendingDeletion → encryption.SoftRevoked: decryption is blocked, but
 //     CancelKeyDeletion (UnrevokeKey) can still restore the key until the pending
 //     window elapses, so the data is NOT yet permanently erased.
-//   - DescribeKey NotFoundException (deletion completed) → encryption.Revoked: the
+//   - Confirmed deletion → encryption.Revoked: the
 //     key material is gone and the data is permanently unrecoverable.
 //   - Any other state (Enabled, Disabled, PendingImport, ...) → encryption.NotRevoked.
 //
-// A DescribeKey failure other than NotFound is surfaced as an error (wrapping
-// encryption.ErrDecryptionFailed), never guessed.
+// An unconfirmed NotFound is a lookup error, including for bare key IDs.
 func (p *Provider) RevocationState(keyID string) (encryption.RevocationState, error) {
 	rc, err := p.revocationClient()
 	if err != nil {
@@ -435,18 +442,17 @@ func (p *Provider) ResolveKeyIdentity(ctx context.Context, keyID string) (string
 	}
 	ctx, cancel := p.boundedContext(ctx)
 	defer cancel()
-	out, err := rc.DescribeKey(ctx, &kms.DescribeKeyInput{KeyId: &keyID})
+	info, err := p.describe(ctx, rc, keyID)
 	if err != nil {
-		var missing *types.NotFoundException
-		if errors.As(err, &missing) {
-			return "", &KeyPermanentlyDeletedError{KeyID: keyID}
-		}
-		return "", fmt.Errorf("mink/kms: resolve key identity: %w", err)
+		return "", err
 	}
-	if out == nil {
+	if info.state == encryption.Revoked {
+		return "", &KeyPermanentlyDeletedError{KeyID: keyID}
+	}
+	if !info.verifiedARN {
 		return "", errors.New("mink/kms: missing immutable key identity")
 	}
-	return checkedKeyARN(keyID, out.KeyMetadata)
+	return info.id, nil
 }
 
 // checkedKeyARN prevents a subsequent lookup from silently switching accounts
@@ -496,31 +502,36 @@ func (p *Provider) scheduleDeletion(keyID string, days int32) error {
 // when the key no longer exists), which UnrevokeKey needs to tell a Disabled key
 // — the state a half-finished UnrevokeKey leaves behind — from an Enabled one.
 type keyInfo struct {
-	id       string
-	state    encryption.RevocationState
-	keyState types.KeyState
+	verifiedARN bool
+	id          string
+	state       encryption.RevocationState
+	keyState    types.KeyState
 }
 
-// describe resolves keyID (ID, ARN or alias) through DescribeKey to the key
-// ARN when available and maps the key state to
-// a RevocationState. A CMK whose deletion has completed no longer exists, so
-// DescribeKey returns NotFound: for a key id or ARN that is the terminal crypto-shred
-// state and is reported as Revoked, not as an error, so Verify and decryptError keep
-// recognizing a permanently erased key after AWS finishes the deletion. For an ALIAS
-// a NotFound only proves the alias is gone, not the key, so it is surfaced as
-// ErrAliasNotFound (state unknown). Any other failure is surfaced so the caller never
-// acts on a guessed state.
+// A lookup can miss a live key in another account or region.
+func classifyLookupFailure(ctx context.Context, rc KMSRevocationClient, keyID string, err error) (keyInfo, error) {
+	var missing *types.NotFoundException
+	if errors.As(err, &missing) {
+		if isAliasID(keyID) {
+			return keyInfo{}, encryption.NewDecryptionError(keyID, "", fmt.Errorf("%w: %q: %w", ErrAliasNotFound, keyID, err))
+		}
+		if evidence, ok := rc.(KMSDeletionConfirmer); ok && keyID != "" {
+			confirmed, confirmErr := evidence.ConfirmKeyDeletion(ctx, keyID)
+			if confirmErr != nil {
+				err = errors.Join(err, fmt.Errorf("confirm key deletion: %w", confirmErr))
+			} else if confirmed {
+				return keyInfo{id: keyID, state: encryption.Revoked}, nil
+			}
+		}
+	}
+	return keyInfo{}, encryption.NewDecryptionError(keyID, "", fmt.Errorf("KMS describe key: %w", err))
+}
+
+// describe maps the provider state for both verification and administration.
 func (p *Provider) describe(ctx context.Context, rc KMSRevocationClient, keyID string) (keyInfo, error) {
 	out, err := rc.DescribeKey(ctx, &kms.DescribeKeyInput{KeyId: &keyID})
 	if err != nil {
-		var notFound *types.NotFoundException
-		if errors.As(err, &notFound) {
-			if isAliasID(keyID) {
-				return keyInfo{}, encryption.NewDecryptionError(keyID, "", fmt.Errorf("%w: %q", ErrAliasNotFound, keyID))
-			}
-			return keyInfo{id: keyID, state: encryption.Revoked}, nil
-		}
-		return keyInfo{}, encryption.NewDecryptionError(keyID, "", fmt.Errorf("KMS describe key: %w", err))
+		return classifyLookupFailure(ctx, rc, keyID, err)
 	}
 	info := keyInfo{id: keyID, state: encryption.NotRevoked}
 	if out == nil || out.KeyMetadata == nil {
@@ -531,6 +542,7 @@ func (p *Provider) describe(ctx context.Context, rc KMSRevocationClient, keyID s
 		if err != nil {
 			return keyInfo{}, err
 		}
+		info.verifiedARN = true
 	} else if out.KeyMetadata.KeyId != nil && *out.KeyMetadata.KeyId != "" {
 		// Older clients can return a bare ID for a bare ID or alias lookup.
 		info.id = *out.KeyMetadata.KeyId

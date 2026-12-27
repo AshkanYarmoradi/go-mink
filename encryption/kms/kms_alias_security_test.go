@@ -1,8 +1,11 @@
 package kms
 
 import (
+	"context"
 	"errors"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/service/kms/types"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -44,17 +47,50 @@ func TestProvider_AliasNotFound_IsNotRevoked(t *testing.T) {
 	}
 }
 
-// A key id or ARN that DescribeKey cannot find is the terminal crypto-shred state
-// and keeps reading as revoked (unchanged behavior).
-func TestProvider_KeyIDNotFound_StillRevoked(t *testing.T) {
+func TestProvider_KeyIDNotFound_RequiresConfirmedDeletion(t *testing.T) {
 	for _, keyID := range []string{"1234abcd-12ab-34cd-56ef-1234567890ab", "arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"} {
-		rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, notFound: true}
-		p := New(WithKMSClient(rc))
-		revoked, err := p.IsRevoked(keyID)
-		require.NoError(t, err)
-		assert.True(t, revoked)
-		_ = p.Close()
+		t.Run(keyID, func(t *testing.T) {
+			rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, notFound: true}
+			p := New(WithKMSClient(rc))
+			defer func() { _ = p.Close() }()
+			revoked, err := p.IsRevoked(keyID)
+			require.ErrorIs(t, err, encryption.ErrDecryptionFailed)
+			assert.False(t, revoked)
+
+			rc.deletionConfirmed = true
+			rc.confirmErr = context.DeadlineExceeded
+			_, err = p.ResolveKeyIdentity(context.Background(), keyID)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.NotErrorIs(t, err, encryption.ErrKeyPermanentlyDeleted)
+			var missing *types.NotFoundException
+			require.ErrorAs(t, err, &missing)
+
+			rc.confirmErr = nil
+			revoked, err = p.IsRevoked(keyID)
+			require.NoError(t, err)
+			assert.True(t, revoked)
+		})
 	}
+}
+
+func TestProvider_KeyNotFoundWithoutConfirmer(t *testing.T) {
+	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, notFound: true}
+	client := struct {
+		KMSClient
+		KMSRevocationClient
+	}{rc, rc}
+	p := New(WithKMSClient(client))
+	defer func() { _ = p.Close() }()
+	var missing *types.NotFoundException
+	state, err := p.RevocationState("key-1")
+	require.ErrorAs(t, err, &missing)
+	assert.NotEqual(t, encryption.Revoked, state)
+	id, err := p.ResolveKeyIdentity(context.Background(), "key-1")
+	require.ErrorAs(t, err, &missing)
+	require.NotErrorIs(t, err, encryption.ErrKeyPermanentlyDeleted)
+	assert.Empty(t, id)
+	require.ErrorAs(t, p.RevokeKey("key-1"), &missing)
+	assert.Zero(t, rc.scheduled)
 }
 
 func TestIsAliasID(t *testing.T) {

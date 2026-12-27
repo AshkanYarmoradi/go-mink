@@ -307,8 +307,8 @@ type ErasureResult struct {
 	// MarkerWritten reports whether an erasure-marker event was appended.
 	MarkerWritten bool
 
-	// Partial is true when the erasure was driven by a subject footprint that could
-	// not be proven complete (e.g. legacy untagged events). The caller MUST treat
+	// Partial is true when the subject footprint could not be proven complete
+	// or sibling stores had to omit streams with uncertain ownership. The caller MUST treat
 	// the erasure as incomplete and remediate (e.g. backfill subject tags).
 	Partial bool
 
@@ -1127,6 +1127,11 @@ func (e *DataEraser) eraseSubjectStores(ctx context.Context, subjectID string, r
 		return
 	}
 	fp := result.footprint(subjectID)
+	if omitted := len(result.Streams) - len(fp.Streams); omitted > 0 {
+		result.Partial = true
+		result.Notes = append(result.Notes, fmt.Sprintf(
+			"sibling stores omitted %d matched stream(s) whose ownership could not be established", omitted))
+	}
 	var skippedShared []string
 	for _, s := range e.subjectStores {
 		outcome, err := s.EraseSubject(ctx, subjectID, fp)

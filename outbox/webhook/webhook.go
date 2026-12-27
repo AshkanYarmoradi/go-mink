@@ -488,6 +488,10 @@ func (e *requestCause) Timeout() bool {
 	t, ok := e.cause.(interface{ Timeout() bool })
 	return ok && t.Timeout()
 }
+func (e *requestCause) Temporary() bool {
+	t, ok := e.cause.(interface{ Temporary() bool })
+	return ok && t.Temporary()
+}
 
 // redactRequestError preserves errors.Is/As without displaying untrusted causes.
 func redactRequestError(err error, safe string) error {

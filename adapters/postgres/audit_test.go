@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"os"
 	"regexp"
 	"strings"
@@ -89,6 +90,7 @@ func TestAuditMetadataEncoding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			row := tc.row
+			row.Metadata = maps.Clone(tc.row.Metadata)
 			raw, err := encodeAuditMetadata(&row)
 			require.NoError(t, err)
 			if len(raw) != 0 {
@@ -116,6 +118,7 @@ func TestAuditStore_UnsupportedTextRoundTrip(t *testing.T) {
 		Metadata: map[string]string{"\xfe": "x", "\xff": "y", "nul\x00": "z\x00", "key": "bad\xff"},
 	}
 	original := entry
+	original.Metadata = maps.Clone(entry.Metadata)
 	require.NoError(t, store.Append(ctx, &entry))
 	assert.Equal(t, original, entry)
 	// A literal that looks like the encoded value is a different identity.

@@ -491,8 +491,10 @@ never fatal. The built-in sibling-store erasers purge by the subject's resolved 
 (`mink.SubjectFootprintIDs` selects streams **exclusive** to the subject). Audit actor
 matches run separately. The erasers report shared streams as `SharedStreamsSkipped`.
 Audit, saga and idempotency erasers need `mink.WithDerivedAggregateIDs()` to verify a
-zero count. Use it only when their resource identifiers are exclusive stream IDs or
-globally unique raw aggregate IDs. Missing or incomplete counts block verification.
+zero count. Raw aggregate IDs must be globally unique and must never equal
+unrelated full stream IDs or correlation IDs. This requirement applies even
+when these stores normally use only stream IDs, because the option adds raw
+IDs to both deletion and verification. Missing or incomplete counts block verification.
 Every path attributes events under one rule —
 persisted `$subjects` tags first, and for untagged (pre-tagging) events the store's
 `SubjectTagger` (or `mink.WithResolverTagger`) run over their decrypted plaintext, never

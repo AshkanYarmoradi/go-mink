@@ -83,7 +83,7 @@ err := encryption.Revoke(provider, "tenant-A")   // or provider.(Revocable).Revo
 | Provider | Revocation mechanism | Notes |
 |----------|---------------------|-------|
 | **local** | deletes/zeroes key material | testing only; immediate, permanent |
-| **AWS KMS** | `ScheduleKeyDeletion` (via `KMSRevocationClient`) | key is immediately unusable but **not yet destroyed**: `CancelKeyDeletion` can restore it until the pending window (7–30 days, `WithPendingDeletionWindow`) elapses. The provider reports it as `SoftRevoked` (still recoverable) via `RevocationState` until AWS completes the deletion, so `Verify` does not certify the erasure inside the window. Ids are resolved through `DescribeKey` **at call time**, so **stamp key ARNs, never aliases**: `RevokeKey("alias/x")` shreds whatever the alias points at *then*, re-pointing the alias later changes what `IsRevoked` answers, and a deleted alias is indistinguishable from a deleted key. `UnrevokeKey` (client implementing `KMSDeletionCanceller`) is state-driven and retryable — `CancelKeyDeletion` + `EnableKey` for a pending key, `EnableKey` alone for a key left merely disabled by an earlier half-finished restore, a no-op for an enabled key — and returns `*kms.KeyPermanentlyDeletedError` (`errors.Is` → `kms.ErrKeyPermanentlyDeleted` and `encryption.ErrKeyRevoked`) once the deletion has completed; the context-free revocation calls are bounded by `WithRevocationTimeout` (30s default) |
+| **AWS KMS** | `ScheduleKeyDeletion` (via `KMSRevocationClient`) | key is immediately unusable but **not yet destroyed**: `CancelKeyDeletion` can restore it until the pending window (7–30 days, `WithPendingDeletionWindow`) elapses. The provider reports it as `SoftRevoked` (still recoverable) via `RevocationState` until AWS completes the deletion, so `Verify` does not certify the erasure inside the window. Ids are resolved through `DescribeKey` **at call time**, so **stamp key ARNs, never aliases**: `RevokeKey("alias/x")` shreds whatever the alias points at *then*, re-pointing the alias later changes what `IsRevoked` answers, and a missing alias returns an error. For missing key IDs and ARNs, verification requires independent confirmation through `kms.KMSDeletionConfirmer`. `UnrevokeKey` (client implementing `KMSDeletionCanceller`) is state-driven and retryable — `CancelKeyDeletion` + `EnableKey` for a pending key, `EnableKey` alone for a key left merely disabled by an earlier half-finished restore, a no-op for an enabled key — and returns `*kms.KeyPermanentlyDeletedError` (`errors.Is` → `kms.ErrKeyPermanentlyDeleted` and `encryption.ErrKeyRevoked`) once the deletion has completed; the context-free revocation calls are bounded by `WithRevocationTimeout` (30s default) |
 | **Vault Transit** | `DeleteKey` (via `VaultRevocationClient`) | requires `deletion_allowed` on the key. Key names are validated before any request — non-empty, no `/`, no control bytes, not the whole segment `.` or `..`; anything else (spaces, `?`, `%`, non-ASCII, an inner `a..b`) is accepted and `url.PathEscape`d before the `VaultClient` sees it — so an untrusted tenant/subject id can never escape the Transit mount while existing key names keep decrypting. `RevokeKey`/`IsRevoked` are bounded by `vault.WithRevocationTimeout` (`DefaultRevocationTimeout` 30s) |
 
 KMS/Vault gain revocation through an **optional client sub-interface**, so the base
@@ -478,7 +478,7 @@ eraser := mink.NewDataEraser(store,
         mink.NewOutboxSubjectEraser(outboxStore),      // producing stream in fp.ExclusiveStreams()
         mink.NewIdempotencySubjectEraser(idempStore),  // aggregate_id in SubjectFootprintIDs
     ),
-    // mink.WithDerivedAggregateIDs(), // ONLY with globally unique aggregate ids (UUIDs) — see below
+    // mink.WithDerivedAggregateIDs(), // Check raw ID uniqueness and stream ID collisions below.
 )
 // res.SubjectStores reports what each erased (FootprintAware, SharedStreamsSkipped); a
 // per-store failure is non-fatal, but a failed or Skipped store — or one that had to skip
@@ -509,9 +509,15 @@ every footprint stream.
 correlation ids carry the aggregate id **without its type**, so a derived id collides across
 aggregate types: `"Order-123"` and `"User-123"` both derive `"123"`, and purging by it would
 delete *another* aggregate's — possibly another subject's — accountability rows and
-idempotency records. `SubjectFootprintIDs` therefore excludes them by default. When your
-aggregate ids are globally unique (UUIDs, or ids that embed their type) opt in with
-`mink.WithDerivedAggregateIDs()`, which switches the audit, saga and idempotency erasers to
+idempotency records. `SubjectFootprintIDs` therefore excludes them by default.
+
+Enable `mink.WithDerivedAggregateIDs()` only when raw aggregate IDs are globally
+unique and cannot equal unrelated full stream IDs or correlation IDs. This
+applies even to audit, saga and idempotency stores that normally hold only
+stream IDs. For example, deriving `"Order-1"` from `"User-Order-1"` could delete
+rows belonging to an unrelated stream named `"Order-1"`.
+
+The option switches the audit, saga and idempotency erasers to
 `mink.SubjectFootprintIDsWithDerived(subjectID, fp)` — the same set plus the id after the
 **first** `-` of each *exclusive* stream (`"User-u1"` → `"u1"`, `"Order-ord-42"` →
 `"ord-42"`). Custom `SubjectErasable` implementations choose between the two helpers
@@ -525,8 +531,7 @@ incomplete selectors places a store in `report.UncheckedStores` and
 and index purge. A count error fails `Verify` and leaves the certificate unverified.
 
 The audit, saga and idempotency erasers require `WithDerivedAggregateIDs` to attest a
-zero count. Enable it only if every target or correlation uses a stream ID or its
-globally unique raw aggregate ID. For unrelated business keys, supply a custom
+zero count. If the identifier guarantees above do not hold, supply a custom
 `SubjectErasable` and `SubjectResidualCounter` with an exact ownership mapping.
 Return `mink.ErrResidualCountUnsupported` when you cannot establish full coverage.
 
@@ -567,8 +572,13 @@ Providers accepting several names for one key must implement
 `encryption.KeyIdentityResolver`. The guards compare resolved identities and
 revoke the identity they checked. Providers without the interface must use
 unique, immutable IDs. New KMS events record the key returned by KMS.
-Guarded operations treat permanent deletion of an immutable key as complete.
-They reject historical mutable aliases and other resolution failures.
+Guarded operations treat confirmed permanent deletion of an immutable key as
+complete. A KMS lookup can fail in the wrong account or region. A missing key
+ID or ARN therefore returns an error unless the injected client implements
+`kms.KMSDeletionConfirmer` and verifies completed deletion against a trusted
+record for the original account and region. Return false for ambiguous IDs.
+Use full key ARNs and upgrade readers before switching writers to immutable
+references. The guards reject historical mutable aliases and other resolution failures.
 Establish the original key from trusted records before migrating
 such events. Ensure the operator can call `DescribeKey` for the scanned keys.
 

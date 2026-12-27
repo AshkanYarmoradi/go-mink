@@ -347,10 +347,12 @@ encoded key. The scope and command name stay visible up to the space available.
 `mink.EffectiveIdempotencyKey(cmdType, scope, key)` computes the exact key the middleware
 will store, for inspection or pre-seeding.
 
-When upgrading a store that accepted arbitrary unscoped keys, old records with
-scope-like prefixes have no reliable owner. Drain outstanding requests and let
-these entries expire, or migrate them from trusted ownership data before enabling
-the new encoding. Avoid mixing old and new middleware on the same store.
+Before upgrading, identify both scoped and unscoped legacy keys containing
+`:sha256:` anywhere, along with any records where an unscoped key could have
+collided with a scope-like prefix. Drain outstanding requests and let these
+entries expire, or migrate them using trusted ownership data and the original
+keys with `mink.EffectiveIdempotencyKey`. Avoid mixing old and new middleware
+on the same store.
 
 :::warning Idempotency keys must come from trusted input
 Derive idempotency keys from **authenticated / server-controlled** fields. If
