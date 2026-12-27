@@ -218,7 +218,7 @@ func New(adapter adapters.EventStoreAdapter, opts ...Option) *EventStore {
 // pairing (JSON serializer with any adapter; any serializer with the in-memory
 // adapter).
 func checkSerializerAdapterCompatible(s Serializer, adapter adapters.EventStoreAdapter) error {
-	jsonAdapter, ok := adapter.(adapters.JSONDataAdapter)
+	jsonAdapter, ok := adapters.Resolve[adapters.JSONDataAdapter](adapter)
 	if !ok || !jsonAdapter.RequiresJSONData() {
 		return nil
 	}
@@ -413,6 +413,12 @@ func withTrustedMetadata() AppendOption {
 // "$erasure_marker_subject" — is stored as supplied. The caller's map is never
 // mutated: sanitization copies it only when a reserved key is actually present.
 func (s *EventStore) Append(ctx context.Context, streamID string, events []interface{}, opts ...AppendOption) error {
+	return s.appendEvents(ctx, streamID, events, nil, nil, opts...)
+}
+
+// appendEvents is the single write pipeline for direct and routed events. A
+// legacy outbox can fail after commit, so bookkeeping follows the durable append.
+func (s *EventStore) appendEvents(ctx context.Context, streamID string, events []interface{}, agg Aggregate, outbox *EventStoreWithOutbox, opts ...AppendOption) error {
 	if s.serializerErr != nil {
 		return s.serializerErr
 	}
@@ -442,7 +448,10 @@ func (s *EventStore) Append(ctx context.Context, streamID string, events []inter
 		return ErrInvalidVersion
 	}
 
-	// Convert events to EventRecords
+	eventKind := "event"
+	if agg != nil {
+		eventKind = "aggregate event"
+	}
 	records := make([]adapters.EventRecord, len(events))
 	var subjectSet map[string]struct{} // nil (zero overhead) unless a subject index is wired
 	if s.subjectIndex != nil {
@@ -451,11 +460,11 @@ func (s *EventStore) Append(ctx context.Context, streamID string, events []inter
 	for i, event := range events {
 		eventData, err := SerializeEvent(s.serializer, event, config.metadata)
 		if err != nil {
-			return fmt.Errorf("mink: failed to serialize event %d: %w", i, err)
+			return fmt.Errorf("mink: failed to serialize %s %d: %w", eventKind, i, err)
 		}
 
 		if err := s.prepareEventDataWith(ctx, streamID, &eventData, config.trustedMetadata); err != nil {
-			return fmt.Errorf("mink: failed to prepare event %d: %w", i, err)
+			return fmt.Errorf("mink: failed to prepare %s %d: %w", eventKind, i, err)
 		}
 		s.collectSubjects(eventData.Metadata, subjectSet)
 
@@ -466,10 +475,24 @@ func (s *EventStore) Append(ctx context.Context, streamID string, events []inter
 		}
 	}
 
-	if _, err := s.adapter.Append(ctx, streamID, records, config.expectedVersion); err != nil {
+	var pending []*OutboxMessage
+	if outbox != nil {
+		var err error
+		pending, err = outbox.appendRecords(ctx, streamID, records, config.expectedVersion)
+		if err != nil {
+			return err
+		}
+	} else if _, err := s.adapter.Append(ctx, streamID, records, config.expectedVersion); err != nil {
 		return err
 	}
+
 	s.writeSubjectIndex(ctx, streamID, subjectSet)
+	if agg != nil {
+		markAggregateSaved(agg, config.expectedVersion+int64(len(events)))
+	}
+	if len(pending) > 0 {
+		return outbox.scheduleAfterCommit(ctx, pending)
+	}
 	return nil
 }
 
@@ -539,71 +562,32 @@ func (s *EventStore) LoadRaw(ctx context.Context, streamID string, fromVersion i
 // envelope, "$schema_version" and "$subjects" are library-derived, never
 // caller-supplied.
 func (s *EventStore) SaveAggregate(ctx context.Context, agg Aggregate) error {
+	return s.saveAggregate(ctx, agg, nil)
+}
+
+func (s *EventStore) saveAggregate(ctx context.Context, agg Aggregate, outbox *EventStoreWithOutbox) error {
 	if s.serializerErr != nil {
 		return s.serializerErr
 	}
 	if agg == nil {
 		return ErrNilAggregate
 	}
-
 	events := agg.UncommittedEvents()
 	if len(events) == 0 {
-		return nil // Nothing to save
+		return nil
 	}
-
-	// Optionally register these events' concrete types (WithAutoRegisterOnAppend) so a
-	// subsequent LoadAggregate in this process resolves them rather than dropping them.
-	s.autoRegisterEvents(events)
-
 	streamID := fmt.Sprintf("%s-%s", agg.AggregateType(), agg.AggregateID())
+	return s.appendEvents(ctx, streamID, events, agg, outbox, ExpectVersion(agg.Version()))
+}
 
-	// Convert events to EventRecords
-	records := make([]adapters.EventRecord, len(events))
-	var subjectSet map[string]struct{} // nil (zero overhead) unless a subject index is wired
-	if s.subjectIndex != nil {
-		subjectSet = make(map[string]struct{})
-	}
-	for i, event := range events {
-		eventData, err := SerializeEvent(s.serializer, event, Metadata{})
-		if err != nil {
-			return fmt.Errorf("mink: failed to serialize aggregate event %d: %w", i, err)
-		}
-
-		if err := s.prepareEventData(ctx, streamID, &eventData); err != nil {
-			return fmt.Errorf("mink: failed to prepare aggregate event %d: %w", i, err)
-		}
-		s.collectSubjects(eventData.Metadata, subjectSet)
-
-		records[i] = adapters.EventRecord{
-			Type:     eventData.Type,
-			Data:     eventData.Data,
-			Metadata: convertMetadataToAdapter(eventData.Metadata),
-		}
-	}
-
-	// Use aggregate version for optimistic concurrency
-	expectedVersion := agg.Version()
-
-	_, err := s.adapter.Append(ctx, streamID, records, expectedVersion)
-	if err != nil {
-		return err
-	}
-	s.writeSubjectIndex(ctx, streamID, subjectSet)
-
-	// Update aggregate version after successful save if it implements VersionSetter.
-	// New version = old version + number of events saved.
-	newVersion := expectedVersion + int64(len(events))
+func markAggregateSaved(agg Aggregate, version int64) {
 	if setter, ok := agg.(VersionSetter); ok {
-		setter.SetVersion(newVersion)
+		setter.SetVersion(version)
 	}
 	if ov, ok := agg.(originalVersionSetter); ok {
-		ov.setOriginalVersion(newVersion)
+		ov.setOriginalVersion(version)
 	}
-
-	// Clear uncommitted events after successful save
 	agg.ClearUncommittedEvents()
-
-	return nil
 }
 
 // LoadAggregate loads an aggregate's state by replaying its events.
@@ -847,7 +831,7 @@ func (s *EventStore) EncryptStoredEvent(ctx context.Context, stored StoredEvent)
 // ErrRewriteNotSupported); a no-op with zero overhead when no encryption is
 // configured.
 func (s *EventStore) ReEncryptStreamInPlace(ctx context.Context, streamID string) (int, []string, error) {
-	rw, ok := s.adapter.(adapters.EventRewriteAdapter)
+	rw, ok := adapters.Resolve[adapters.EventRewriteAdapter](s.adapter)
 	if !ok {
 		return 0, nil, ErrRewriteNotSupported
 	}
@@ -1141,27 +1125,15 @@ func (s *EventStore) RegisterUpcasters(upcasters ...Upcaster) error {
 	return nil
 }
 
-// LoadEventsFromPosition loads events starting from a global position.
+// LoadEventsFromPosition loads raw events strictly after a global position.
 // Returns ErrSubscriptionNotSupported if the adapter does not implement SubscriptionAdapter.
 // This is a helper method used by ProjectionEngine and ProjectionRebuilder.
 func (s *EventStore) LoadEventsFromPosition(ctx context.Context, fromPosition uint64, limit int) ([]StoredEvent, error) {
-	// Check if adapter supports subscription
-	subAdapter, ok := s.adapter.(adapters.SubscriptionAdapter)
-	if !ok {
+	subAdapter := resolveFeed(s.adapter)
+	if subAdapter == nil {
 		return nil, ErrSubscriptionNotSupported
 	}
-
-	events, err := subAdapter.LoadFromPosition(ctx, fromPosition, limit)
-	if err != nil {
-		return nil, err
-	}
-
-	// Convert adapters.StoredEvent to mink.StoredEvent
-	result := make([]StoredEvent, len(events))
-	for i, e := range events {
-		result[i] = convertStoredEventFromAdapter(e)
-	}
-	return result, nil
+	return subAdapter.LoadFromPosition(ctx, fromPosition, limit)
 }
 
 // FeedFilter selects events for a filtered load-from-position read by indexed axis
@@ -1175,7 +1147,7 @@ type FeedFilter = adapters.FeedFilter
 // ErrFilteredFeedNotSupported if the adapter does not implement FilteredFeedAdapter.
 // Results keep the LoadEventsFromPosition contract: ascending global position,
 // exclusive of fromPosition, bounded by limit, and (on the PostgreSQL adapter)
-// subject to the same gapless safe watermark. An empty filter is equivalent to
+// subject to the same committed-prefix checks. An empty filter is equivalent to
 // LoadEventsFromPosition.
 //
 // This is an introspection / ops / migration primitive for reading the raw event log
@@ -1184,7 +1156,7 @@ type FeedFilter = adapters.FeedFilter
 // metadata) or for application reads, project a read model instead.
 func (s *EventStore) LoadEventsFromPositionFiltered(ctx context.Context, fromPosition uint64, limit int, filter FeedFilter) ([]StoredEvent, error) {
 	// Check if adapter supports filtered feed reads
-	filterAdapter, ok := s.adapter.(adapters.FilteredFeedAdapter)
+	filterAdapter, ok := adapters.Resolve[adapters.FilteredFeedAdapter](s.adapter)
 	if !ok {
 		return nil, ErrFilteredFeedNotSupported
 	}

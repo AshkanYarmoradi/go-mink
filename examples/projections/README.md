@@ -2,7 +2,7 @@
 
 > Build queryable read models from events using inline (synchronous) and live (real-time) projections.
 
-Event sourcing stores the *history* of changes, but applications usually need to *query* current state. This example shows how the projection engine turns an event stream into read models: an inline projection that updates a queryable `OrderSummary` synchronously (strong consistency), and a live projection that pushes real-time updates to a dashboard channel.
+Event sourcing stores the *history* of changes, but applications usually need to *query* current state. This example shows how the projection engine turns an event stream into read models: an inline projection that updates a queryable `OrderSummary` synchronously after an explicit call, and a live projection that pushes real-time updates to a dashboard channel.
 
 ## What this demonstrates
 
@@ -11,6 +11,8 @@ Event sourcing stores the *history* of changes, but applications usually need to
 - **Read model repository** — `mink.NewInMemoryRepository` stores `OrderSummary` documents keyed by `OrderID`, with `Insert`/`Update` from the projection and `Get`/`Find`/`Count` for queries.
 - **Checkpoints** — `memory.NewCheckpointStore` tracks projection progress, wired into the engine with `mink.WithCheckpointStore`.
 - **Projection status** — `engine.GetAllStatuses` reports each projection's `Name` and `State`.
+
+The example invokes the engine after persistence. A failed view update cannot roll back that append. Design the handler to tolerate replay.
 
 ## Running
 

@@ -65,7 +65,7 @@ func (r *InMemoryRepository[T]) updateRow(ctx context.Context, id string, guard 
 	}
 	*row = *next
 	if snapshot {
-		return copyBackfillModel(row), nil
+		return copyModel(row), nil
 	}
 	return next, nil
 }

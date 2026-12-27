@@ -28,16 +28,22 @@ Load: Snapshot(v5) + Events [6, 7, 8, 9, 10]
 
 ### When to Snapshot
 
+Measure replay latency first. If you need snapshots, save the persisted state through an `adapters.SnapshotAdapter` after a successful save. Choose a stable state representation that your application can restore.
+
 ```go
-// Every N events
-if order.Version() % 100 == 0 {
-    snapshotStore.Save(ctx, Snapshot{
-        AggregateID: order.AggregateID(),
-        Version:     order.Version(),
-        State:       serialize(order),
-    })
+if order.Version() > 0 && order.Version()%100 == 0 {
+    data, err := json.Marshal(order)
+    if err != nil {
+        return err
+    }
+    streamID := order.AggregateType() + "-" + order.AggregateID()
+    if err := adapter.SaveSnapshot(ctx, streamID, order.Version(), data); err != nil {
+        return err
+    }
 }
 ```
+
+`LoadAggregate` replays the stream from the beginning. To use a snapshot, load it with `adapter.LoadSnapshot(ctx, streamID)`, restore the state and version, then apply events from `store.LoadFrom(ctx, streamID, snapshot.Version)` in order. Set the aggregate version to the last applied version. Fall back to full replay if a snapshot is missing or incompatible.
 
 ---
 
@@ -49,7 +55,9 @@ if order.Version() % 100 == 0 {
 func ExecuteWithRetry(ctx context.Context, id string, action func(*Order) error) error {
     for attempt := 0; attempt < 3; attempt++ {
         order := NewOrder(id)
-        store.LoadAggregate(ctx, order)
+        if err := store.LoadAggregate(ctx, order); err != nil {
+            return err
+        }
 
         if err := action(order); err != nil {
             return err  // Business error
@@ -111,10 +119,10 @@ func (o *Order) ApplyEvent(event interface{}) error {
 ```go
 func HealthCheck(engine *mink.ProjectionEngine) http.HandlerFunc {
     return func(w http.ResponseWriter, r *http.Request) {
-        for _, name := range engine.ProjectionNames() {
-            status := engine.GetStatus(name)
+        for _, status := range engine.GetAllStatuses() {
             if status.State == mink.ProjectionStateFaulted {
                 w.WriteHeader(http.StatusServiceUnavailable)
+                return
             }
         }
     }
@@ -133,12 +141,7 @@ func HealthCheck(engine *mink.ProjectionEngine) http.HandlerFunc {
 
 ### Recovery
 
-```bash
-# Lost read model? Reset checkpoint and rebuild
-psql -c "DELETE FROM checkpoints WHERE projection_name = 'OrderList'"
-psql -c "TRUNCATE order_list"
-# Restart - projection rebuilds automatically
-```
+Stop the affected workers. Reset the target read model and its matching checkpoint together in the correct schema. Restart the projection from the beginning and compare the rebuilt rows against the source before serving reads.
 
 ---
 
@@ -148,12 +151,12 @@ psql -c "TRUNCATE order_list"
 
 - [ ] PostgreSQL adapter with connection pooling
 - [ ] All events registered
-- [ ] Snapshots for high-traffic aggregates
+- [ ] Snapshot restore tested if snapshots are enabled
 - [ ] Checkpoint store configured
 - [ ] Metrics exposed
 - [ ] Health check endpoints
 - [ ] Backup strategy
-- [ ] Audit logging enabled (immutable compliance trail of every command)
+- [ ] Audit logging, failure handling and retention policy verified
 
 ### Monitoring
 

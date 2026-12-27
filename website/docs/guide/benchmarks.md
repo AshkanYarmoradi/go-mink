@@ -133,7 +133,7 @@ make benchmark-quick
 
 ## Adding Benchmarks for a New Adapter
 
-Adding benchmarks for a new adapter requires just three steps:
+First run the [stream contract suite](/docs/guide/implementing-an-adapter). Benchmark a fresh fixture with its durability settings, server version, topology, pool size, data size and concurrency recorded. Check for skipped infrastructure tests and report latency distributions alongside throughput. The historical numbers above are examples, not latency guarantees.
 
 ### 1. Create a benchmark test file
 
@@ -199,6 +199,6 @@ adapters/memory/benchmark_test.go      # ~25 lines, wires factory to Run/RunScal
 adapters/postgres/benchmark_test.go    # ~35 lines, wires factory to Run/RunScale
 ```
 
-The shared suite operates at the `adapters.EventStoreAdapter` level with pre-serialized `adapters.EventRecord` values. This avoids importing the root `mink` package (which would create an import cycle) while measuring pure adapter I/O throughput.
+The shared suite operates at the `adapters.EventStoreAdapter` level with pre-serialized `adapters.EventRecord` values. This measures adapter operations without the root store's serialization or command pipeline.
 
 Each adapter provides an `AdapterBenchmarkFactory` that knows how to create, configure, and clean up adapter instances. The `Skip` function allows adapters to skip benchmarks when required infrastructure is unavailable.

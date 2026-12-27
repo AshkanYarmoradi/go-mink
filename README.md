@@ -28,18 +28,12 @@
 
 ---
 
-`go-mink` lets you build event-sourced systems in Go without the usual boilerplate. Instead of storing *current state*, it stores every change as an immutable event and rebuilds state by replaying them — giving you a perfect audit log, time travel, and read models for free. It's inspired by [MartenDB](https://martendb.io/) for .NET and ships with everything you need to go from prototype to production: a pluggable event store, a CQRS command bus, projections, sagas, an outbox, field-level encryption, and a full GDPR toolkit.
-
-```go
-// Model your domain as events — go-mink handles the rest.
-order := NewOrder("order-123")
-order.Create("customer-456")
-order.AddItem("SKU-001", 2, 29.99)
-
-store.SaveAggregate(ctx, order)              // append events, optimistic concurrency
-loaded := NewOrder("order-123")
-store.LoadAggregate(ctx, loaded)             // rebuild state by replaying events
-```
+`go-mink` is a Go library for event sourcing and CQRS. It stores events in
+versioned streams and can rebuild aggregates by replay. Applications choose
+when to update read models, deliver messages and run governance operations.
+See the [package map](website/docs/getting-started/architecture.md),
+[adapter contract](website/docs/guide/implementing-an-adapter.md) and
+[implementation review](website/docs/advanced/architecture-review.md).
 
 > **Why "go-mink"?** Marten (the animal) inspired the .NET library's name, so we picked the mink — another member of the *Mustelidae* family — for its Go cousin. 🦫
 
@@ -61,41 +55,42 @@ store.LoadAggregate(ctx, loaded)             // rebuild state by replaying event
 
 ## Why Event Sourcing?
 
-Traditional CRUD apps overwrite data — the moment you `UPDATE` a row, the previous state is gone. Event sourcing keeps the *entire history* as an append-only log of facts. That single change unlocks a lot:
+Use event sourcing when the sequence of business decisions matters. An order
+stream can explain which items were added and when an order shipped. Several
+read models can derive different views from the same history.
 
-- **🕰️ Complete audit trail** — every state change is a durable, timestamped fact. Answer "who changed what, when, and why?" without bolt-on logging.
-- **⏪ Time travel & debugging** — replay a stream to any point in time to see exactly how a bug happened.
-- **📊 Purpose-built read models** — project the same events into as many optimized query models as you need (CQRS), and rebuild them from scratch whenever your requirements change.
-- **🔌 Natural integration** — events are a first-class integration point. Publish them reliably to Kafka, webhooks, or SNS with the built-in outbox.
-- **🔐 Compliance by design** — with field-level encryption, crypto-shredding, and a GDPR erasure/export toolkit, "right to be forgotten" is a feature, not a project.
-
-The catch is usually the plumbing: optimistic concurrency, serialization, schema evolution, projection checkpoints, idempotency, sagas. **go-mink is that plumbing** — production-tested, pluggable, and zero-overhead when a feature is unused — so you can focus on your domain.
+Rebuilding a view depends on the events you kept, the schemas you can still
+read and the correctness of your replay cursor. Record actor and reason when
+you need them. Plan for duplicate delivery, schema evolution, retention and
+the effect of encryption key retirement on replay.
 
 > New to the pattern? Start with the [Introduction](https://go-mink.dev/docs/getting-started/introduction) and the [8-part Blog Series](https://go-mink.dev/docs/blog-series/introduction).
 
 ## Features
 
-Everything below is included, works together, and is covered by tests (**CI enforces 90% coverage**).
+Check the [capability matrix](website/docs/core/adapters.md) before combining
+optional features. PostgreSQL event data requires JSON. Binary serializers
+also cannot use JSON field encryption.
 
 | Area | What you get |
 |------|--------------|
-| 🎯 **Event Store** | Append-only storage, optimistic concurrency, global ordering, snapshots, catch-up subscriptions, **filtered feed reads** (by type / stream / category) |
-| 🔌 **Adapters** | Production **PostgreSQL** adapter and an **in-memory** adapter for tests — swap with one line |
+| 🎯 **Event Store** | Versioned streams, optimistic concurrency, global positions, snapshots, catch-up subscriptions, **filtered feed reads** (by type / stream / category) |
+| 🔌 **Adapters** | Production **PostgreSQL** adapter and an **in-memory** adapter for tests — compare [supported operations](website/docs/core/adapters.md) |
 | 🧱 **Aggregates** | `AggregateBase` with event application & uncommitted-event tracking |
 | 📋 **Command Bus** | Full CQRS dispatch with a composable **middleware** pipeline |
 | 🧩 **Middleware** | Validation, recovery, logging, correlation/causation IDs, idempotency, timeout, metrics, tracing, audit |
-| 📖 **Projections** | Inline (strong), async (eventual), and live (real-time) projections with checkpoints, pause/resume & rebuild |
+| 📖 **Projections** | Explicit inline and live delivery, asynchronous polling, checkpoints and rebuilds |
 | 📊 **Read Models** | Generic repository + fluent query builder (filter/order/paginate) over memory or PostgreSQL |
-| 🔁 **Sagas** | Process managers for long-running workflows with automatic **compensation** and timeouts |
-| 📤 **Outbox** | Transactional outbox for reliable publishing to **Webhook · Kafka · SNS**, with retry & dead-letter |
-| 🔄 **Versioning** | Schema evolution via **upcasting** (zero DB migration) + a schema-compatibility registry |
+| 🔁 **Sagas** | Process managers for long-running workflows with application-defined compensation and optional timeouts |
+| 📤 **Outbox** | Optional atomic scheduling with compatible stores and delivery to **Webhook · Kafka · SNS**, with retry & dead-letter |
+| 🔄 **Versioning** | Event schema evolution via **upcasting** + a schema-compatibility registry |
 | 📦 **Serializers** | JSON (default), **MessagePack**, and **Protobuf** |
 | 🔐 **Encryption** | Field-level encryption via **AWS KMS · HashiCorp Vault · local AES-256-GCM** (envelope encryption, per-tenant keys) |
 | 🧹 **GDPR Toolkit** | Data **export** (Art. 15/20), **erasure** (Art. 17) via crypto-shredding, **retention** policies, **anonymization**, subject discovery |
-| 📝 **Audit Logging** | Immutable, queryable audit trail of every command (who/what/when/outcome) |
+| 📝 **Audit Logging** | Optional command auditing with queryable stores and configurable redaction |
 | 📈 **Observability** | First-class **Prometheus** metrics and **OpenTelemetry** tracing |
 | 🛠️ **CLI** | `mink` — project init, code generation, migrations, projection / stream / feed inspection, diagnostics, GDPR ops |
-| 🧪 **Testing** | BDD fixtures, event assertions, projection/saga test harnesses, and Docker test containers |
+| 🧪 **Testing** | BDD fixtures, event assertions, projection/saga test harnesses, and fixtures for running services |
 
 ## Installation
 
@@ -150,15 +145,24 @@ func NewOrder(id string) *Order {
 	return o
 }
 
-func (o *Order) Create(customerID string) {
-	o.Apply(OrderCreated{OrderID: o.AggregateID(), CustomerID: customerID})
+func (o *Order) Create(customerID string) error {
+	return o.record(OrderCreated{OrderID: o.AggregateID(), CustomerID: customerID})
 }
 
-func (o *Order) AddItem(sku string, qty int) {
-	o.Apply(ItemAdded{OrderID: o.AggregateID(), SKU: sku, Qty: qty})
+func (o *Order) AddItem(sku string, qty int) error {
+	return o.record(ItemAdded{OrderID: o.AggregateID(), SKU: sku, Qty: qty})
 }
 
-// ApplyEvent mutates state — called both for new and replayed events.
+// Apply records a pending event. ApplyEvent updates the aggregate state.
+func (o *Order) record(event any) error {
+	if err := o.ApplyEvent(event); err != nil {
+		return err
+	}
+	o.Apply(event)
+	return nil
+}
+
+// Replay calls ApplyEvent without recording another pending event.
 func (o *Order) ApplyEvent(event interface{}) error {
 	switch e := event.(type) {
 	case OrderCreated:
@@ -172,12 +176,17 @@ func (o *Order) ApplyEvent(event interface{}) error {
 func main() {
 	ctx := context.Background()
 	store := mink.New(memory.NewAdapter())
+	defer store.Close()
 	store.RegisterEvents(OrderCreated{}, ItemAdded{})
 
 	// Write: emit events and persist them.
 	order := NewOrder("order-123")
-	order.Create("customer-456")
-	order.AddItem("SKU-001", 2)
+	if err := order.Create("customer-456"); err != nil {
+		panic(err)
+	}
+	if err := order.AddItem("SKU-001", 2); err != nil {
+		panic(err)
+	}
 	if err := store.SaveAggregate(ctx, order); err != nil {
 		panic(err)
 	}
@@ -193,19 +202,32 @@ func main() {
 }
 ```
 
-**Going to production?** Swap the adapter — everything else stays the same:
+**Using PostgreSQL** requires an explicit initialization step. Supply a
+connection string, check setup errors and close the store on shutdown.
 
 ```go
-adapter, _ := postgres.NewAdapter("postgres://localhost/mydb")
-defer adapter.Close()
-store := mink.New(adapter)
+func openStore(ctx context.Context, connStr string) (*mink.EventStore, error) {
+    adapter, err := postgres.NewAdapter(connStr)
+    if err != nil {
+        return nil, err
+    }
+    store := mink.New(adapter)
+    if err := store.Initialize(ctx); err != nil {
+        _ = store.Close()
+        return nil, err
+    }
+    store.RegisterEvents(OrderCreated{}, ItemAdded{})
+    return store, nil
+}
 ```
 
-The PostgreSQL adapter auto-creates its schema (`streams` + `events`, plus `snapshots`/`checkpoints`) on first use. See the [Event Store guide](https://go-mink.dev/docs/core/event-store).
+The core tables and companion stores have separate lifecycle requirements.
+Check the [adapter capabilities](website/docs/core/adapters.md) before
+switching backends or adding instrumentation wrappers.
 
 ## How It Fits Together
 
-Commands flow through a middleware pipeline into handlers that load aggregates and emit events. The event store is the source of truth; projections, sagas, and the outbox all react to the same durable log.
+Commands flow through a middleware pipeline into handlers that load aggregates and emit events. The projection engine and sagas need explicit setup. The outbox processor reads scheduled messages from an outbox store.
 
 ```mermaid
 flowchart LR
@@ -217,9 +239,9 @@ flowchart LR
     BUS --> H[Handlers]
     H --> AGG[Aggregates]
     AGG -- events --> ES[(Event Store<br/>optimistic concurrency)]
-    ES --> PE[Projection Engine]
+    ES -->|async catch-up| PE[Projection Engine]
     ES --> SM[Saga Manager]
-    ES --> OP[Outbox Processor]
+    ES -->|optional scheduling| OS[(Outbox store)] --> OP[Outbox Processor]
     PE --> RM[(Read Models)]
     SM -- compensation --> BUS
     OP --> EXT[Kafka · Webhooks · SNS]
@@ -230,17 +252,19 @@ flowchart LR
 - **Event Store** appends events with optimistic concurrency and replays them ([`store.go`](store.go)).
 - **Projection Engine** builds read models — inline, async, or live ([`projection_engine.go`](projection_engine.go)).
 - **Saga Manager** orchestrates multi-step workflows and compensates on failure ([`saga_manager.go`](saga_manager.go)).
-- **Outbox Processor** reliably publishes events to external systems ([`outbox_processor.go`](outbox_processor.go)).
+- **Outbox Processor** sends scheduled messages to external systems and retries failures ([`outbox_processor.go`](outbox_processor.go)).
 
 Full write-up in the [Architecture guide](https://go-mink.dev/docs/getting-started/architecture).
 
 ## Guided Tour
 
+These excerpts show individual integration points. The linked examples contain the surrounding types, imports and setup.
+
 <details>
 <summary><b>⚙️ CQRS with the Command Bus</b></summary>
 
 ```go
-// Commands are validated, deduplicated intents.
+// Middleware handles validation and idempotency for this bus.
 type CreateOrder struct {
 	mink.CommandBase
 	CustomerID string `json:"customerId"`
@@ -259,13 +283,12 @@ bus.Use(mink.RecoveryMiddleware())        // panics → errors
 bus.Use(mink.ValidationMiddleware())      // reject invalid commands
 bus.Use(mink.CorrelationIDMiddleware(nil))
 
-// Idempotency: the same command is processed exactly once.
+// Reuse a recorded result while the scoped idempotency key remains valid.
 idem := memory.NewIdempotencyStore()
 bus.Use(mink.IdempotencyMiddleware(mink.DefaultIdempotencyConfig(idem)))
 
 bus.RegisterFunc("CreateOrder", func(ctx context.Context, cmd mink.Command) (mink.CommandResult, error) {
-	c := cmd.(CreateOrder)
-	// load aggregate, run domain logic, save events...
+	// Replace this stub with a handler that loads and saves the aggregate.
 	return mink.NewSuccessResult("order-123", 1), nil
 })
 
@@ -278,6 +301,8 @@ See the [`cqrs`](examples/cqrs) example and the [Advanced Patterns guide](https:
 <details>
 <summary><b>📖 Projections & Read Models</b></summary>
 
+Register a projection and arrange delivery. For inline projections, call `ProcessInlineProjections` with stored events. If it fails after the append, the events remain committed. Query the resulting view through its repository.
+
 ```go
 type OrderSummary struct {
 	OrderID   string
@@ -286,30 +311,14 @@ type OrderSummary struct {
 	Total     float64
 }
 
-type OrderSummaryProjection struct {
-	mink.ProjectionBase
-	repo *mink.InMemoryRepository[OrderSummary]
+func pending(ctx context.Context, repo *mink.InMemoryRepository[OrderSummary]) ([]*OrderSummary, error) {
+	query := mink.NewQuery().
+		Where("Status", mink.FilterOpEq, "Pending").
+		OrderByDesc("Total").
+		WithLimit(10).
+		Build()
+	return repo.Find(ctx, query)
 }
-
-func (p *OrderSummaryProjection) Apply(ctx context.Context, e mink.StoredEvent) error {
-	// transform events into read-model updates...
-	return nil
-}
-
-engine := mink.NewProjectionEngine(store, mink.WithCheckpointStore(memory.NewCheckpointStore()))
-engine.RegisterInline(&OrderSummaryProjection{repo: repo})
-engine.Start(ctx)
-defer engine.Stop(ctx)
-
-// Query with the fluent builder.
-orders, _ := repo.Find(ctx, mink.NewQuery().
-	Where("Status", mink.FilterOpEq, "Pending").
-	OrderByDesc("Total").
-	WithLimit(10))
-
-// Rebuild from scratch whenever requirements change.
-mink.NewProjectionRebuilder(store, checkpointStore).
-	RebuildInline(ctx, projection, mink.RebuildOptions{BatchSize: 1000})
 ```
 
 See the [`projections`](examples/projections) example and the [Read Models guide](https://go-mink.dev/docs/core/read-models).
@@ -318,26 +327,11 @@ See the [`projections`](examples/projections) example and the [Read Models guide
 <details>
 <summary><b>🔁 Sagas / Process Managers</b></summary>
 
-Orchestrate multi-step workflows that span aggregates, with automatic compensation when a step fails.
-
-```go
-type OrderFulfillmentSaga struct {
-	mink.SagaBase
-	PaymentID   string
-	ShipmentID  string
-}
-
-// React to events by emitting the next command; compensate on failure.
-func (s *OrderFulfillmentSaga) HandleEvent(ctx context.Context, e mink.StoredEvent) ([]mink.Command, error) {
-	switch e.Type {
-	case "OrderPlaced":
-		return []mink.Command{ProcessPayment{...}}, nil
-	case "PaymentFailed":
-		return []mink.Command{CancelOrder{...}}, nil // compensation
-	}
-	return nil, nil
-}
-```
+A saga decides what to do when a workflow succeeds or fails. Implement
+`HandleEvent` to return the next commands and `Compensate` for corrective
+actions. A refund is a new operation that can itself fail. Make those commands
+idempotent and [check the resume boundary](website/docs/advanced/architecture-review.md)
+when recovering from an interruption.
 
 See the [`sagas`](examples/sagas) example and the [Sagas section](https://go-mink.dev/docs/advanced/advanced-patterns).
 </details>
@@ -346,29 +340,40 @@ See the [`sagas`](examples/sagas) example and the [Sagas section](https://go-min
 <summary><b>📤 Outbox — reliable publishing to Kafka / Webhooks / SNS</b></summary>
 
 ```go
+store := mink.New(memory.NewAdapter())
+defer store.Close()
+store.RegisterEvents(OrderCreated{})
 outboxStore := memory.NewOutboxStore()
 es := mink.NewEventStoreWithOutbox(store, outboxStore, []mink.OutboxRoute{
 	{EventTypes: []string{"OrderCreated"}, Destination: "webhook:https://partner.example.com/events"},
-	{Destination: "kafka:all-events"}, // every event
 })
+event := OrderCreated{OrderID: "123", CustomerID: "456"}
+if err := es.Append(ctx, "Order-123", []any{event}, mink.ExpectVersion(mink.NoStream)); err != nil {
+	return err
+}
 
-// Events and outbox messages are written atomically.
-es.Append(ctx, "Order-123", []interface{}{OrderCreated{OrderID: "123"}})
-
-// A background processor delivers them with retry + dead-letter.
 processor := mink.NewOutboxProcessor(outboxStore,
 	mink.WithPublisher(webhook.New()),
 	mink.WithPollInterval(time.Second),
 )
-processor.Start(ctx)
+if err := processor.Start(ctx); err != nil {
+	return err
+}
 defer processor.Stop(ctx)
+// Wait for service shutdown.
+<-ctx.Done()
 ```
 
-Publishers: [`outbox/webhook`](outbox/webhook), [`outbox/kafka`](outbox/kafka), [`outbox/sns`](outbox/sns).
+This example uses process-local storage. For durable atomic scheduling, use a
+PostgreSQL outbox constructed from the same pool and check
+`adapters.Resolve[adapters.OutboxAppender](store.Adapter())`. Without that capability, scheduling can fail after
+the append commits. Delivery can repeat. Make receivers idempotent.
+
+Publishers include [`outbox/webhook`](outbox/webhook), [`outbox/kafka`](outbox/kafka), [`outbox/sns`](outbox/sns).
 </details>
 
 <details>
-<summary><b>🔄 Event Versioning & Upcasting (zero DB migration)</b></summary>
+<summary><b>🔄 Event Versioning & Upcasting</b></summary>
 
 ```go
 // Upcast v1 → v2 by adding a default Currency field.
@@ -379,13 +384,20 @@ func (u orderCreatedV1ToV2) FromVersion() int  { return 1 }
 func (u orderCreatedV1ToV2) ToVersion() int    { return 2 }
 func (u orderCreatedV1ToV2) Upcast(data []byte, m mink.Metadata) ([]byte, error) {
 	var obj map[string]interface{}
-	json.Unmarshal(data, &obj)
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return nil, errors.New("expected an order object")
+	}
 	obj["currency"] = "USD"
 	return json.Marshal(obj)
 }
 
 chain := mink.NewUpcasterChain()
-chain.Register(orderCreatedV1ToV2{})
+if err := chain.Register(orderCreatedV1ToV2{}); err != nil {
+	return err
+}
 store := mink.New(adapter, mink.WithUpcasters(chain))
 // Old events are upcasted transparently on Load — the schema version lives in metadata.
 ```
@@ -397,53 +409,42 @@ See the [`versioning`](examples/versioning) example and the [Versioning guide](h
 <summary><b>🔐 Field-Level Encryption & Crypto-Shredding</b></summary>
 
 ```go
-provider, _ := local.New(local.WithKey("master-1", myKey)) // KMS/Vault in production
+provider, err := local.New(local.WithKey("dev", myKey)) // 32 bytes
+if err != nil {
+	return err
+}
 defer provider.Close()
-
 encConfig := mink.NewFieldEncryptionConfig(
 	mink.WithEncryptionProvider(provider),
-	mink.WithDefaultKeyID("master-1"),
+	mink.WithDefaultKeyID("dev"),
 	mink.WithEncryptedFields("CustomerCreated", "email", "phone", "ssn"),
-	mink.WithTenantKeyResolver(func(tenantID string) string { return "tenant-" + tenantID }),
 )
-
 store := mink.New(adapter, mink.WithFieldEncryption(encConfig))
-// PII is encrypted at rest and decrypted transparently on load.
-// Revoking a key makes that data permanently unrecoverable — GDPR crypto-shredding.
-store.EncryptionConfig().RevokeKey("tenant-42")
 ```
 
-Providers: [`encryption/local`](encryption/local), [`encryption/kms`](encryption/kms), [`encryption/vault`](encryption/vault). See the [Security guide](https://go-mink.dev/docs/advanced/security).
+Use a development key only for local testing. Revocation affects all events
+sharing the key. Inventory those events and check the provider's recovery
+window and any other key copies before treating data as unrecoverable.
+
+Providers include [`encryption/local`](encryption/local), [`encryption/kms`](encryption/kms), [`encryption/vault`](encryption/vault). See the [Security guide](https://go-mink.dev/docs/advanced/security).
 </details>
 
 <details>
 <summary><b>🧹 GDPR — Export, Erasure & Retention</b></summary>
 
-go-mink treats data governance as a first-class concern.
+The application identifies the subject, chooses the data to export and
+authorizes erasure. Configure `NewDataEraser` with a subject resolver, a
+shared-key guard and the affected stores. Inspect partial results and run
+`Verify` against the intended scope. External copies need their own checks.
+
+Preview a retention policy before authorizing any key changes.
 
 ```go
-// Right to access / portability (Article 15 & 20)
-exporter := mink.NewDataExporter(store)
-result, _ := exporter.Export(ctx, mink.ExportRequest{
-	SubjectID: "user-123",
-	Filter:    mink.FilterByUserID("user-123"),
-})
-
-// Right to erasure (Article 17) — one call: revoke keys, redact read models,
-// run external-PII hooks, and emit a verifiable erasure certificate.
-eraser := mink.NewDataEraser(store,
-	mink.WithEraseSubjectResolver(resolver),
-	mink.WithSharedKeyGuard(),                 // don't nuke a shared tenant key
-	mink.WithReadModelRedactor(readModels...),
-	mink.WithSubjectStore(mink.NewAuditSubjectEraser(auditStore)),
-)
-res, _ := eraser.Erase(ctx, mink.ErasureRequest{SubjectID: "user-123"})
-
-// Scheduled retention: shred / redact / anonymize by age, category, or tenant.
 rm := mink.NewRetentionManager(store, []mink.RetentionPolicy{
 	{Name: "shred-old-pii", Category: "user", MaxAge: 365 * 24 * time.Hour, Action: mink.ActionShred},
 })
-report, _ := rm.Apply(ctx)
+report, err := rm.DryRun(ctx)
+// Check err, report.Errors and the proposed keys before considering Apply.
 ```
 
 Explore [`export`](examples/export) & [`encryption`](examples/encryption), or read the [Security & GDPR guide](https://go-mink.dev/docs/security). The `mink gdpr` CLI can `discover`, `verify`, `erase`, and dry-run `retain`.
@@ -457,9 +458,9 @@ auditStore := memory.NewAuditStore() // PostgreSQL store for production
 bus.Use(mink.AuditMiddleware(mink.DefaultAuditConfig(auditStore)))
 
 ctx = mink.WithActor(ctx, "alice@example.com")
-bus.Dispatch(ctx, cmd) // records who/what/when/outcome, immutably
+result, err := bus.Dispatch(ctx, cmd)
 
-entries, _ := auditStore.Find(ctx, mink.AuditQuery{CommandType: "WithdrawFunds"})
+entries, queryErr := auditStore.Find(ctx, mink.AuditQuery{CommandType: "WithdrawFunds"})
 ```
 
 See the [`audit`](examples/audit) example and the [Audit Logging guide](https://go-mink.dev/docs/advanced/audit-logging).
@@ -486,14 +487,15 @@ See the [`metrics`](examples/metrics) & [`tracing`](examples/tracing) examples.
 
 ```go
 // BDD-style aggregate tests: Given → When → Then
-bdd.Given(t, NewOrder("order-123")).
+order := NewOrder("order-123")
+bdd.Given(t, order).
 	When(func() error { return order.Create("customer-456") }).
 	Then(OrderCreated{OrderID: "order-123", CustomerID: "customer-456"})
 
 // Fluent event assertions
 assertions.AssertEventTypes(t, events, "OrderCreated", "ItemAdded")
 
-// Real PostgreSQL in tests via containers
+// Connect to an already running PostgreSQL instance.
 container := containers.StartPostgres(t)
 db := container.MustDB(ctx)
 ```
@@ -503,7 +505,9 @@ See the [`bdd-testing`](examples/bdd-testing) example and the [Testing guide](ht
 
 ## Examples
 
-Fifteen runnable, self-contained examples live in [`examples/`](examples/) — each with its own README. Most need **zero infrastructure** (`go run ./examples/<name>`); two use PostgreSQL via `docker compose`.
+Run `go run ./examples/<name>` for the programs or `go test ./examples/bdd-testing`
+for the test suite. See [examples](examples/) for setup. The two examples
+marked 🐘 need PostgreSQL.
 
 | Example | Demonstrates | Infra |
 |---------|--------------|:-----:|
@@ -511,9 +515,11 @@ Fifteen runnable, self-contained examples live in [`examples/`](examples/) — e
 | [cqrs](examples/cqrs) | Command bus + full middleware pipeline | — |
 | [cqrs-postgres](examples/cqrs-postgres) | CQRS backed by PostgreSQL | 🐘 |
 | [projections](examples/projections) | Inline & live read models, query builder | — |
+| [feed-filter](examples/feed-filter) | Filter global events by stream, category or type | — |
 | [sagas](examples/sagas) | Process manager with compensation | — |
 | [versioning](examples/versioning) | Schema evolution via upcasting (v1→v2→v3) | — |
 | [encryption](examples/encryption) | Field-level encryption + crypto-shredding | — |
+| [reencrypt-inplace](examples/reencrypt-inplace) | Controlled rewrite of stored event data | — |
 | [export](examples/export) | GDPR data export strategies | — |
 | [audit](examples/audit) | Command audit-logging middleware | — |
 | [metrics](examples/metrics) | Prometheus instrumentation | — |
@@ -527,14 +533,9 @@ New here? Read [`basic`](examples/basic) → [`cqrs`](examples/cqrs) → [`proje
 
 ## Performance
 
-go-mink is benchmarked on every commit with a shared adapter benchmark suite. Representative figures from CI (`ubuntu-latest`):
-
-| Adapter | Append (single) | Append (batch 100) | Load (1000 events) | Concurrent (8 workers) |
-|---------|-----------------|--------------------|--------------------|------------------------|
-| **Memory** | ~2.5M events/sec | ~6M events/sec | ~60M events/sec | ~1.5M events/sec |
-| **PostgreSQL** | ~5K events/sec | ~30K events/sec | ~300K events/sec | ~15K events/sec |
-
-Scale tests: the memory adapter processes **1M events** in under a second; the PostgreSQL adapter handles **100K events** with p99 append latency under 2 ms.
+CI runs the shared adapter benchmarks on memory and PostgreSQL. Compare
+like-for-like server, durability, pooling and workload settings. Report
+throughput, latency percentiles and failed operations together.
 
 ```bash
 make benchmark-adapters      # memory adapter (no infra)
@@ -558,9 +559,11 @@ Full documentation lives at **[go-mink.dev](https://go-mink.dev)**.
 
 ## Project Status
 
-**Current release: [v1.0.0](CHANGELOG.md) — stable.** All core features are complete and the public API is stable under [Semantic Versioning](https://semver.org/). Active development continues on the `develop` branch (see the [roadmap](https://go-mink.dev/docs/roadmap) and [CHANGELOG](CHANGELOG.md)).
-
-Releases are automated: every merge to `develop` publishes a release candidate (`v1.0.4-rc.1`, …), and merging `develop` into `main` cuts the next stable release. Opt into an RC with `go get go-mink.dev@v1.0.4-rc.1`.
+See [GitHub releases](https://github.com/AshkanYarmoradi/go-mink/releases)
+for published tags and [the roadmap](website/docs/roadmap.md) for priorities.
+Development targets `develop`. Release candidates come from `develop` and
+stable releases from `main`. Check the version actually used by an application
+with `go list -m go-mink.dev`.
 
 ## Contributing
 
@@ -568,7 +571,7 @@ Contributions are very welcome — whether it's a bug report, a docs fix, a new 
 
 1. Read the [Contributing Guide](CONTRIBUTING.md) and [Code of Conduct](CODE_OF_CONDUCT.md).
 2. Branch from `develop` (`feature/your-thing` or `fix/your-thing`).
-3. Write tests (we hold **90%+ coverage**) and run the checks below.
+3. Write tests for the changed behavior and run the checks below.
 4. Open a PR against `develop` with a clear description.
 
 ```bash

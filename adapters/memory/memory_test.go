@@ -378,6 +378,20 @@ func TestMemoryAdapter_AppendWithOutbox(t *testing.T) {
 		assert.Equal(t, uint64(0), pos)
 	})
 
+	t.Run("nil outbox rejects messages before append", func(t *testing.T) {
+		events := []adapters.EventRecord{{Type: "OrderCreated", Data: []byte(`{}`)}}
+		for _, store := range []adapters.OutboxStore{nil, (*OutboxStore)(nil), (*scheduleFailingOutboxStore)(nil)} {
+			adapter := NewAdapter()
+			_, err := adapter.AppendWithOutbox(ctx, "Order-1", events, mink.NoStream, store, []*adapters.OutboxMessage{{}})
+			require.ErrorIs(t, err, adapters.ErrNilOutboxStore)
+
+			// A rejected append must leave the lock available and the stream empty.
+			stored, err := adapter.AppendWithOutbox(ctx, "Order-1", events, mink.NoStream, store, nil)
+			require.NoError(t, err)
+			require.Len(t, stored, 1)
+		}
+	})
+
 	t.Run("no messages still appends events", func(t *testing.T) {
 		adapter := NewAdapter()
 		store := NewOutboxStore()

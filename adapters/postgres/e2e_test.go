@@ -885,7 +885,39 @@ func TestE2E_ReadModelRepository_CompleteFlow(t *testing.T) {
 		_, err = db.Exec(fmt.Sprintf(`INSERT INTO %s (order_id, status) VALUES ('evolve-001', 'pending')`, tableQ))
 		require.NoError(t, err)
 
-		// Create repository with expanded model - should auto-migrate
+		// The old row has no customer or creation timestamp. Automatic DDL
+		// cannot invent either, or silently create nullable columns.
+		_, err = postgres.NewPostgresRepository[OrderReadModel](db,
+			postgres.WithReadModelSchema(schema), postgres.WithTableName(tableName))
+		var violation interface{ SQLState() string }
+		require.ErrorAs(t, err, &violation)
+		require.Equal(t, "23502", violation.SQLState())
+
+		// The application supplies the historical values in a migration.
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		_, err = tx.ExecContext(ctx, "ALTER TABLE "+tableQ+`
+			ADD COLUMN customer_id TEXT,
+			ADD COLUMN item_count BIGINT,
+			ADD COLUMN total_amount DOUBLE PRECISION,
+			ADD COLUMN created_at TIMESTAMPTZ,
+			ADD COLUMN updated_at TIMESTAMPTZ`)
+		require.NoError(t, err)
+		_, err = tx.ExecContext(ctx, "UPDATE "+tableQ+`
+			SET customer_id=$1, item_count=0, total_amount=0, created_at=$2, updated_at=$2
+			WHERE order_id=$3`, "existing", now, "evolve-001")
+		require.NoError(t, err)
+		_, err = tx.ExecContext(ctx, "ALTER TABLE "+tableQ+`
+			ALTER COLUMN customer_id SET NOT NULL,
+			ALTER COLUMN item_count SET NOT NULL,
+			ALTER COLUMN total_amount SET NOT NULL,
+			ALTER COLUMN created_at SET NOT NULL,
+			ALTER COLUMN updated_at SET NOT NULL`)
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+
+		// Auto-migration can now add the nullable field and indexes.
 		orderRepo, err := postgres.NewPostgresRepository[OrderReadModel](db,
 			postgres.WithReadModelSchema(schema),
 			postgres.WithTableName(tableName),
@@ -897,6 +929,8 @@ func TestE2E_ReadModelRepository_CompleteFlow(t *testing.T) {
 		old, err := orderRepo.Get(ctx, "evolve-001")
 		require.NoError(t, err)
 		assert.Equal(t, "pending", old.Status)
+		assert.Equal(t, "existing", old.CustomerID)
+		assert.Nil(t, old.ShippedAt)
 
 		// Insert new data with all fields
 		newOrder := &OrderReadModel{

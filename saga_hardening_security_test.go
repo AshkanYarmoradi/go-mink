@@ -330,8 +330,8 @@ func TestSagaManager_Register_SagaTypeMismatch_IsLoggedAndRefusedAtFirstUse(t *t
 		assert.Empty(t, states, "no row may be persisted for %q", typ)
 	}
 
-	// The event loop reports it and continues (returns nil like any per-saga failure).
-	require.NoError(t, m.ProcessEvent(ctx, StoredEvent{ID: "e2", StreamID: "c2", Type: "EvA", Data: []byte(`{}`), GlobalPosition: 2}))
+	// Manual delivery surfaces the same error so an operator can retry.
+	require.ErrorIs(t, m.ProcessEvent(ctx, StoredEvent{ID: "e2", StreamID: "c2", Type: "EvA", Data: []byte(`{}`), GlobalPosition: 2}), ErrSagaTypeMismatch)
 	_, ok = logger.find("Failed to process saga event")
 	assert.True(t, ok)
 }

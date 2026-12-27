@@ -21,117 +21,42 @@ A one-size-fits-all projection approach forces unnecessary trade-offs.
 
 ## Decision
 
-We will implement **three distinct projection types**, each optimized for different consistency requirements:
+Keep three delivery modes because synchronous work, durable progress and
+best-effort notifications have different failure policies. The public
+interfaces in `projection.go` describe callback shape. The engine's entry
+points determine delivery and transaction ownership.
 
 ### 1. Inline Projections (Synchronous)
 
-Updated in the same transaction as the event append.
-
-```go
-type InlineProjection interface {
-    Projection
-    // Apply is called within the event store transaction
-    ApplyInline(ctx context.Context, tx Transaction, event StoredEvent) error
-}
-```
-
-**Characteristics**:
-- Strong consistency
-- Blocks event append until projection updated
-- Lower write throughput
-- Use for critical read models
-
-**Use Cases**:
-- Account balances
-- Inventory counts
-- Unique constraint checks
-
-```go
-engine.RegisterInline(&AccountBalanceProjection{})
-```
+`ProcessInlineProjections(ctx, events)` invokes registered
+`Apply(ctx, storedEvent)` callbacks in the caller's goroutine. The first
+error stops processing. Neither `Append` nor `SaveAggregate` calls the engine
+automatically. The callback has no transaction parameter. A successful
+append remains committed if a subsequent inline call fails. Keep write-side
+invariants on the aggregate or use an explicitly shared transaction where
+the storage API supports one.
 
 ### 2. Async Projections (Background)
 
-Updated by background workers after events are committed.
-
-```go
-type AsyncProjection interface {
-    Projection
-    // Apply is called by background worker
-    Apply(ctx context.Context, event StoredEvent) error
-}
-
-type AsyncOptions struct {
-    BatchSize   int           // Events per batch
-    Interval    time.Duration // Polling interval
-    Workers     int           // Parallel workers
-    RetryPolicy RetryPolicy   // Retry on failure
-}
-```
-
-**Characteristics**:
-- Eventual consistency
-- High write throughput
-- Parallel processing
-- Automatic retry on failure
-
-**Use Cases**:
-- Search indexes
-- Reports
-- Analytics
-- Notifications
-
-```go
-engine.RegisterAsync(&SearchIndexProjection{}, AsyncOptions{
-    BatchSize:   100,
-    Interval:    time.Second,
-    Workers:     4,
-    RetryPolicy: ExponentialBackoff(100*time.Millisecond, 5*time.Second, 3),
-})
-```
+The engine polls the adapter feed, filters by event type and invokes
+`ApplyBatch`. Return `mink.ErrNotImplemented` to request sequential `Apply`.
+The engine saves progress separately from the projection's writes. Make
+each write idempotent and design for duplicate deliveries after a partial
+batch or a restart. Choose a retry and poison-event policy explicitly.
 
 ### 3. Live Projections (Real-time)
 
-Receive events in real-time for transient use cases.
-
-```go
-type LiveProjection interface {
-    Projection
-    // OnEvent is called immediately when event is committed
-    OnEvent(ctx context.Context, event StoredEvent)
-    // IsTransient indicates if state should survive restarts
-    IsTransient() bool
-}
-```
-
-**Characteristics**:
-- Real-time delivery
-- No persistence (transient)
-- WebSocket/SSE integration
-- Memory-only state
-
-**Use Cases**:
-- Live dashboards
-- Real-time notifications
-- WebSocket updates
-- Monitoring
-
-```go
-engine.RegisterLive(&DashboardProjection{})
-
-// Access live updates
-dashboard.Updates() // Returns channel of updates
-```
+The application calls `NotifyLiveProjections`. Running workers receive
+events via their channels and invoke `OnEvent`. Stopped workers can miss
+notifications. A dashboard should reload authoritative state after a gap.
 
 ### Comparison
 
-| Aspect | Inline | Async | Live |
-|--------|--------|-------|------|
-| Consistency | Strong | Eventual | Real-time |
-| Persistence | Yes | Yes | No (transient) |
-| Write Impact | High | None | None |
-| Recovery | Automatic | Checkpoint-based | Rebuild |
-| Use Case | Critical data | Reports | Dashboards |
+| Mode | Trigger | Failure recovery |
+| --- | --- | --- |
+| Inline | Application call | Caller reconciles prior effects |
+| Async | Background feed reader | Replay using durable checkpoints |
+| Live | Application notification | Refresh from a durable view |
 
 ## Consequences
 
@@ -158,79 +83,26 @@ dashboard.Updates() // Returns channel of updates
 
 ### Projection Engine
 
-```go
-type ProjectionEngine struct {
-    eventStore      *EventStore
-    checkpointStore CheckpointStore
-
-    inlineProjections []InlineProjection
-    asyncProjections  map[string]*asyncRunner
-    liveProjections   []LiveProjection
-
-    subscriptions     []Subscription
-}
-
-func (e *ProjectionEngine) Start(ctx context.Context) error {
-    // Start async workers
-    for name, runner := range e.asyncProjections {
-        go runner.Run(ctx)
-    }
-
-    // Start live subscriptions
-    for _, proj := range e.liveProjections {
-        sub, _ := e.eventStore.SubscribeAll(ctx, 0)
-        go e.runLiveProjection(ctx, proj, sub)
-    }
-
-    return nil
-}
-
-// Called by EventStore during Append
-func (e *ProjectionEngine) ProcessInline(ctx context.Context, tx Transaction, events []StoredEvent) error {
-    for _, proj := range e.inlineProjections {
-        for _, event := range events {
-            if proj.HandlesEvent(event.Type) {
-                if err := proj.ApplyInline(ctx, tx, event); err != nil {
-                    return err
-                }
-            }
-        }
-    }
-    return nil
-}
-```
+Register projections with `RegisterInline`, `RegisterAsync` or `RegisterLive`
+and check each returned error. Start the engine with `Start(ctx)` and drain
+it with `Stop(ctx)`. A matching projection receives a `StoredEvent`. The
+engine runs field decryption where configured. Use `ProcessStoredEvent`
+for application-level version transformation and deserialization.
 
 ### Checkpoint Management
 
-Async projections track their position:
-
-```go
-type Checkpoint struct {
-    ProjectionName string
-    Position       uint64
-    UpdatedAt      time.Time
-}
-
-type CheckpointStore interface {
-    Get(ctx context.Context, name string) (Checkpoint, error)
-    Save(ctx context.Context, checkpoint Checkpoint) error
-}
-```
+Pass `WithCheckpointStore` to persist progress by projection name. The
+checkpoint is the last scanned global position, including events excluded
+by the projection filter. A failed checkpoint write is logged and the
+in-memory position still advances. Restart can therefore replay previously
+applied work. A checkpoint alone provides no distributed ownership of
+a projection.
 
 ### Rebuild Support
 
-All persistent projections support rebuilding:
-
-```go
-rebuilder := NewProjectionRebuilder(store, checkpointStore)
-
-// Rebuild from scratch
-rebuilder.Rebuild(ctx, projection, RebuildOptions{
-    BatchSize:    1000,
-    Parallelism:  4,
-    FromPosition: 0,
-})
-```
+`Rebuild(ctx, name, opts...)` operates on a registered async projection.
+Coordinate other worker instances separately. Pause external writers to
+the target view or rebuild into an isolated copy for a safe cutover.
 
 ## Alternatives Considered
 

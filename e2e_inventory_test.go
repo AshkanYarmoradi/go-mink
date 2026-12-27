@@ -9,7 +9,7 @@ import (
 	"go-mink.dev/adapters"
 )
 
-// An older XID prevents delivery of a newer, fully committed row. Governance
+// An uncommitted lower position delays delivery of a committed row. Governance
 // must see both committed rows even while delivery remains at the first one.
 func TestE2E_InventoryBeyondDeliveryWatermark(t *testing.T) {
 	p, provider := newRetentionStore(t)
@@ -23,7 +23,8 @@ func TestE2E_InventoryBeyondDeliveryWatermark(t *testing.T) {
 	tx, err := p.DB.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	_, err = tx.ExecContext(ctx, "SELECT pg_current_xact_id()")
+	_, err = tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %q.events
+		(stream_id, version, event_type, data) VALUES ('person-a', 2, 'Pending', '{}')`, p.Schema))
 	require.NoError(t, err)
 	appendFor("other-b", "b")
 	feed, err := p.Store.LoadEventsFromPosition(ctx, 0, 10)
@@ -48,6 +49,9 @@ func TestE2E_InventoryBeyondDeliveryWatermark(t *testing.T) {
 	result, err := mink.NewDataExporter(p.Store).Export(ctx, mink.ExportRequest{SubjectID: "b", Filter: mink.SubjectFilter("b")})
 	require.NoError(t, err)
 	require.Len(t, result.Events, 1)
+	// Release the writer before protected erasure. Writer exclusion is
+	// exercised separately by TestE2E_InventorySnapshotAndWriterExclusion.
+	require.NoError(t, tx.Rollback())
 	eraser := mink.NewDataEraser(p.Store, mink.WithSharedKeyGuard(), mink.WithEraseSubjectResolver(resolver))
 	for _, req := range []mink.ErasureRequest{
 		{SubjectID: "a"}, {SubjectID: "a", KeyIDs: []string{"k"}}, {SubjectID: "b", Filter: mink.SubjectFilter("b")},
@@ -62,7 +66,6 @@ func TestE2E_InventoryBeyondDeliveryWatermark(t *testing.T) {
 	revoked, err := provider.IsRevoked("k")
 	require.NoError(t, err)
 	require.False(t, revoked)
-	require.NoError(t, tx.Rollback())
 }
 
 func TestE2E_InventorySnapshotAndWriterExclusion(t *testing.T) {

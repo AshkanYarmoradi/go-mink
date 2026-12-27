@@ -24,6 +24,7 @@ const sidebars: SidebarsConfig = {
       items: [
         "advanced/advanced-patterns",
         "advanced/api-design",
+        "advanced/architecture-review",
         "advanced/security",
         "security",
         "advanced/audit-logging",
@@ -35,6 +36,7 @@ const sidebars: SidebarsConfig = {
       label: "Developer Guide",
       items: [
         "guide/testing",
+        "guide/implementing-an-adapter",
         "guide/cli",
         "guide/backfills",
         "guide/computed-writes",
@@ -70,6 +72,7 @@ const sidebars: SidebarsConfig = {
         "adr/error-handling",
         "adr/multi-tenancy",
         "adr/audit-logging-middleware",
+        "adr/case-insensitive-text-search",
         "adr/conditional-read-model-updates",
       ],
     },

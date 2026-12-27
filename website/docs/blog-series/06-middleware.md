@@ -88,7 +88,7 @@ mink.RecoveryMiddleware()  // Catches panics, returns clean errors (PanicError)
 ### Logging
 
 ```go
-mink.LoggingMiddleware(logger)
+mink.NewLoggingMiddleware(logger).Middleware()
 ```
 
 ### Audit Logging
@@ -110,6 +110,7 @@ mink.RetryMiddleware(mink.RetryConfig{
     InitialDelay: 100 * time.Millisecond,
     MaxDelay:     2 * time.Second,
     Multiplier:   2.0,
+    ShouldRetry:  isRetryable, // Application predicate for safe retries
 })
 ```
 
@@ -120,6 +121,8 @@ mink.CorrelationIDMiddleware(nil)  // Auto-generates a random v4 UUID if not pre
 ```
 
 ### Idempotency
+
+A completed result can be reused within its scope and TTL. Concurrent misses can still run the handler twice. Use an atomic domain constraint when duplicates could cause harm.
 
 ```go
 mink.IdempotencyMiddleware(mink.IdempotencyConfig{
@@ -138,13 +141,13 @@ mink.IdempotencyMiddleware(mink.IdempotencyConfig{
 bus := mink.NewCommandBus(
     mink.WithMiddleware(
         mink.RecoveryMiddleware(),        // 1. Catch panics
-        mink.LoggingMiddleware(logger),   // 2. Log everything
+        mink.NewLoggingMiddleware(logger).Middleware(),   // 2. Log everything
         mink.MetricsMiddleware(collector),// 3. Track metrics
         mink.TimeoutMiddleware(30*time.Second),
         mink.CorrelationIDMiddleware(nil),
         mink.ValidationMiddleware(),      // 7. Validate
-        mink.RetryMiddleware(config),     // 8. Retry transient failures
-        mink.IdempotencyMiddleware(config),// 9. Prevent duplicates
+        mink.RetryMiddleware(retryConfig),     // 8. Retry transient failures
+        mink.IdempotencyMiddleware(idempotencyConfig), // Reuse cached results
     ),
 )
 ```

@@ -3,6 +3,8 @@ package mink
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"go-mink.dev/adapters"
@@ -26,6 +28,15 @@ type OutboxMessage = adapters.OutboxMessage
 // OutboxStore defines the interface for outbox message persistence.
 type OutboxStore = adapters.OutboxStore
 
+// FencedOutboxStore protects outbox acknowledgments against stale workers.
+type FencedOutboxStore = adapters.FencedOutboxStore
+
+// OutboxClaim identifies the processing attempt that owns an outbox message.
+type OutboxClaim = adapters.OutboxClaim
+
+// ErrOutboxClaimLost indicates that a delivery attempt lost ownership.
+var ErrOutboxClaimLost = adapters.ErrOutboxClaimLost
+
 // SubjectOutboxPurger is the optional OutboxStore extension for GDPR erasure of a
 // subject's outbox rows (see NewOutboxSubjectEraser).
 type SubjectOutboxPurger = adapters.SubjectOutboxPurger
@@ -47,12 +58,13 @@ type OutboxRoute struct {
 	// Destination is the target (e.g., "webhook:https://example.com/events", "kafka:orders").
 	Destination string
 
-	// Transform optionally transforms the event payload before outbox scheduling.
+	// Transform runs for matching, included events. An error aborts the entire
+	// append before any event or message is written.
 	// Note: the event parameter is always nil because the outbox operates on raw serialized data.
 	// Use the stored parameter to access stream ID, event type, raw data, and metadata.
 	Transform func(event interface{}, stored StoredEvent) ([]byte, error)
 
-	// Filter optionally filters events. Return true to include the event.
+	// Filter runs before Transform. Return true to include the event.
 	// Note: the event parameter is always nil because the outbox operates on raw serialized data.
 	// Use the stored parameter to access stream ID, event type, raw data, and metadata.
 	Filter func(event interface{}, stored StoredEvent) bool
@@ -144,254 +156,107 @@ func (es *EventStoreWithOutbox) OutboxStore() OutboxStore {
 	return es.outbox
 }
 
-// buildOutboxMessages creates outbox messages from stored events based on configured routes.
-func (es *EventStoreWithOutbox) buildOutboxMessages(storedEvents []adapters.StoredEvent) []*OutboxMessage {
+// buildOutboxMessages evaluates all routes before the first write. The
+// adapter assigns event IDs, positions and timestamps during the append.
+func (es *EventStoreWithOutbox) buildOutboxMessages(streamID string, records []adapters.EventRecord) ([]*OutboxMessage, error) {
 	var messages []*OutboxMessage
-	now := time.Now()
-
-	for _, se := range storedEvents {
-		partial := convertStoredEventFromAdapter(se)
-		for _, route := range es.routes {
-			msg := es.buildMessageForRoute(route, se.StreamID, se.Type, se.Data, partial, now)
-			if msg != nil {
-				msg.Headers["event-id"] = se.ID
-				messages = append(messages, msg)
-			}
-		}
-	}
-
-	return messages
-}
-
-// buildOutboxMessagesFromRecords creates outbox messages from event records based on configured routes.
-// This applies Transform and Filter consistently, using a partial StoredEvent for the callbacks.
-func (es *EventStoreWithOutbox) buildOutboxMessagesFromRecords(streamID string, records []adapters.EventRecord) []*OutboxMessage {
-	var messages []*OutboxMessage
-	now := time.Now()
-
 	for _, rec := range records {
-		partial := StoredEvent{
-			StreamID: streamID,
-			Type:     rec.Type,
-			Data:     rec.Data,
-			Metadata: Metadata{
-				CorrelationID: rec.Metadata.CorrelationID,
-				CausationID:   rec.Metadata.CausationID,
-				UserID:        rec.Metadata.UserID,
-				TenantID:      rec.Metadata.TenantID,
-				Custom:        rec.Metadata.Custom,
-			},
-		}
 		for _, route := range es.routes {
-			msg := es.buildMessageForRoute(route, streamID, rec.Type, rec.Data, partial, now)
+			if !route.matchesEvent(rec.Type) {
+				continue
+			}
+			msg, err := es.buildMessageForRoute(route, streamID, rec)
+			if err != nil {
+				return nil, err
+			}
 			if msg != nil {
 				messages = append(messages, msg)
 			}
 		}
 	}
-
-	return messages
+	return messages, nil
 }
 
-// buildMessageForRoute creates an outbox message for a single route if the event matches,
-// applying Transform and Filter. Returns nil if the event doesn't match or is filtered out.
-func (es *EventStoreWithOutbox) buildMessageForRoute(route OutboxRoute, streamID, eventType string, data []byte, partial StoredEvent, now time.Time) *OutboxMessage {
-	if !route.matchesEvent(eventType) {
-		return nil
+func (es *EventStoreWithOutbox) buildMessageForRoute(route OutboxRoute, streamID string, rec adapters.EventRecord) (*OutboxMessage, error) {
+	// Give callbacks isolated copies. In-place transformations must never
+	// change the event to be persisted or the input to another callback.
+	partial := func() StoredEvent {
+		md := convertMetadataFromAdapter(rec.Metadata)
+		md.Custom = maps.Clone(md.Custom)
+		return StoredEvent{StreamID: streamID, Type: rec.Type, Data: slices.Clone(rec.Data), Metadata: md}
+	}
+	if route.Filter != nil && !route.Filter(nil, partial()) {
+		return nil, nil
 	}
 
-	payload := data
+	payload := rec.Data
 	if route.Transform != nil {
-		transformed, err := route.Transform(nil, partial)
+		transformed, err := route.Transform(nil, partial())
 		if err != nil {
-			// The destination may embed credentials (URL userinfo, query, or a
-			// provider token in the path); log only its redacted form.
 			es.logger.Error("Failed to transform outbox payload",
-				"eventType", eventType, "destination", redactDestination(route.Destination), "error", err)
-			return nil
+				"eventType", rec.Type, "destination", redactDestination(route.Destination))
+			return nil, fmt.Errorf("mink: failed to transform outbox payload for %s: %w", rec.Type, err)
 		}
-		payload = transformed
+		payload = slices.Clone(transformed)
 	}
-
-	if route.Filter != nil && !route.Filter(nil, partial) {
-		return nil
-	}
-
 	return &OutboxMessage{
 		AggregateID: streamID,
-		EventType:   eventType,
+		EventType:   rec.Type,
 		Destination: route.Destination,
 		Payload:     payload,
 		Headers: map[string]string{
 			"stream-id":      streamID,
-			"event-type":     eventType,
-			"correlation-id": partial.Metadata.CorrelationID,
-			"causation-id":   partial.Metadata.CausationID,
+			"event-type":     rec.Type,
+			"correlation-id": rec.Metadata.CorrelationID,
+			"causation-id":   rec.Metadata.CausationID,
 		},
 		Status:      OutboxPending,
 		MaxAttempts: es.maxAttempts,
-		ScheduledAt: now,
-		CreatedAt:   now,
-	}
+		// Leave timestamps unset for the scheduling store's clock.
+	}, nil
 }
 
-// Append stores events and schedules outbox messages.
-//
-// It applies the same reserved-metadata sanitization as EventStore.Append (see its
-// doc comment) and, like EventStore.Append, records the events' subject tags into
-// the index configured with WithSubjectIndexWriter once the events are durable —
-// on both the atomic AppendWithOutbox path and the non-atomic fallback.
+// Append uses the EventStore.Append pipeline and schedules matching messages.
+// A transform error prevents the append. If the adapter lacks OutboxAppender,
+// scheduling runs after the append and can fail independently.
 func (es *EventStoreWithOutbox) Append(ctx context.Context, streamID string, events []interface{}, opts ...AppendOption) error {
-	if streamID == "" {
-		return ErrEmptyStreamID
-	}
-	if len(events) == 0 {
-		return ErrNoEvents
-	}
-
-	config := &appendConfig{
-		expectedVersion: AnyVersion,
-	}
-	for _, opt := range opts {
-		opt(config)
-	}
-
-	// Serialize events
-	records := make([]adapters.EventRecord, len(events))
-	var subjectSet map[string]struct{} // nil (zero overhead) unless a subject index is wired
-	if es.store.subjectIndex != nil {
-		subjectSet = make(map[string]struct{})
-	}
-	for i, event := range events {
-		eventData, err := SerializeEvent(es.store.serializer, event, config.metadata)
-		if err != nil {
-			return fmt.Errorf("mink: failed to serialize event %d: %w", i, err)
-		}
-
-		if err := es.store.prepareEventData(ctx, streamID, &eventData); err != nil {
-			return fmt.Errorf("mink: failed to prepare event %d: %w", i, err)
-		}
-		es.store.collectSubjects(eventData.Metadata, subjectSet)
-
-		records[i] = adapters.EventRecord{
-			Type:     eventData.Type,
-			Data:     eventData.Data,
-			Metadata: convertMetadataToAdapter(eventData.Metadata),
-		}
-	}
-
-	// Build outbox messages with Transform/Filter applied
-	prelimMessages := es.buildOutboxMessagesFromRecords(streamID, records)
-
-	// Try atomic append+outbox if adapter supports it. The adapter schedules into
-	// our configured outbox store, so the atomic path and es.outbox stay consistent.
-	if appender, ok := es.store.adapter.(adapters.OutboxAppender); ok && len(prelimMessages) > 0 {
-		if _, err := appender.AppendWithOutbox(ctx, streamID, records, config.expectedVersion, es.outbox, prelimMessages); err != nil {
-			return err
-		}
-		// Mirror EventStore.Append: feed the subject index once the events are
-		// durable, so index-backed export/erasure sees outbox-written events too.
-		es.store.writeSubjectIndex(ctx, streamID, subjectSet)
-		return nil
-	}
-
-	// Fallback: separate operations
-	_, err := es.store.adapter.Append(ctx, streamID, records, config.expectedVersion)
-	if err != nil {
-		return err
-	}
-	// The events are durable at this point regardless of outbox scheduling below.
-	es.store.writeSubjectIndex(ctx, streamID, subjectSet)
-
-	if len(prelimMessages) > 0 {
-		es.logger.Warn("Outbox messages scheduled non-atomically; adapter does not implement OutboxAppender")
-		if err := es.outbox.Schedule(ctx, prelimMessages); err != nil {
-			es.logger.Error("Failed to schedule outbox messages", "error", err)
-			return fmt.Errorf("mink: events appended but outbox scheduling failed: %w", err)
-		}
-	}
-
-	return nil
+	return es.store.appendEvents(ctx, streamID, events, nil, es, opts...)
 }
 
-// SaveAggregate persists uncommitted events and schedules outbox messages.
-//
-// It applies the same reserved-metadata sanitization as EventStore.Append (see its
-// doc comment) and, like EventStore.SaveAggregate, records the events' subject
-// tags into the index configured with WithSubjectIndexWriter once the events are
-// durable — on both the atomic AppendWithOutbox path and the non-atomic fallback.
+// SaveAggregate persists uncommitted events and schedules matching messages.
+// The aggregate advances once its events commit, even if subsequent scheduling
+// on an adapter without OutboxAppender fails.
 func (es *EventStoreWithOutbox) SaveAggregate(ctx context.Context, agg Aggregate) error {
-	if agg == nil {
-		return ErrNilAggregate
-	}
+	return es.store.saveAggregate(ctx, agg, es)
+}
 
-	events := agg.UncommittedEvents()
-	if len(events) == 0 {
-		return nil
+// appendRecords returns messages only when a legacy adapter committed the
+// events and the caller must still schedule those messages separately.
+func (es *EventStoreWithOutbox) appendRecords(ctx context.Context, streamID string, records []adapters.EventRecord, expected int64) ([]*OutboxMessage, error) {
+	messages, err := es.buildOutboxMessages(streamID, records)
+	if err != nil {
+		return nil, err
 	}
-
-	streamID := fmt.Sprintf("%s-%s", agg.AggregateType(), agg.AggregateID())
-
-	records := make([]adapters.EventRecord, len(events))
-	var subjectSet map[string]struct{} // nil (zero overhead) unless a subject index is wired
-	if es.store.subjectIndex != nil {
-		subjectSet = make(map[string]struct{})
-	}
-	for i, event := range events {
-		eventData, err := SerializeEvent(es.store.serializer, event, Metadata{})
-		if err != nil {
-			return fmt.Errorf("mink: failed to serialize aggregate event %d: %w", i, err)
+	if len(messages) > 0 {
+		if err := adapters.ValidateOutboxStore(es.outbox); err != nil {
+			return nil, err
 		}
-
-		if err := es.store.prepareEventData(ctx, streamID, &eventData); err != nil {
-			return fmt.Errorf("mink: failed to prepare aggregate event %d: %w", i, err)
-		}
-		es.store.collectSubjects(eventData.Metadata, subjectSet)
-
-		records[i] = adapters.EventRecord{
-			Type:     eventData.Type,
-			Data:     eventData.Data,
-			Metadata: convertMetadataToAdapter(eventData.Metadata),
+		if appender, ok := adapters.Resolve[adapters.OutboxAppender](es.store.adapter); ok {
+			_, err := appender.AppendWithOutbox(ctx, streamID, records, expected, es.outbox, messages)
+			return nil, err
 		}
 	}
-
-	expectedVersion := agg.Version()
-
-	// Build outbox messages with Transform/Filter applied
-	outboxMessages := es.buildOutboxMessagesFromRecords(streamID, records)
-
-	// Try atomic append+outbox. The adapter schedules into our configured outbox
-	// store, so the atomic path and es.outbox stay consistent.
-	if appender, ok := es.store.adapter.(adapters.OutboxAppender); ok && len(outboxMessages) > 0 {
-		_, err := appender.AppendWithOutbox(ctx, streamID, records, expectedVersion, es.outbox, outboxMessages)
-		if err != nil {
-			return err
-		}
-		// Mirror EventStore.SaveAggregate: feed the subject index once the events
-		// are durable, so index-backed export/erasure sees outbox-written events too.
-		es.store.writeSubjectIndex(ctx, streamID, subjectSet)
-	} else {
-		_, err := es.store.adapter.Append(ctx, streamID, records, expectedVersion)
-		if err != nil {
-			return err
-		}
-		// The events are durable at this point regardless of outbox scheduling below.
-		es.store.writeSubjectIndex(ctx, streamID, subjectSet)
-
-		if len(outboxMessages) > 0 {
-			es.logger.Warn("Outbox messages scheduled non-atomically; adapter does not implement OutboxAppender")
-			if err := es.outbox.Schedule(ctx, outboxMessages); err != nil {
-				es.logger.Error("Failed to schedule outbox messages", "error", err)
-				return fmt.Errorf("mink: events appended but outbox scheduling failed: %w", err)
-			}
-		}
+	if _, err := es.store.adapter.Append(ctx, streamID, records, expected); err != nil {
+		return nil, err
 	}
+	return messages, nil
+}
 
-	// Update aggregate version
-	if setter, ok := agg.(VersionSetter); ok {
-		setter.SetVersion(expectedVersion + int64(len(events)))
+func (es *EventStoreWithOutbox) scheduleAfterCommit(ctx context.Context, messages []*OutboxMessage) error {
+	es.logger.Warn("Outbox messages scheduled non-atomically; adapter does not implement OutboxAppender")
+	if err := es.outbox.Schedule(ctx, messages); err != nil {
+		es.logger.Error("Failed to schedule outbox messages", "error", err)
+		return fmt.Errorf("mink: events appended but outbox scheduling failed: %w", err)
 	}
-
-	agg.ClearUncommittedEvents()
 	return nil
 }

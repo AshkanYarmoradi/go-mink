@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -40,6 +41,60 @@ func TestOutboxStore_Schedule(t *testing.T) {
 	for _, msg := range messages {
 		assert.NotEmpty(t, msg.ID)
 	}
+}
+
+func TestOutboxStore_ScheduleRejectsDuplicateIDs(t *testing.T) {
+	ctx := t.Context()
+	store := NewOutboxStore()
+	require.NoError(t, store.Schedule(ctx, []*adapters.OutboxMessage{{ID: "existing", Payload: []byte("original")}}))
+	claimed, err := store.FetchPending(ctx, 1)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	require.Equal(t, "existing", claimed[0].ID)
+
+	repeated := &adapters.OutboxMessage{}
+	for _, tc := range []struct {
+		name     string
+		messages []*adapters.OutboxMessage
+	}{
+		{"claimed ID", []*adapters.OutboxMessage{{}, {ID: "existing", Payload: []byte("replacement")}}},
+		{"duplicate in batch", []*adapters.OutboxMessage{{ID: "new"}, {ID: "new"}}},
+		{"repeated pointer", []*adapters.OutboxMessage{repeated, repeated}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := *tc.messages[0]
+			require.ErrorIs(t, store.Schedule(ctx, tc.messages), adapters.ErrOutboxMessageAlreadyExists)
+			assert.Equal(t, before, *tc.messages[0])
+			assert.Equal(t, 1, store.Count())
+		})
+	}
+	require.ErrorIs(t, store.ScheduleInTx(ctx, nil, []*adapters.OutboxMessage{{}, nil}), adapters.ErrNilOutboxMessage)
+	require.Equal(t, 1, store.Count())
+	require.NoError(t, store.CompleteClaims(ctx, []adapters.OutboxClaim{claimed[0].Claim()}))
+	assert.Equal(t, []byte("original"), store.messages["existing"].Payload)
+}
+
+func TestOutboxStore_ReuseAfterCleanupFencesPreviousClaim(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		store := NewOutboxStore()
+		claim := func() adapters.OutboxClaim {
+			require.NoError(t, store.Schedule(ctx, []*adapters.OutboxMessage{{ID: "fixed"}}))
+			batch, err := store.FetchPending(ctx, 1)
+			require.NoError(t, err)
+			require.Len(t, batch, 1)
+			return batch[0].Claim()
+		}
+		old := claim()
+		require.NoError(t, store.CompleteClaims(ctx, []adapters.OutboxClaim{old}))
+		removed, err := store.Cleanup(ctx, 0)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, removed)
+		current := claim()
+		require.ErrorIs(t, store.FailClaim(ctx, old, nil), adapters.ErrOutboxClaimLost)
+		require.ErrorIs(t, store.CompleteClaims(ctx, []adapters.OutboxClaim{old}), adapters.ErrOutboxClaimLost)
+		require.NoError(t, store.CompleteClaims(ctx, []adapters.OutboxClaim{current}))
+	})
 }
 
 func TestOutboxStore_ScheduleResetsAttempts(t *testing.T) {

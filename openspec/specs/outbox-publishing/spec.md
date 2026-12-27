@@ -1,7 +1,8 @@
 # outbox-publishing Specification
 
 ## Purpose
-TBD - created by archiving change fix-review-correctness-bugs. Update Purpose after archive.
+Classify transport outcomes consistently and keep sensitive delivery details out of persisted diagnostics.
+
 ## Requirements
 ### Requirement: Webhook delivery success is 2xx only
 The webhook outbox publisher SHALL treat a response as delivered only when its status

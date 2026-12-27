@@ -13,8 +13,8 @@ import (
 var ErrIncompleteInventory = errors.New("mink: incomplete event inventory")
 
 func (s *EventStore) supportsInventory() bool {
-	_, snapshot := s.adapter.(adapters.EventInventoryAdapter)
-	_, feed := s.adapter.(adapters.SubscriptionAdapter)
+	_, snapshot := adapters.Resolve[adapters.EventInventoryAdapter](s.adapter)
+	_, feed := adapters.Resolve[adapters.SubscriptionAdapter](s.adapter)
 	return snapshot || feed
 }
 
@@ -56,10 +56,10 @@ func (s *EventStore) scanInventory(ctx context.Context, size int, visit func([]S
 		}
 		return nil
 	}
-	if inv, ok := s.adapter.(adapters.EventInventoryAdapter); ok {
+	if inv, ok := adapters.Resolve[adapters.EventInventoryAdapter](s.adapter); ok {
 		return inv.WithEventInventory(ctx, finish != nil, walk)
 	}
-	sub, ok := s.adapter.(adapters.SubscriptionAdapter)
+	sub, ok := adapters.Resolve[adapters.SubscriptionAdapter](s.adapter)
 	if !ok {
 		return ErrSubscriptionNotSupported
 	}

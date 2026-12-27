@@ -99,8 +99,8 @@ Use `errors.Is` for cancellation, deadlines and no rows, and `errors.As` for dri
 | Capability | PostgreSQL 17 and 19 | Other adapters, including memory |
 | --- | --- | --- |
 | Native commands, returned rows, streams and privileged scripts | Supported with the bindings above | Not offered |
-| Typed locked reads, streaming, independent existence checks | Supported | No new guarantee |
-| Partial inserts, bounded source projections and binary guarded writes | Supported | No new guarantee |
-| Committed evidence, advisory locks, readiness and transaction time | Supported | No new guarantee |
+| [Locked reads, streaming and independent existence checks](./transactional-reads.md) | Supported | Not offered |
+| [Partial inserts, bounded source projections and binary guarded writes](./transactional-writes.md) | Supported | Not offered |
+| [Event evidence](./transactional-reads.md#read-event-evidence), [advisory locks, readiness and transaction time](./transactional-writes.md) | Supported | Not offered |
 
 These operations are optional PostgreSQL APIs. Existing repository interfaces, event feed watermarks, schema inspection and migration history remain unchanged.

@@ -1,7 +1,8 @@
 # gdpr-lifecycle-e2e Specification
 
 ## Purpose
-TBD - created by archiving change end-to-end-test-coverage. Update Purpose after archive.
+Exercise discovery, export, erasure and verification against a disposable store with known subject ownership.
+
 ## Requirements
 ### Requirement: Full subject erasure is verified end-to-end on PostgreSQL
 There SHALL be an end-to-end test that populates a PostgreSQL store with a subject's encrypted, subject-tagged events plus real PostgreSQL sibling stores (read models, audit, saga, outbox, idempotency), runs `DataEraser.Erase`, and asserts the complete Article 17 outcome: the subject's key is revoked, `Load` of the subject's events returns redacted data, the PG read models are redacted, every registered sibling PG store is purged of the subject's PII, an erasure marker event is appended, and `DataEraser.Verify` yields a PII-free `ErasureCertificate`. Crucially, the raw `events` rows MUST be unchanged in count and global position — erasure is by key revocation + redaction, never by rewriting the append-only log.

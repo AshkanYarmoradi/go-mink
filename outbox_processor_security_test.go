@@ -133,7 +133,7 @@ func TestDestinationDigest(t *testing.T) {
 	}
 }
 
-// capturingMarkStore records the error the processor persists through MarkFailed,
+// capturingMarkStore records the error the processor persists through FailClaim,
 // keyed by message id, so tests can assert on what lands in last_error.
 type capturingMarkStore struct {
 	*memory.OutboxStore
@@ -141,14 +141,14 @@ type capturingMarkStore struct {
 	failed map[string]error
 }
 
-func (s *capturingMarkStore) MarkFailed(ctx context.Context, id string, lastErr error) error {
+func (s *capturingMarkStore) FailClaim(ctx context.Context, claim adapters.OutboxClaim, lastErr error) error {
 	s.mu.Lock()
 	if s.failed == nil {
 		s.failed = make(map[string]error)
 	}
-	s.failed[id] = lastErr
+	s.failed[claim.ID] = lastErr
 	s.mu.Unlock()
-	return s.OutboxStore.MarkFailed(ctx, id, lastErr)
+	return s.OutboxStore.FailClaim(ctx, claim, lastErr)
 }
 
 func (s *capturingMarkStore) persisted(id string) (error, bool) {
@@ -229,7 +229,7 @@ func TestOutboxProcessor_ProcessBatch_UnroutableDestination_ReportsOnlyDigest(t 
 
 		// Persisted last_error: the sentinel plus the digest, nothing else.
 		persisted, ok := store.persisted(msg.ID)
-		require.True(t, ok, "MarkFailed was called for %q", msg.ID)
+		require.True(t, ok, "FailClaim was called for %q", msg.ID)
 		assert.ErrorIs(t, persisted, ErrPublisherNotFound)
 		assert.Equal(t, "mink: publisher not found for destination: destination digest "+digest, persisted.Error())
 		assert.NotContains(t, persisted.Error(), destinationPrefix(dest))

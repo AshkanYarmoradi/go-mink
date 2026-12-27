@@ -267,7 +267,7 @@ func TestEventStoreWithOutbox_TransformFailure_LogsRedactedDestination(t *testin
 	logger := &argsRecordingLogger{}
 	es := NewEventStoreWithOutbox(store, memory.NewOutboxStore(), routes, WithOutboxLogger(logger))
 
-	require.NoError(t, es.Append(ctx, "order-1", []interface{}{outboxTestOrderCreated{OrderID: "1"}}))
+	require.ErrorContains(t, es.Append(ctx, "order-1", []interface{}{outboxTestOrderCreated{OrderID: "1"}}), "transform exploded")
 
 	entry, ok := logger.find("Failed to transform outbox payload")
 	require.True(t, ok, "the transform failure must be logged")

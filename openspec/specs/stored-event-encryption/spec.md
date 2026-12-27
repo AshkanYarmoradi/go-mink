@@ -1,7 +1,8 @@
 # stored-event-encryption Specification
 
 ## Purpose
-TBD - created by archiving change in-place-stream-re-encryption. Update Purpose after archive.
+Apply the configured field protection to stored event representations used in maintenance workflows.
+
 ## Requirements
 ### Requirement: Exported stored-event encryption primitive
 `EventStore` SHALL expose `EncryptStoredEvent(ctx context.Context, stored

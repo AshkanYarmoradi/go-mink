@@ -1,7 +1,8 @@
 # event-subscriptions Specification
 
 ## Purpose
-TBD - created by archiving change fix-review-correctness-bugs. Update Purpose after archive.
+Define reliable resume behavior under concurrent writes. The PostgreSQL rewrite case remains an open implementation gap documented in the [architecture review](../../../website/docs/advanced/architecture-review.md).
+
 ## Requirements
 ### Requirement: Position-based delivery never skips an out-of-order-committed event
 The PostgreSQL shared load-from-position mechanism SHALL advance its cursor/checkpoint only

@@ -365,7 +365,7 @@ func (m *RetentionManager) Validate() []error {
 }
 
 func (m *RetentionManager) run(ctx context.Context, dryRun bool) (*RetentionReport, error) {
-	if _, ok := m.store.Adapter().(adapters.SubscriptionAdapter); !ok {
+	if _, ok := adapters.Resolve[adapters.SubscriptionAdapter](m.store.Adapter()); !ok {
 		return nil, ErrExportScanNotSupported
 	}
 	report := &RetentionReport{DryRun: dryRun}

@@ -69,6 +69,10 @@ func main() {
     // Create the event store
     store := mink.New(adapter)
 
+    defer store.Close()
+    if err := store.Initialize(ctx); err != nil {
+        log.Fatal(err)
+    }
     fmt.Println("Event store created successfully!")
 }
 ```
@@ -157,13 +161,12 @@ events := []interface{}{
 }
 
 // Append events to the stream
-stored, err := store.Append(ctx, streamID, events)
+err := store.Append(ctx, streamID, events)
 if err != nil {
     log.Fatalf("Failed to append events: %v", err)
 }
 
-fmt.Printf("Appended %d event(s) to stream %s\n", len(stored), streamID)
-fmt.Printf("Event ID: %s, Version: %d\n", stored[0].ID, stored[0].Version)
+fmt.Printf("Appended %d event(s) to stream %s\n", len(events), streamID)
 ```
 
 ### What Happens During Append
@@ -174,7 +177,7 @@ When you append events, go-mink:
 2. **Assigns metadata** including timestamp, version, and global position
 3. **Validates** the expected version (for concurrency control)
 4. **Persists** the events atomically to the store
-5. **Returns** the stored events with all metadata filled in
+5. **Returns** an error on failure or `nil` on success
 
 ---
 
@@ -327,7 +330,7 @@ func main() {
     streamID := "Task-task-001"
 
     // Create a task
-    _, err := store.Append(ctx, streamID, []interface{}{
+    err := store.Append(ctx, streamID, []interface{}{
         TaskCreated{
             TaskID:      "task-001",
             Title:       "Learn Event Sourcing",
@@ -340,7 +343,7 @@ func main() {
     fmt.Println("Task created")
 
     // Rename the task
-    _, err = store.Append(ctx, streamID, []interface{}{
+    err = store.Append(ctx, streamID, []interface{}{
         TaskRenamed{
             OldTitle: "Learn Event Sourcing",
             NewTitle: "Master Event Sourcing with go-mink",
@@ -352,7 +355,7 @@ func main() {
     fmt.Println("Task renamed")
 
     // Complete the task
-    _, err = store.Append(ctx, streamID, []interface{}{
+    err = store.Append(ctx, streamID, []interface{}{
         TaskCompleted{CompletedAt: time.Now()},
     })
     if err != nil {
@@ -361,7 +364,10 @@ func main() {
     fmt.Println("Task completed")
 
     // Load and rebuild state
-    events, _ := store.Load(ctx, streamID)
+    events, err := store.Load(ctx, streamID)
+    if err != nil {
+        log.Fatal(err)
+    }
     task := rebuildTask(events)
 
     fmt.Println("\n--- Current State ---")
@@ -408,7 +414,7 @@ Each stream has a **version**--the count of events. When you append, you can spe
 
 ```go
 // Expect the stream to be at version 2
-_, err := store.Append(ctx, streamID, events,
+err := store.Append(ctx, streamID, events,
     mink.ExpectVersion(2))
 
 if errors.Is(err, mink.ErrConcurrencyConflict) {
@@ -422,7 +428,7 @@ if errors.Is(err, mink.ErrConcurrencyConflict) {
 go-mink provides helpful constants:
 
 ```go
-mink.AnyVersion    // -1: Skip version check (dangerous but fast)
+mink.AnyVersion    // -1: Skip version check
 mink.NoStream      //  0: Stream must not exist (creating new)
 mink.StreamExists  // -2: Stream must exist (updating existing)
 ```
@@ -431,7 +437,7 @@ Example: Creating a new stream safely:
 
 ```go
 // This will fail if the stream already exists
-_, err := store.Append(ctx, "Task-task-001", events,
+err := store.Append(ctx, "Task-task-001", events,
     mink.ExpectVersion(mink.NoStream))
 
 if errors.Is(err, mink.ErrConcurrencyConflict) {
@@ -458,7 +464,7 @@ metadata := mink.Metadata{
 }
 
 // Append with metadata
-_, err := store.Append(ctx, streamID, events,
+err := store.Append(ctx, streamID, events,
     mink.WithAppendMetadata(metadata))
 ```
 
@@ -480,7 +486,12 @@ for _, event := range events {
 The in-memory adapter is great for learning and testing, but for production you'll want PostgreSQL:
 
 ```go
+package main
+
 import (
+    "context"
+    "log"
+
     "go-mink.dev"
     "go-mink.dev/adapters/postgres"
 )
@@ -512,8 +523,8 @@ func main() {
 The PostgreSQL adapter provides:
 - ACID transactions for event appends
 - Proper optimistic concurrency via database constraints
-- Global ordering for projections
-- Subscription support for real-time updates
+- A cross-stream feed ordered by assigned position. See the [concurrent commit caveat](/docs/advanced/architecture-review).
+- Polling subscriptions
 
 ---
 
@@ -522,13 +533,13 @@ The PostgreSQL adapter provides:
 go-mink uses sentinel errors that work with `errors.Is()`:
 
 ```go
-events, err := store.Load(ctx, "nonexistent-stream")
+_, err := store.GetStreamInfo(ctx, "nonexistent-stream")
 if errors.Is(err, mink.ErrStreamNotFound) {
     // Handle missing stream
     fmt.Println("Stream does not exist")
 }
 
-_, err = store.Append(ctx, streamID, events, mink.ExpectVersion(5))
+err = store.Append(ctx, streamID, events, mink.ExpectVersion(5))
 if errors.Is(err, mink.ErrConcurrencyConflict) {
     // Handle concurrent modification
     fmt.Println("Concurrent write detected, please retry")
@@ -538,7 +549,7 @@ if errors.Is(err, mink.ErrConcurrencyConflict) {
 Common errors:
 - `ErrStreamNotFound` -- Stream doesn't exist
 - `ErrConcurrencyConflict` -- Version mismatch
-- `ErrEventTypeNotRegistered` -- Event type not registered
+- `ErrUnregisteredEventType` -- Missing type registration during strict aggregate replay
 - `ErrEmptyStreamID` -- Stream ID is empty
 - `ErrNoEvents` -- No events to append
 

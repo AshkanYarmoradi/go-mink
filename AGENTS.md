@@ -62,7 +62,7 @@ go-mink.dev/
 │                              #   errors.go, versioning.go, encryption.go, etc.
 │
 ├── adapters/
-│   ├── adapter.go             # All adapter interfaces and shared types
+│   ├── adapter.go             # Core stream and optional store contracts
 │   ├── postgres/              # PostgreSQL adapter (production)
 │   └── memory/                # In-memory adapter (testing)
 │
@@ -89,6 +89,8 @@ go-mink.dev/
 │                              #   stream, diagnose, schema)
 │
 ├── testing/
+│   ├── adaptertest/           # Core event-store conformance
+│   ├── readmodeltest/         # Shared read-model behavior
 │   ├── bdd/                   # BDD test fixtures (Given-When-Then)
 │   ├── assertions/            # Event assertions and diffing
 │   ├── projections/           # Projection testing utilities
@@ -120,7 +122,7 @@ Use this as the working map before making changes:
 
 ---
 
-## Implemented Features (v1.0.0)
+## Feature overview
 
 **Core**: Event Store with optimistic concurrency, PostgreSQL and in-memory adapters, JSON serializer with event registry, Aggregate interface and AggregateBase.
 
@@ -132,7 +134,7 @@ Use this as the working map before making changes:
 
 **Advanced Patterns**: Saga / Process Manager with compensation, Outbox pattern (stores, processor, Webhook/Kafka/SNS publishers), Event versioning & upcasting with schema registry, Field-level encryption (Local/AWS KMS/Vault Transit providers), GDPR crypto-shredding.
 
-See `docs/roadmap.md` for future development plans.
+See [engineering priorities](website/docs/roadmap.md) and [implementation findings](website/docs/advanced/architecture-review.md).
 
 ---
 
@@ -165,7 +167,7 @@ type Serializer interface {
 }
 
 // Struct constructors use New prefix
-func NewEventStore(adapter EventStoreAdapter, opts ...Option) *EventStore
+func New(adapter adapters.EventStoreAdapter, opts ...Option) *EventStore
 
 // Options pattern for configuration
 type Option func(*EventStore)
@@ -235,14 +237,14 @@ func TestEventStore_Append(t *testing.T) {
         {
             name:            "append to new stream",
             streamID:        "order-123",
-            events:          []EventRecord{{ID: uuid.NewString(), Type: "OrderCreated", Data: []byte("{}")}},
+            events:          []EventRecord{{Type: "OrderCreated", Data: []byte("{}")}},
             expectedVersion: mink.NoStream,
             wantErr:         nil,
         },
         {
             name:            "concurrency conflict",
             streamID:        "order-123",
-            events:          []EventRecord{{ID: uuid.NewString(), Type: "ItemAdded", Data: []byte("{}")}},
+            events:          []EventRecord{{Type: "ItemAdded", Data: []byte("{}")}},
             expectedVersion: 0, // Stream already has version 1
             wantErr:         mink.ErrConcurrencyConflict,
         },
@@ -306,126 +308,16 @@ func (s *EventStore) Append(ctx context.Context, streamID string, events []inter
 
 ## Implementation Guidelines
 
-### Core Types
+### Core types and ownership
 
-```go
-// adapters/adapter.go — types used by adapter implementations
-package adapters
+- The six-method event log and serialized DTOs live in [adapters/adapter.go](adapters/adapter.go). `EventRecord` contains type, data and metadata. The backend assigns the event ID, stream version, global position and timestamp.
+- [aggregate.go](aggregate.go) defines `AggregateBase`. Its pending changes, current version and original version have different roles. Reuse its methods and test replay and successive saves.
+- [store.go](store.go) owns registration and the standard write/read pipeline. Check [outbox.go](outbox.go) independently for routed-write behavior.
+- [adapters/postgres](adapters/postgres) uses `database/sql` with pgx's standard-library driver. The event store is `*postgres.PostgresAdapter`. Initialize it explicitly. Its `Close` closes the injected database handle as well.
+- Saga, audit, idempotency and outbox persistence are separate stores. The event adapter can implement `adapters.OutboxAppender`. Neither bundled adapter implements `adapters.TransactionalAdapter`. PostgreSQL repository `WithTx` uses a caller-owned SQL transaction.
 
-import "time"
-
-// EventRecord represents an event to be stored (input to Append).
-type EventRecord struct {
-    ID       string
-    Type     string
-    Data     []byte
-    Metadata Metadata
-}
-
-// StoredEvent represents a persisted event (returned from Append/Load).
-type StoredEvent struct {
-    ID             string
-    StreamID       string
-    Type           string
-    Data           []byte
-    Metadata       Metadata
-    Version        int64
-    GlobalPosition uint64
-    Timestamp      time.Time
-}
-
-// Metadata contains event context for tracing and multi-tenancy.
-type Metadata struct {
-    CorrelationID string            `json:"correlationId,omitempty"`
-    CausationID   string            `json:"causationId,omitempty"`
-    UserID        string            `json:"userId,omitempty"`
-    TenantID      string            `json:"tenantId,omitempty"`
-    Custom        map[string]string `json:"custom,omitempty"`
-}
-
-// Version constants for optimistic concurrency (defined in root mink package).
-const (
-    AnyVersion   int64 = -1 // No concurrency check
-    NoStream     int64 = 0  // Stream must not exist
-    StreamExists int64 = -2 // Stream must exist
-)
-```
-
-### Aggregate Implementation
-
-```go
-// aggregate.go
-package mink
-
-// Aggregate defines the interface for event-sourced aggregates.
-type Aggregate interface {
-    AggregateID() string
-    AggregateType() string
-    Version() int64
-    ApplyEvent(event interface{}) error
-    UncommittedEvents() []interface{}
-    ClearUncommittedEvents()
-}
-
-// AggregateBase provides a default implementation of Aggregate.
-type AggregateBase struct {
-    id                string
-    aggregateType     string
-    version           int64
-    uncommittedEvents []interface{}
-}
-
-func (a *AggregateBase) AggregateID() string   { return a.id }
-func (a *AggregateBase) AggregateType() string { return a.aggregateType }
-func (a *AggregateBase) Version() int64        { return a.version }
-
-func (a *AggregateBase) SetID(id string)           { a.id = id }
-func (a *AggregateBase) SetType(t string)          { a.aggregateType = t }
-func (a *AggregateBase) SetVersion(v int64)        { a.version = v }
-func (a *AggregateBase) IncrementVersion()         { a.version++ }
-
-func (a *AggregateBase) UncommittedEvents() []interface{} {
-    return a.uncommittedEvents
-}
-
-func (a *AggregateBase) ClearUncommittedEvents() {
-    a.uncommittedEvents = nil
-}
-
-// Apply records an event to be committed.
-// The aggregate should also update its state based on the event.
-func (a *AggregateBase) Apply(event interface{}) {
-    a.uncommittedEvents = append(a.uncommittedEvents, event)
-}
-```
-
-### PostgreSQL Adapter
-
-```go
-// adapters/postgres/ — uses pgx/v5 connection pool
-package postgres
-
-import (
-    "context"
-    "go-mink.dev/adapters"
-)
-
-// Compile-time interface checks
-var _ adapters.EventStoreAdapter = (*Adapter)(nil)
-
-func NewAdapter(connStr string, opts ...Option) (*Adapter, error) {
-    // Initializes pgx connection pool
-}
-
-func (a *Adapter) Append(ctx context.Context, streamID string,
-    events []adapters.EventRecord, expectedVersion int64) ([]adapters.StoredEvent, error) {
-    // Optimistic concurrency via UNIQUE(stream_id, version) constraint
-}
-
-// Also implements: SubscriptionAdapter, TransactionalAdapter, CheckpointAdapter,
-// IdempotencyStore, SagaStore, OutboxStore, OutboxAppender, SnapshotAdapter,
-// StreamQueryAdapter, DiagnosticAdapter, SchemaProvider, MigrationAdapter
-```
+See the [package map](website/docs/getting-started/architecture.md) and
+[capability matrix](website/docs/core/adapters.md) before adding a method.
 
 ---
 
@@ -489,7 +381,7 @@ func TestPostgresAdapter_Append(t *testing.T) {
     
     // Test append
     events := []adapters.EventRecord{
-        {ID: uuid.NewString(), Type: "TestEvent", Data: []byte(`{"key":"value"}`)},
+        {Type: "TestEvent", Data: []byte(`{"key":"value"}`)},
     }
     
     stored, err := adapter.Append(context.Background(), "test-stream", events, mink.NoStream)
@@ -645,67 +537,30 @@ func (a *MyDBAdapter) Load(ctx context.Context, streamID string,
 
 ### Implementing a Projection
 
-```go
-type OrderSummaryProjection struct {
-    repo mink.Repository[OrderSummary]
-}
-
-func (p *OrderSummaryProjection) Name() string {
-    return "OrderSummary"
-}
-
-func (p *OrderSummaryProjection) HandledEvents() []string {
-    return []string{"OrderCreated", "ItemAdded", "OrderShipped"}
-}
-
-func (p *OrderSummaryProjection) Apply(ctx context.Context, tx mink.Transaction, event mink.StoredEvent) error {
-    switch event.Type {
-    case "OrderCreated":
-        var e OrderCreated
-        if err := json.Unmarshal(event.Data, &e); err != nil {
-            return err
-        }
-        return tx.Insert(ctx, &OrderSummary{
-            ID:         e.OrderID,
-            CustomerID: e.CustomerID,
-            Status:     "Created",
-        })
-        
-    case "ItemAdded":
-        var e ItemAdded
-        if err := json.Unmarshal(event.Data, &e); err != nil {
-            return err
-        }
-        return tx.Update(ctx, e.OrderID, func(s *OrderSummary) {
-            s.ItemCount++
-            s.TotalAmount += e.Price * float64(e.Quantity)
-        })
-        
-    case "OrderShipped":
-        return tx.Update(ctx, event.StreamID, func(s *OrderSummary) {
-            s.Status = "Shipped"
-        })
-    }
-    return nil
-}
-```
+Implement `Name` and `HandledEvents` plus the delivery-specific methods in
+[projection.go](projection.go). An inline projection has
+`Apply(context.Context, mink.StoredEvent) error`. Inject a
+`mink.ReadModelRepository[T]` or a narrower dependency. Invoke the engine
+explicitly. An inline callback receives no append transaction. See the
+[read-model guide](website/docs/core/read-models.md).
 
 ---
 
 ## Resources
 
 ### Documentation Files
-- [Introduction](docs/introduction.md) - Problem statement and goals
-- [Architecture](docs/architecture.md) - System design
-- [Event Store](docs/event-store.md) - Event storage design with PostgreSQL schema
-- [Read Models](docs/read-models.md) - Projection system
-- [Adapters](docs/adapters.md) - Database adapter interfaces
-- [CLI](docs/cli.md) - Command-line tooling
-- [API Design](docs/api-design.md) - Public API reference
-- [Advanced Patterns](docs/advanced-patterns.md) - Commands, Sagas, Outbox
-- [Security](docs/security.md) - Encryption, GDPR, Versioning
-- [Testing](docs/testing.md) - BDD fixtures and test utilities
-- [Roadmap](docs/roadmap.md) - Development phases
+- [Adding an adapter](website/docs/guide/implementing-an-adapter.md) - Reusable tests and backend-specific decisions
+- [Introduction](website/docs/getting-started/introduction.md) - Problem statement and goals
+- [Architecture](website/docs/getting-started/architecture.md) - System design
+- [Event Store](website/docs/core/event-store.md) - Event storage design with PostgreSQL schema
+- [Read Models](website/docs/core/read-models.md) - Projection system
+- [Adapters](website/docs/core/adapters.md) - Database adapter interfaces
+- [CLI](website/docs/guide/cli.md) - Command-line tooling
+- [API Design](website/docs/advanced/api-design.md) - Public API reference
+- [Advanced Patterns](website/docs/advanced/advanced-patterns.md) - Commands, Sagas, Outbox
+- [Security](website/docs/security.md) - Encryption, GDPR, Versioning
+- [Testing](website/docs/guide/testing.md) - BDD fixtures and test utilities
+- [Roadmap](website/docs/roadmap.md) - Development phases
 
 ### External References
 - [MartenDB](https://martendb.io/) - .NET inspiration

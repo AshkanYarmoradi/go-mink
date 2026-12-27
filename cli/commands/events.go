@@ -72,7 +72,7 @@ Examples:
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 
-			adapter, cleanup, err := getAdapter(ctx)
+			adapter, cleanup, err := getCapability[adapters.FilteredFeedAdapter](ctx)
 			if err != nil {
 				return err
 			}

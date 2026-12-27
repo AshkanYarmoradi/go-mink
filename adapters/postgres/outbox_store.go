@@ -15,6 +15,7 @@ import (
 // Ensure interface compliance at compile time
 var (
 	_ adapters.OutboxStore         = (*OutboxStore)(nil)
+	_ adapters.FencedOutboxStore   = (*OutboxStore)(nil)
 	_ adapters.SubjectOutboxPurger = (*OutboxStore)(nil)
 )
 
@@ -199,7 +200,7 @@ func (s *OutboxStore) FetchPending(ctx context.Context, limit int) ([]*adapters.
 		WHERE id IN (
 			SELECT id FROM ` + tableQ + `
 			WHERE status = 0 AND scheduled_at <= NOW()
-			ORDER BY scheduled_at
+			ORDER BY scheduled_at, id
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED
 		)
@@ -217,7 +218,58 @@ func (s *OutboxStore) FetchPending(ctx context.Context, limit int) ([]*adapters.
 	return s.scanMessages(rows)
 }
 
-// MarkCompleted marks messages as successfully delivered.
+// CompleteClaims completes current attempts and reports any stale claims.
+func (s *OutboxStore) CompleteClaims(ctx context.Context, claims []adapters.OutboxClaim) error {
+	if len(claims) == 0 {
+		return nil
+	}
+	// Pass all claims as one parameter so batch size does not consume three
+	// bind parameters per message. Compare the database timestamps exactly.
+	batch, err := json.Marshal(claims)
+	if err != nil {
+		return fmt.Errorf("mink/postgres/outbox: encode claims: %w", err)
+	}
+	query := `
+		UPDATE ` + s.fullTableName() + ` AS m
+		SET status = $1, processed_at = NOW()
+		FROM jsonb_to_recordset($2::jsonb) AS c(id uuid, attempt int, claimed_at timestamptz)
+		WHERE m.status = $3 AND m.id = c.id AND m.attempts = c.attempt
+		  AND m.last_attempt_at = c.claimed_at`
+	return s.transitionClaims(ctx, int64(len(claims)), query,
+		int(adapters.OutboxCompleted), string(batch), int(adapters.OutboxProcessing))
+}
+
+// FailClaim records a failure only while the attempt still owns the message.
+func (s *OutboxStore) FailClaim(ctx context.Context, claim adapters.OutboxClaim, lastErr error) error {
+	query := `
+		UPDATE ` + s.fullTableName() + `
+		SET status = $1, last_error = $2
+		WHERE status = $3 AND id = $4 AND attempts = $5 AND last_attempt_at = $6`
+	var message string
+	if lastErr != nil {
+		message = lastErr.Error()
+	}
+	return s.transitionClaims(ctx, 1, query, int(adapters.OutboxFailed), message,
+		int(adapters.OutboxProcessing), claim.ID, claim.Attempt, claim.ClaimedAt)
+}
+
+func (s *OutboxStore) transitionClaims(ctx context.Context, want int64, query string, args ...any) error {
+	result, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("mink/postgres/outbox: update claimed messages: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("mink/postgres/outbox: count updated claims: %w", err)
+	}
+	if count != want {
+		return adapters.ErrOutboxClaimLost
+	}
+	return nil
+}
+
+// MarkCompleted marks messages by ID without checking ownership. Workers
+// that reclaim messages should use CompleteClaims.
 func (s *OutboxStore) MarkCompleted(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
@@ -249,7 +301,8 @@ func (s *OutboxStore) MarkCompleted(ctx context.Context, ids []string) error {
 	return nil
 }
 
-// MarkFailed marks a message as failed with an error description.
+// MarkFailed marks a message by ID without checking ownership. Workers
+// that reclaim messages should use FailClaim.
 func (s *OutboxStore) MarkFailed(ctx context.Context, id string, lastErr error) error {
 	tableQ := s.fullTableName()
 	query := `

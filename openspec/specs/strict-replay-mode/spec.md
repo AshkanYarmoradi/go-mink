@@ -1,7 +1,8 @@
 # strict-replay-mode Specification
 
 ## Purpose
-TBD - created by archiving change replay-type-safety. Update Purpose after archive.
+Let a reader reject unresolved event types instead of silently constructing incomplete state.
+
 ## Requirements
 ### Requirement: WithStrictReplay option
 The `EventStore` SHALL accept a `WithStrictReplay()` option (options-pattern constructor, consistent with the existing `WithX(...)` style). When set, the aggregate-replay path SHALL return an `UnregisteredEventTypeError` from `LoadAggregate` at the first unresolved (unregistered, map-fallback) event instead of warning-and-continuing. When unset, the default lenient warn-and-continue behavior applies. The option SHALL have zero overhead when not configured.

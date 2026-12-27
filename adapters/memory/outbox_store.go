@@ -13,6 +13,7 @@ import (
 // Ensure interface compliance at compile time
 var (
 	_ adapters.OutboxStore         = (*OutboxStore)(nil)
+	_ adapters.FencedOutboxStore   = (*OutboxStore)(nil)
 	_ adapters.SubjectOutboxPurger = (*OutboxStore)(nil)
 )
 
@@ -20,8 +21,9 @@ var (
 // This is primarily intended for testing and development purposes.
 // Note: ScheduleInTx ignores the tx parameter since in-memory storage has no real transactions.
 type OutboxStore struct {
-	mu       sync.RWMutex
-	messages map[string]*adapters.OutboxMessage
+	mu          sync.RWMutex
+	messages    map[string]*adapters.OutboxMessage
+	lastClaimAt time.Time
 }
 
 // NewOutboxStore creates a new in-memory OutboxStore.
@@ -31,7 +33,9 @@ func NewOutboxStore() *OutboxStore {
 	}
 }
 
-// Schedule stores new pending messages with zero delivery attempts.
+// Schedule stores new pending messages with zero delivery attempts. Explicit
+// IDs must be unique within the batch and absent from the store. A duplicate
+// rejects the entire batch with adapters.ErrOutboxMessageAlreadyExists.
 func (s *OutboxStore) Schedule(ctx context.Context, messages []*adapters.OutboxMessage) error {
 	select {
 	case <-ctx.Done():
@@ -42,11 +46,30 @@ func (s *OutboxStore) Schedule(ctx context.Context, messages []*adapters.OutboxM
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Check the full batch before assigning defaults or changing a live claim.
+	ids := make(map[*adapters.OutboxMessage]string, len(messages))
+	seen := make(map[string]struct{}, len(messages))
+	for _, msg := range messages {
+		if msg == nil {
+			return adapters.ErrNilOutboxMessage
+		}
+		if _, repeated := ids[msg]; repeated {
+			return adapters.ErrOutboxMessageAlreadyExists
+		}
+		id := msg.ID
+		if id == "" {
+			id = uuid.NewString()
+		}
+		if _, duplicate := seen[id]; duplicate || s.messages[id] != nil {
+			return adapters.ErrOutboxMessageAlreadyExists
+		}
+		seen[id] = struct{}{}
+		ids[msg] = id
+	}
+
 	now := time.Now()
 	for _, msg := range messages {
-		if msg.ID == "" {
-			msg.ID = uuid.New().String()
-		}
+		msg.ID = ids[msg]
 		if msg.CreatedAt.IsZero() {
 			msg.CreatedAt = now
 		}
@@ -100,6 +123,15 @@ func (s *OutboxStore) FetchPending(ctx context.Context, limit int) ([]*adapters.
 		pending = pending[:limit]
 	}
 
+	// An explicit ID may be reused after cleanup. Keep claims distinct even
+	// when the clock has not advanced since its previous delivery attempt.
+	if len(pending) > 0 {
+		if !now.After(s.lastClaimAt) {
+			now = s.lastClaimAt.Add(time.Nanosecond)
+		}
+		s.lastClaimAt = now
+	}
+
 	// Claim messages by setting status to Processing
 	result := make([]*adapters.OutboxMessage, len(pending))
 	for i, msg := range pending {
@@ -112,7 +144,56 @@ func (s *OutboxStore) FetchPending(ctx context.Context, limit int) ([]*adapters.
 	return result, nil
 }
 
-// MarkCompleted marks messages as successfully delivered.
+// currentClaim must be called with the store locked.
+func (s *OutboxStore) currentClaim(claim adapters.OutboxClaim) *adapters.OutboxMessage {
+	msg := s.messages[claim.ID]
+	if msg == nil || msg.Status != adapters.OutboxProcessing || msg.Attempts != claim.Attempt ||
+		msg.LastAttemptAt == nil || !msg.LastAttemptAt.Equal(claim.ClaimedAt) {
+		return nil
+	}
+	return msg
+}
+
+// CompleteClaims completes current attempts and reports any stale claims.
+func (s *OutboxStore) CompleteClaims(ctx context.Context, claims []adapters.OutboxClaim) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var err error
+	now := time.Now()
+	for _, claim := range claims {
+		msg := s.currentClaim(claim)
+		if msg == nil {
+			err = adapters.ErrOutboxClaimLost
+			continue
+		}
+		msg.Status = adapters.OutboxCompleted
+		msg.ProcessedAt = &now
+	}
+	return err
+}
+
+// FailClaim records a failure only while the attempt still owns the message.
+func (s *OutboxStore) FailClaim(ctx context.Context, claim adapters.OutboxClaim, lastErr error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	msg := s.currentClaim(claim)
+	if msg == nil {
+		return adapters.ErrOutboxClaimLost
+	}
+	failMessage(msg, lastErr)
+	return nil
+}
+
+// MarkCompleted marks messages by ID without checking ownership. Workers
+// that reclaim messages should use CompleteClaims.
 func (s *OutboxStore) MarkCompleted(ctx context.Context, ids []string) error {
 	select {
 	case <-ctx.Done():
@@ -136,7 +217,8 @@ func (s *OutboxStore) MarkCompleted(ctx context.Context, ids []string) error {
 	return nil
 }
 
-// MarkFailed marks a message as failed with an error description.
+// MarkFailed marks a message by ID without checking ownership. Workers
+// that reclaim messages should use FailClaim.
 func (s *OutboxStore) MarkFailed(ctx context.Context, id string, lastErr error) error {
 	select {
 	case <-ctx.Done():
@@ -152,14 +234,17 @@ func (s *OutboxStore) MarkFailed(ctx context.Context, id string, lastErr error) 
 		return adapters.ErrOutboxMessageNotFound
 	}
 
+	failMessage(msg, lastErr)
+	return nil
+}
+
+func failMessage(msg *adapters.OutboxMessage, lastErr error) {
 	msg.Status = adapters.OutboxFailed
 	if lastErr != nil {
 		msg.LastError = lastErr.Error()
 	} else {
 		msg.LastError = ""
 	}
-
-	return nil
 }
 
 // RetryFailed resets eligible failed messages (below per-message max_attempts or global maxAttempts) to pending.

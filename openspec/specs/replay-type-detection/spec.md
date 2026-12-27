@@ -1,7 +1,8 @@
 # replay-type-detection Specification
 
 ## Purpose
-TBD - created by archiving change replay-type-safety. Update Purpose after archive.
+Detect unresolved event types during aggregate replay so a partial reconstruction is visible to the caller.
+
 ## Requirements
 ### Requirement: Aggregate replay detects unresolved event types
 The aggregate-replay path (`EventStore.LoadAggregate` and any internal helper that replays stored events through `Aggregate.ApplyEvent`) SHALL detect when a stored event's `Type` does not resolve to a registered concrete type — i.e. the serializer returned the `map[string]interface{}` fallback — and the aggregate did not consume the event as a raw `StoredEvent`. On detection it SHALL, by default, emit exactly one WARN log per distinct `(streamID, eventType, version)` through the store's configured logger and continue replay. This default behavior SHALL be additive (no signature change, no returned error) so existing callers are not broken.

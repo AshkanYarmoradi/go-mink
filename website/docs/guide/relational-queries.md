@@ -71,8 +71,9 @@ owner IDs. Use `FilterOpIsNull` with `nil` to match missing values.
 ## Read fields from a related row
 
 Each `Join` matches a field from an earlier relation to the joined repository's
-single primary key. Externally managed tables must enforce uniqueness on that
-key. This inner join drops rows with a null or missing match and returns at
+configured single key. Tag that field `pk` and enforce uniqueness in the
+database. Inner joins can use the fallback ID mapping. A [left join](./relational-counts.md)
+requires an explicit key tag. This inner join drops rows with a null or missing match and returns at
 most one row per workspace. Use an existence test for one-to-many relations.
 
 ```go
@@ -233,7 +234,10 @@ Keep the delivery idempotency key stable across claims.
   An existence test can reference outer aliases. Its own alias stays local.
 - Use `postgres.Column` for a column comparison. Plain values and the limit
   become bound parameters. Supported tests are equality, inequality, ordered
-  comparisons, string `LIKE` and the two null tests. Both columns in a
+  comparisons, string `LIKE`, the two null tests and
+  `postgres.IsDistinctFrom`. Use the latter to compare two nullable fields
+  when two NULLs should be equal and one NULL counts as a difference.
+  For a nil literal use `FilterOpIsNull` or `FilterOpIsNotNull`. Both columns in a
   `LIKE` comparison must map to text or character types. A string mapped to
   `uuid` cannot be used for a pattern match. Use `And` and `Or` for
   nonempty groups. Omitting `Where` includes all matching rows.

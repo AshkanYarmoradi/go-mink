@@ -1,7 +1,8 @@
 # registry-introspection Specification
 
 ## Purpose
-TBD - created by archiving change replay-type-safety. Update Purpose after archive.
+Expose registered event names for diagnostics without changing serializer behavior.
+
 ## Requirements
 ### Requirement: RegisteredEventTypes introspection
 The `EventStore` (and/or its serializer) SHALL expose `RegisteredEventTypes() []string` returning the set of currently-registered event type names. The result SHALL be a snapshot safe to call concurrently with registration, and SHALL let an application assert registration completeness in a test or pre-flight check.

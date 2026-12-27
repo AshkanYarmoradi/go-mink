@@ -18,11 +18,11 @@ Understanding how events are persisted, ordered, and queried.
 
 The event store is the foundation of any event-sourced system. It's responsible for:
 
-- **Persisting events** durably and atomically
-- **Ordering events** both within streams and globally
+- **Appending events** atomically, with durability on PostgreSQL
+- **Ordering events** by stream version and assigning cross-stream positions. [Concurrent commits can become visible out of position order](/docs/advanced/architecture-review).
 - **Providing replay** capabilities for rebuilding state
 - **Ensuring consistency** through optimistic concurrency
-- **Enabling subscriptions** for real-time updates
+- **Enabling subscriptions** through optional adapter capabilities
 
 Unlike traditional databases that optimize for reads and updates, event stores optimize for **append** and **sequential read**.
 
@@ -76,6 +76,8 @@ type OrderPlaced struct {
 
 ### 2. EventData (Write Model)
 
+The adapter receives serialized events as `adapters.EventRecord` with the same fields.
+
 ```go
 type EventData struct {
     Type     string   // "OrderPlaced"
@@ -128,7 +130,7 @@ events := []interface{}{
     OrderConfirmed{OrderID: "order-1"},
 }
 
-stored, err := store.Append(ctx, "Order-order-1", events)
+err := store.Append(ctx, "Order-order-1", events)
 ```
 
 ### Version Expectations
@@ -142,7 +144,7 @@ stored, err := store.Append(ctx, "Order-order-1", events)
 
 ```go
 // Creating a new stream
-_, err := store.Append(ctx, "Order-new", events,
+err := store.Append(ctx, "Order-new", events,
     mink.ExpectVersion(mink.NoStream))
 ```
 
@@ -189,7 +191,13 @@ store := mink.New(adapter)
 ```go
 connStr := "postgres://user:pass@db.internal:5432/events?sslmode=verify-full&sslrootcert=/etc/ssl/certs/postgres-ca.crt" // TLS with server-certificate verification; sslmode=disable is for local development only
 adapter, err := postgres.NewAdapter(connStr)
-adapter.Initialize(ctx)
+if err != nil {
+    return err
+}
+defer adapter.Close()
+if err := adapter.Initialize(ctx); err != nil {
+    return err
+}
 store := mink.New(adapter)
 ```
 

@@ -1,7 +1,8 @@
 # in-place-stream-re-encryption Specification
 
 ## Purpose
-TBD - created by archiving change in-place-stream-re-encryption. Update Purpose after archive.
+Protect previously stored payloads while retaining stream identity, versions and global positions. Coordinate maintenance with consumers before rewriting rows.
+
 ## Requirements
 ### Requirement: In-place stream re-encryption
 `EventStore` SHALL provide `ReEncryptStreamInPlace(ctx context.Context, streamID

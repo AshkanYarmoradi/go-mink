@@ -1,7 +1,8 @@
 # outbox-delivery-e2e Specification
 
 ## Purpose
-TBD - created by archiving change end-to-end-test-coverage. Update Purpose after archive.
+Verify scheduling and delivery from an event store through an outbox to external destinations.
+
 ## Requirements
 ### Requirement: Store-to-broker outbox delivery is verified end-to-end
 There SHALL be an end-to-end test that appends an event together with an outbox message via `EventStore.AppendWithOutbox` to a real PostgreSQL store, runs the real `OutboxProcessor` configured with a real publisher, and asserts the message is delivered to the external system and then marked completed in the outbox store. This MUST cover the `outbox/webhook` publisher (against an `httptest.Server`) and the `outbox/kafka` publisher (against `TEST_KAFKA_BROKERS`), replacing the mock-publisher-only coverage that exists today. Delivery MUST be at-least-once: the event is never lost.

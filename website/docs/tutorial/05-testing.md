@@ -54,7 +54,6 @@ package product_test
 
 import (
 	"testing"
-	"time"
 
 	"go-mink.dev/testing/bdd"
 	"github.com/stretchr/testify/assert"
@@ -63,176 +62,58 @@ import (
 )
 
 func TestProduct_Create(t *testing.T) {
-	t.Run("creates product with valid data", func(t *testing.T) {
-		p := product.NewProduct("PROD-001")
-
-		bdd.Given(t, p).
-			When(func() error {
-				return p.Create("WIDGET-001", "Widget Pro", "A professional widget", 99.99, 100)
-			}).
-			Then(product.ProductCreated{
-				ProductID:    "PROD-001",
-				SKU:          "WIDGET-001",
-				Name:         "Widget Pro",
-				Description:  "A professional widget",
-				Price:        99.99,
-				InitialStock: 100,
-			})
-	})
-
-	t.Run("rejects empty SKU", func(t *testing.T) {
-		p := product.NewProduct("PROD-001")
-
-		bdd.Given(t, p).
-			When(func() error {
-				return p.Create("", "Widget Pro", "Description", 99.99, 100)
-			}).
-			ThenError(product.ErrInvalidSKU)
-	})
-
-	t.Run("rejects zero price", func(t *testing.T) {
-		p := product.NewProduct("PROD-001")
-
-		bdd.Given(t, p).
-			When(func() error {
-				return p.Create("SKU-001", "Widget", "Description", 0, 100)
-			}).
-			ThenError(product.ErrInvalidPrice)
-	})
-
-	t.Run("rejects negative stock", func(t *testing.T) {
-		p := product.NewProduct("PROD-001")
-
-		bdd.Given(t, p).
-			When(func() error {
-				return p.Create("SKU-001", "Widget", "Description", 99.99, -5)
-			}).
-			ThenError(product.ErrInvalidStock)
-	})
+    for _, tc := range []struct {
+        name, sku string
+        price float64
+        stock int
+        want error
+    }{
+        {"empty SKU", "", 10, 5, product.ErrInvalidSKU},
+        {"zero price", "SKU-1", 0, 5, product.ErrInvalidPrice},
+        {"negative stock", "SKU-1", 10, -1, product.ErrInvalidQuantity},
+    } {
+        t.Run(tc.name, func(t *testing.T) {
+            p := product.NewProduct("PROD-001")
+            bdd.Given(t, p).When(func() error {
+                return p.Create(tc.sku, "Widget", "Example", tc.price, tc.stock)
+            }).ThenError(tc.want)
+            require.Empty(t, p.UncommittedEvents())
+        })
+    }
 }
 
 func TestProduct_ReserveStock(t *testing.T) {
-	t.Run("reserves available stock", func(t *testing.T) {
-		p := product.NewProduct("PROD-001")
+    created := product.ProductCreated{ProductID: "PROD-001", InitialStock: 5}
+    p := product.NewProduct(created.ProductID)
+    bdd.Given(t, p, created).When(func() error {
+        return p.ReserveStock("ORDER-001", 6)
+    }).ThenError(product.ErrInsufficientStock)
 
-		bdd.Given(t, p,
-			product.ProductCreated{
-				ProductID:    "PROD-001",
-				SKU:          "WIDGET-001",
-				Name:         "Widget Pro",
-				Price:        99.99,
-				InitialStock: 100,
-			},
-		).
-			When(func() error {
-				return p.ReserveStock("ORDER-001", 10)
-			}).
-			Then(product.StockReserved{
-				ProductID:    "PROD-001",
-				OrderID:      "ORDER-001",
-				Quantity:     10,
-			})
-	})
+    require.NoError(t, p.ReserveStock("ORDER-001", 3))
+    require.Len(t, p.UncommittedEvents(), 1)
+    reserved, ok := p.UncommittedEvents()[0].(product.StockReserved)
+    require.True(t, ok)
+    assert.Equal(t, "ORDER-001", reserved.OrderID)
+    assert.Equal(t, 3, reserved.Quantity)
+    assert.False(t, reserved.ReservedAt.IsZero())
+    assert.Equal(t, 2, p.AvailableStock)
 
-	t.Run("rejects when insufficient stock", func(t *testing.T) {
-		p := product.NewProduct("PROD-001")
-
-		bdd.Given(t, p,
-			product.ProductCreated{
-				ProductID:    "PROD-001",
-				SKU:          "WIDGET-001",
-				Name:         "Widget Pro",
-				Price:        99.99,
-				InitialStock: 5,
-			},
-		).
-			When(func() error {
-				return p.ReserveStock("ORDER-001", 10)
-			}).
-			ThenError(product.ErrInsufficientStock)
-	})
-
-	t.Run("rejects after discontinuation", func(t *testing.T) {
-		p := product.NewProduct("PROD-001")
-
-		bdd.Given(t, p,
-			product.ProductCreated{
-				ProductID:    "PROD-001",
-				SKU:          "WIDGET-001",
-				Name:         "Widget Pro",
-				Price:        99.99,
-				InitialStock: 100,
-			},
-			product.ProductDiscontinued{
-				ProductID: "PROD-001",
-				Reason:    "No longer manufactured",
-			},
-		).
-			When(func() error {
-				return p.ReserveStock("ORDER-001", 10)
-			}).
-			ThenError(product.ErrProductDiscontinued)
-	})
-}
-
-func TestProduct_ReleaseStock(t *testing.T) {
-	t.Run("releases previously reserved stock", func(t *testing.T) {
-		p := product.NewProduct("PROD-001")
-
-		bdd.Given(t, p,
-			product.ProductCreated{
-				ProductID:    "PROD-001",
-				SKU:          "WIDGET-001",
-				Name:         "Widget Pro",
-				Price:        99.99,
-				InitialStock: 100,
-			},
-			product.StockReserved{
-				ProductID: "PROD-001",
-				OrderID:   "ORDER-001",
-				Quantity:  10,
-			},
-		).
-			When(func() error {
-				return p.ReleaseStock("ORDER-001", 10)
-			}).
-			Then(product.StockReleased{
-				ProductID: "PROD-001",
-				OrderID:   "ORDER-001",
-				Quantity:  10,
-			})
-	})
-}
-
-func TestProduct_StateTransitions(t *testing.T) {
-	t.Run("tracks available stock correctly", func(t *testing.T) {
-		p := product.NewProduct("PROD-001")
-
-		// Apply events directly to check state
-		require.NoError(t, p.ApplyEvent(product.ProductCreated{
-			ProductID:    "PROD-001",
-			SKU:          "WIDGET-001",
-			Price:        99.99,
-			InitialStock: 100,
-		}))
-		assert.Equal(t, 100, p.AvailableStock())
-
-		require.NoError(t, p.ApplyEvent(product.StockReserved{
-			ProductID: "PROD-001",
-			Quantity:  30,
-		}))
-		assert.Equal(t, 70, p.AvailableStock())
-
-		require.NoError(t, p.ApplyEvent(product.StockAdded{
-			ProductID: "PROD-001",
-			Quantity:  20,
-		}))
-		assert.Equal(t, 90, p.AvailableStock())
-	})
+    replayed := product.NewProduct(created.ProductID)
+    require.NoError(t, replayed.ApplyEvent(created))
+    require.NoError(t, replayed.ApplyEvent(reserved))
+    require.Empty(t, replayed.UncommittedEvents())
+    require.Equal(t, p.AvailableStock, replayed.AvailableStock)
+    require.NoError(t, replayed.ReleaseStock("ORDER-001", "cancelled"))
+    assert.Equal(t, 5, replayed.AvailableStock)
 }
 ```
 
-### Testing Complex Business Scenarios
+`Given` applies history when `When` runs. The product in Part 2 advances its
+version in `ApplyEvent`. Clearing pending events alone would leave a newly
+created product at version zero. For clock-generated values check the
+meaningful fields and timestamp separately.
+
+### Order tests
 
 Create `internal/domain/order/order_test.go`:
 
@@ -240,402 +121,168 @@ Create `internal/domain/order/order_test.go`:
 package order_test
 
 import (
-	"testing"
-	"time"
+    "testing"
 
-	"go-mink.dev/testing/bdd"
-	"github.com/stretchr/testify/assert"
-	"minkshop/internal/domain/order"
+    "github.com/stretchr/testify/require"
+    "go-mink.dev/testing/bdd"
+    "minkshop/internal/domain/order"
 )
 
 func TestOrder_Place(t *testing.T) {
-	t.Run("places order with valid items", func(t *testing.T) {
-		o := order.NewOrder("ORDER-001")
-
-		items := []order.OrderItem{
-			{ProductID: "PROD-001", ProductName: "Widget", Quantity: 2, UnitPrice: 29.99},
-			{ProductID: "PROD-002", ProductName: "Gadget", Quantity: 1, UnitPrice: 49.99},
-		}
-
-		bdd.Given(t, o).
-			When(func() error {
-				return o.Place("CUST-001", items, order.ShippingAddress{
-					Name:       "John Doe",
-					Street:     "123 Main St",
-					City:       "New York",
-					State:      "NY",
-					PostalCode: "10001",
-					Country:    "USA",
-				})
-			}).
-			ThenMatches(func(events []interface{}) bool {
-				if len(events) != 1 {
-					return false
-				}
-				placed, ok := events[0].(order.OrderPlaced)
-				return ok &&
-					placed.OrderID == "ORDER-001" &&
-					placed.CustomerID == "CUST-001" &&
-					len(placed.Items) == 2 &&
-					placed.TotalAmount > 0
-			})
-	})
-
-	t.Run("rejects empty order", func(t *testing.T) {
-		o := order.NewOrder("ORDER-001")
-
-		bdd.Given(t, o).
-			When(func() error {
-				return o.Place("CUST-001", []order.OrderItem{}, order.ShippingAddress{})
-			}).
-			ThenError(order.ErrEmptyOrder)
-	})
-
-	t.Run("rejects duplicate order placement", func(t *testing.T) {
-		o := order.NewOrder("ORDER-001")
-
-		bdd.Given(t, o,
-			order.OrderPlaced{
-				OrderID:    "ORDER-001",
-				CustomerID: "CUST-001",
-				Items:      []order.OrderItem{{ProductID: "PROD-001", Quantity: 1, UnitPrice: 29.99}},
-			},
-		).
-			When(func() error {
-				return o.Place("CUST-002", []order.OrderItem{}, order.ShippingAddress{})
-			}).
-			ThenError(order.ErrOrderAlreadyPlaced)
-	})
+    address := order.ShippingAddress{Street: "Example Street", City: "Delft"}
+    items := []order.OrderLineItem{{
+        ProductID: "PROD-001", Quantity: 2, UnitPrice: 10, Subtotal: 20,
+    }}
+    o := order.NewOrder("ORDER-001")
+    bdd.Given(t, o).When(func() error {
+        return o.Place("C1", "CART1", nil, address, 3, 0.1)
+    }).ThenError(order.ErrEmptyOrder)
+    require.NoError(t, o.Place("C1", "CART1", items, address, 3, 0.1))
+    require.Len(t, o.UncommittedEvents(), 1)
+    placed, ok := o.UncommittedEvents()[0].(order.OrderPlaced)
+    require.True(t, ok)
+    require.Equal(t, 25.0, placed.TotalAmount)
+    require.False(t, placed.PlacedAt.IsZero())
 }
 
 func TestOrder_Ship(t *testing.T) {
-	t.Run("ships confirmed order", func(t *testing.T) {
-		o := order.NewOrder("ORDER-001")
+    placed := order.OrderPlaced{OrderID: "ORDER-001", TotalAmount: 25}
+    o := order.NewOrder(placed.OrderID)
+    bdd.Given(t, o, placed).When(func() error {
+        return o.Ship("TRACK-1", "carrier")
+    }).ThenError(order.ErrOrderNotConfirmed)
+    require.Empty(t, o.UncommittedEvents())
 
-		bdd.Given(t, o,
-			order.OrderPlaced{
-				OrderID:    "ORDER-001",
-				CustomerID: "CUST-001",
-			},
-			order.PaymentReceived{
-				OrderID: "ORDER-001",
-				Amount:  109.97,
-			},
-			order.OrderConfirmed{
-				OrderID: "ORDER-001",
-			},
-		).
-			When(func() error {
-				return o.Ship("TRACK-12345", "FedEx")
-			}).
-			Then(order.OrderShipped{
-				OrderID:        "ORDER-001",
-				TrackingNumber: "TRACK-12345",
-				Carrier:        "FedEx",
-			})
-	})
-
-	t.Run("cannot ship unconfirmed order", func(t *testing.T) {
-		o := order.NewOrder("ORDER-001")
-
-		bdd.Given(t, o,
-			order.OrderPlaced{OrderID: "ORDER-001", CustomerID: "CUST-001"},
-		).
-			When(func() error {
-				return o.Ship("TRACK-12345", "FedEx")
-			}).
-			ThenError(order.ErrOrderNotConfirmed)
-	})
-
-	t.Run("cannot ship already shipped order", func(t *testing.T) {
-		o := order.NewOrder("ORDER-001")
-
-		bdd.Given(t, o,
-			order.OrderPlaced{OrderID: "ORDER-001"},
-			order.PaymentReceived{OrderID: "ORDER-001"},
-			order.OrderConfirmed{OrderID: "ORDER-001"},
-			order.OrderShipped{OrderID: "ORDER-001", TrackingNumber: "TRACK-001"},
-		).
-			When(func() error {
-				return o.Ship("TRACK-002", "UPS")
-			}).
-			ThenError(order.ErrOrderAlreadyShipped)
-	})
-}
-
-func TestOrder_Cancel(t *testing.T) {
-	t.Run("cancels pending order", func(t *testing.T) {
-		o := order.NewOrder("ORDER-001")
-
-		bdd.Given(t, o,
-			order.OrderPlaced{OrderID: "ORDER-001", CustomerID: "CUST-001"},
-		).
-			When(func() error {
-				return o.Cancel("Customer changed mind")
-			}).
-			Then(order.OrderCancelled{
-				OrderID: "ORDER-001",
-				Reason:  "Customer changed mind",
-			})
-	})
-
-	t.Run("cannot cancel shipped order", func(t *testing.T) {
-		o := order.NewOrder("ORDER-001")
-
-		bdd.Given(t, o,
-			order.OrderPlaced{OrderID: "ORDER-001"},
-			order.PaymentReceived{OrderID: "ORDER-001"},
-			order.OrderConfirmed{OrderID: "ORDER-001"},
-			order.OrderShipped{OrderID: "ORDER-001"},
-		).
-			When(func() error {
-				return o.Cancel("Changed mind")
-			}).
-			ThenError(order.ErrCannotCancelShippedOrder)
-	})
-}
-
-func TestOrder_CompleteLifecycle(t *testing.T) {
-	t.Run("full order lifecycle", func(t *testing.T) {
-		o := order.NewOrder("ORDER-001")
-
-		// Given: no prior events
-		bdd.Given(t, o).
-			// When: place order
-			When(func() error {
-				return o.Place("CUST-001", []order.OrderItem{
-					{ProductID: "PROD-001", ProductName: "Widget", Quantity: 2, UnitPrice: 29.99},
-				}, order.ShippingAddress{
-					Name: "John Doe", Street: "123 Main", City: "NYC", State: "NY", PostalCode: "10001", Country: "USA",
-				})
-			}).
-			ThenNoError()
-
-		// Check state after placement
-		assert.Equal(t, order.StatusPending, o.Status())
-
-		// Process payment
-		bdd.Given(t, o). // Continues from current state
-			When(func() error {
-				return o.ReceivePayment("PAY-001", 59.98, "card")
-			}).
-			ThenNoError()
-		
-		assert.Equal(t, order.StatusPaid, o.Status())
-
-		// Confirm order
-		bdd.Given(t, o).
-			When(func() error {
-				return o.Confirm()
-			}).
-			ThenNoError()
-		
-		assert.Equal(t, order.StatusConfirmed, o.Status())
-
-		// Ship order
-		bdd.Given(t, o).
-			When(func() error {
-				return o.Ship("TRACK-123", "FedEx")
-			}).
-			ThenNoError()
-		
-		assert.Equal(t, order.StatusShipped, o.Status())
-
-		// Deliver order
-		bdd.Given(t, o).
-			When(func() error {
-				return o.MarkDelivered("Signed by recipient")
-			}).
-			ThenNoError()
-		
-		assert.Equal(t, order.StatusDelivered, o.Status())
-	})
+    require.NoError(t, o.ReceivePayment("PAY-1", 25, "card"))
+    require.NoError(t, o.Confirm())
+    require.NoError(t, o.Ship("TRACK-1", "carrier"))
+    require.ErrorIs(t, o.Cancel("late", "C1"), order.ErrOrderAlreadyShipped)
+    require.Equal(t, order.StatusShipped, o.Status)
 }
 ```
 
----
-
 ## Part 2: Testing Projections
 
-Create `internal/projections/product_catalog_test.go`:
+Test one handler by passing the same repository to the projection
+constructor and the fixture. The fixture serializes domain event values
+as JSON, assigns stream versions and calls `Apply` directly. It does not
+exercise worker scheduling, retries or checkpoint persistence.
+
+Create `internal/projections/product_catalog_test.go` in the
+[Part 4 application](./04-projections.md).
 
 ```go
 package projections_test
 
 import (
-	"context"
-	"encoding/json"
-	"testing"
-	"time"
+    "testing"
 
-	"go-mink.dev"
-	"go-mink.dev/testing/projections"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"minkshop/internal/domain/product"
-	proj "minkshop/internal/projections"
+    "github.com/stretchr/testify/require"
+    "go-mink.dev"
+    fixtures "go-mink.dev/testing/projections"
+    "minkshop/internal/domain/product"
+    "minkshop/internal/projections"
 )
 
 func TestProductCatalogProjection(t *testing.T) {
-	t.Run("creates product view from ProductCreated", func(t *testing.T) {
-		// Arrange
-		repo := mink.NewInMemoryRepository(func(p *proj.ProductView) string {
-			return p.ProductID
-		})
-		projection := proj.NewProductCatalogProjection(repo)
-		ctx := context.Background()
+    repo := mink.NewInMemoryRepository(func(p *projections.ProductView) string {
+        return p.ProductID
+    })
+    catalog := projections.NewProductCatalogProjection(repo)
+    test := fixtures.TestInlineProjection[projections.ProductView](t, catalog).
+        WithRepository(repo)
 
-		event := projections.NewTestEvent("ProductCreated", 
-			product.ProductCreated{
-				ProductID:    "PROD-001",
-				SKU:          "WIDGET-001",
-				Name:         "Widget Pro",
-				Description:  "Professional widget",
-				Price:        99.99,
-				InitialStock: 50,
-				CreatedAt:    time.Now(),
-			},
-		)
+    test.GivenDomainEvents("Product-p1",
+        product.ProductCreated{ProductID: "p1", Name: "Table lamp", InitialStock: 2},
+        product.StockReserved{ProductID: "p1", OrderID: "o1", Quantity: 2},
+    )
+    test.ThenReadModelCount(1)
+    view, err := repo.Get(t.Context(), "p1")
+    require.NoError(t, err)
+    require.Zero(t, view.AvailableStock)
+    require.Equal(t, 2, view.ReservedStock)
+    require.False(t, view.IsAvailable)
 
-		// Act
-		err := projection.Apply(ctx, event)
-
-		// Assert
-		require.NoError(t, err)
-		view, err := repo.Get(ctx, "PROD-001")
-		require.NoError(t, err)
-		assert.Equal(t, "WIDGET-001", view.SKU)
-		assert.Equal(t, "Widget Pro", view.Name)
-		assert.Equal(t, 99.99, view.Price)
-		assert.Equal(t, 50, view.AvailableStock)
-		assert.True(t, view.IsAvailable)
-		assert.False(t, view.IsDiscontinued)
-	})
-
-	t.Run("updates stock on StockReserved", func(t *testing.T) {
-		// Arrange
-		repo := mink.NewInMemoryRepository(func(p *proj.ProductView) string {
-			return p.ProductID
-		})
-		projection := proj.NewProductCatalogProjection(repo)
-		ctx := context.Background()
-
-		// Create initial product
-		_ = repo.Insert(ctx, &proj.ProductView{
-			ProductID:      "PROD-001",
-			AvailableStock: 50,
-			IsAvailable:    true,
-		})
-
-		event := projections.NewTestEvent("StockReserved",
-			product.StockReserved{
-				ProductID:  "PROD-001",
-				OrderID:    "ORDER-001",
-				Quantity:   10,
-				ReservedAt: time.Now(),
-			},
-		)
-
-		// Act
-		err := projection.Apply(ctx, event)
-
-		// Assert
-		require.NoError(t, err)
-		view, _ := repo.Get(ctx, "PROD-001")
-		assert.Equal(t, 40, view.AvailableStock)
-		assert.Equal(t, 10, view.ReservedStock)
-	})
-
-	t.Run("marks unavailable when stock depleted", func(t *testing.T) {
-		// Arrange
-		repo := mink.NewInMemoryRepository(func(p *proj.ProductView) string {
-			return p.ProductID
-		})
-		projection := proj.NewProductCatalogProjection(repo)
-		ctx := context.Background()
-
-		_ = repo.Insert(ctx, &proj.ProductView{
-			ProductID:      "PROD-001",
-			AvailableStock: 5,
-			IsAvailable:    true,
-		})
-
-		event := projections.NewTestEvent("StockReserved",
-			product.StockReserved{
-				ProductID: "PROD-001",
-				OrderID:   "ORDER-001",
-				Quantity:  5,
-			},
-		)
-
-		// Act
-		err := projection.Apply(ctx, event)
-
-		// Assert
-		require.NoError(t, err)
-		view, _ := repo.Get(ctx, "PROD-001")
-		assert.Equal(t, 0, view.AvailableStock)
-		assert.False(t, view.IsAvailable)
-	})
+    test.GivenDomainEvents("Product-p1",
+        product.StockReleased{ProductID: "p1", OrderID: "o1", Quantity: 2},
+    )
+    view, err = repo.Get(t.Context(), "p1")
+    require.NoError(t, err)
+    require.Equal(t, 2, view.AvailableStock)
+    require.Zero(t, view.ReservedStock)
+    require.True(t, view.IsAvailable)
 }
 
-func TestProductCatalogProjection_EventSequence(t *testing.T) {
-	t.Run("handles full product lifecycle", func(t *testing.T) {
-		repo := mink.NewInMemoryRepository(func(p *proj.ProductView) string {
-			return p.ProductID
-		})
-		projection := proj.NewProductCatalogProjection(repo)
-		ctx := context.Background()
-		now := time.Now()
-
-		// Helper to create events
-		makeEvent := func(eventType string, data interface{}) mink.StoredEvent {
-			jsonData, _ := json.Marshal(data)
-			return mink.StoredEvent{
-				ID:        "evt-" + eventType,
-				StreamID:  "product-PROD-001",
-				Type:      eventType,
-				Data:      jsonData,
-				Timestamp: now,
-			}
-		}
-
-		events := []mink.StoredEvent{
-			makeEvent("ProductCreated", product.ProductCreated{
-				ProductID: "PROD-001", SKU: "SKU-001", Name: "Widget",
-				Price: 99.99, InitialStock: 100, CreatedAt: now,
-			}),
-			makeEvent("StockReserved", product.StockReserved{
-				ProductID: "PROD-001", OrderID: "ORD-1", Quantity: 30, ReservedAt: now,
-			}),
-			makeEvent("StockShipped", product.StockShipped{
-				ProductID: "PROD-001", OrderID: "ORD-1", Quantity: 30, ShippedAt: now,
-			}),
-			makeEvent("PriceChanged", product.PriceChanged{
-				ProductID: "PROD-001", OldPrice: 99.99, NewPrice: 79.99, ChangedAt: now,
-			}),
-			makeEvent("StockAdded", product.StockAdded{
-				ProductID: "PROD-001", Quantity: 50, AddedAt: now,
-			}),
-		}
-
-		// Apply all events
-		for _, event := range events {
-			require.NoError(t, projection.Apply(ctx, event))
-		}
-
-		// Verify final state
-		view, err := repo.Get(ctx, "PROD-001")
-		require.NoError(t, err)
-
-		assert.Equal(t, "Widget", view.Name)
-		assert.Equal(t, 79.99, view.Price)                   // Price changed
-		assert.Equal(t, 120, view.AvailableStock)            // 100 - 30 + 50
-		assert.Equal(t, 0, view.ReservedStock)               // 30 reserved, 30 shipped
-		assert.True(t, view.IsAvailable)
-	})
+func TestOrderActivityReplay(t *testing.T) {
+    rows := mink.NewInMemoryRepository(func(a *projections.Activity) string { return a.ID })
+    activity := &projections.OrderActivity{
+        AsyncProjectionBase: mink.NewAsyncProjectionBase("OrderActivity", "OrderPlaced"),
+        Rows: rows,
+    }
+    event := mink.StoredEvent{ID: "evt-1", StreamID: "Order-o1", Type: "OrderPlaced"}
+    require.NoError(t, activity.Apply(t.Context(), event))
+    require.NoError(t, activity.Apply(t.Context(), event))
+    require.Equal(t, 1, rows.Len())
 }
 ```
+
+Exercise the delivery boundary separately. The following test imports
+`minkshop/internal/views` and verifies that a later append cannot change
+the result for an earlier range. Add it as
+`internal/views/delivery_test.go`.
+
+```go
+package views_test
+
+import (
+    "context"
+    "testing"
+    "time"
+
+    "github.com/stretchr/testify/require"
+    "go-mink.dev"
+    "go-mink.dev/adapters/memory"
+    "minkshop/internal/domain/product"
+    "minkshop/internal/views"
+)
+
+func TestDeliverVersionRange(t *testing.T) {
+    ctx := t.Context()
+    store := mink.New(memory.NewAdapter())
+    t.Cleanup(func() { require.NoError(t, store.Close()) })
+    require.NoError(t, store.Initialize(ctx))
+    store.RegisterEvents(product.AllEvents()...)
+    side, err := views.Start(ctx, store)
+    require.NoError(t, err)
+    t.Cleanup(func() {
+        shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+        defer cancel()
+        require.NoError(t, side.Engine.Stop(shutdown))
+    })
+
+    const stream = "Product-p1"
+    require.NoError(t, store.Append(ctx, stream, []any{
+        product.ProductCreated{ProductID: "p1", InitialStock: 2},
+    }, mink.ExpectVersion(mink.NoStream)))
+    require.NoError(t, store.Append(ctx, stream, []any{
+        product.StockReserved{ProductID: "p1", OrderID: "o1", Quantity: 1},
+    }, mink.ExpectVersion(1)))
+
+    require.NoError(t, side.Deliver(ctx, store, stream, 0, 1))
+    first, err := side.ProductRepo.Get(ctx, "p1")
+    require.NoError(t, err)
+    require.Equal(t, 2, first.AvailableStock)
+
+    require.NoError(t, side.Deliver(ctx, store, stream, 1, 2))
+    next, err := side.ProductRepo.Get(ctx, "p1")
+    require.NoError(t, err)
+    require.Equal(t, 1, next.AvailableStock)
+}
+```
+
+Run `go test -count=1 ./internal/projections ./internal/views`. The
+`TestReadSide` integration test from Part 4 also starts the async worker
+and waits for the activity row with a deadline.
 
 ---
 
@@ -651,6 +298,7 @@ package product_test
 import (
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"go-mink.dev/testing/assertions"
 	"minkshop/internal/domain/product"
 )
@@ -665,25 +313,21 @@ func TestProductEvents_WithAssertions(t *testing.T) {
 		assertions.AssertEventTypes(t, events, "ProductCreated")
 		assertions.AssertEventCount(t, events, 1)
 		
-		// Deep field matching
-		assertions.AssertEvent(t, events[0], assertions.EventMatcher{
-			Type: "ProductCreated",
-			Fields: map[string]interface{}{
-				"ProductID":    "PROD-001",
-				"SKU":          "SKU-001",
-				"Name":         "Widget",
-				"Price":        99.99,
-				"InitialStock": 50,
-			},
-		})
+		require.Len(t, events, 1)
+		created, ok := events[0].(product.ProductCreated)
+		require.True(t, ok)
+		require.Equal(t, "PROD-001", created.ProductID)
+		require.Equal(t, "SKU-001", created.SKU)
+		require.Equal(t, "Widget", created.Name)
+		require.Equal(t, 99.99, created.Price)
+		require.Equal(t, 50, created.InitialStock)
 	})
 
 	t.Run("multiple events in sequence", func(t *testing.T) {
 		p := product.NewProduct("PROD-001")
-		_ = p.Create("SKU-001", "Widget", "Desc", 99.99, 100)
-		p.ClearUncommittedEvents()
-		_ = p.ReserveStock("ORDER-001", 10)
-		_ = p.ReserveStock("ORDER-002", 20)
+		require.NoError(t, p.ApplyEvent(product.ProductCreated{ProductID: "PROD-001", InitialStock: 100}))
+		require.NoError(t, p.ReserveStock("ORDER-001", 10))
+		require.NoError(t, p.ReserveStock("ORDER-002", 20))
 
 		events := p.UncommittedEvents()
 
@@ -692,22 +336,13 @@ func TestProductEvents_WithAssertions(t *testing.T) {
 			"StockReserved",
 		)
 
-		// Check each event
-		assertions.AssertEvent(t, events[0], assertions.EventMatcher{
-			Type: "StockReserved",
-			Fields: map[string]interface{}{
-				"OrderID":  "ORDER-001",
-				"Quantity": 10,
-			},
-		})
-
-		assertions.AssertEvent(t, events[1], assertions.EventMatcher{
-			Type: "StockReserved",
-			Fields: map[string]interface{}{
-				"OrderID":  "ORDER-002",
-				"Quantity": 20,
-			},
-		})
+		require.Len(t, events, 2)
+		for i, id := range []string{"ORDER-001", "ORDER-002"} {
+			reserved, ok := events[i].(product.StockReserved)
+			require.True(t, ok)
+			require.Equal(t, id, reserved.OrderID)
+			require.Equal(t, 10*(i+1), reserved.Quantity)
+		}
 	})
 
 	t.Run("diff shows field differences", func(t *testing.T) {
@@ -727,8 +362,8 @@ func TestProductEvents_WithAssertions(t *testing.T) {
 			InitialStock: 50,
 		}
 
-		diff := assertions.DiffEvents(expected, actual)
-		t.Logf("Event diff:\n%s", diff)
+		diff := assertions.DiffEvents([]any{expected}, []any{actual})
+		t.Logf("Event diff:\n%v", diff)
 		// Useful for debugging test failures
 	})
 }
@@ -738,277 +373,56 @@ func TestProductEvents_WithAssertions(t *testing.T) {
 
 ## Part 4: Integration Tests
 
-Create `internal/integration/integration_test.go`:
+Start a disposable PostgreSQL instance with `make infra-up` from the
+go-mink checkout. The fixture connects to a server that is already running,
+creates a schema for the test and drops it during cleanup. See
+[environment settings](/docs/guide/testing#environment-variables).
+Check the verbose output for skips when the server is unavailable.
+
+Create `internal/integration/integration_test.go` in the tutorial application.
 
 ```go
 package integration_test
 
 import (
-	"context"
-	"os"
-	"testing"
-	"time"
+    "testing"
 
-	"go-mink.dev"
-	"go-mink.dev/adapters/postgres"
-	"go-mink.dev/testing/containers"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	
-	"minkshop/internal/app"
-	"minkshop/internal/commands"
+    "github.com/stretchr/testify/require"
+    "go-mink.dev/adapters"
+    "go-mink.dev/adapters/postgres"
+    "go-mink.dev/testing/containers"
 )
 
-var testContainer *containers.PostgresContainer
-
-func TestMain(m *testing.M) {
-	// Skip if running short tests
-	if testing.Short() {
-		os.Exit(m.Run())
-	}
-
-	// Start PostgreSQL container
-	ctx := context.Background()
-	var err error
-	testContainer, err = containers.NewPostgresContainer(ctx)
-	if err != nil {
-		panic("Failed to start PostgreSQL container: " + err.Error())
-	}
-
-	// Run tests
-	code := m.Run()
-
-	// Cleanup
-	if err := testContainer.Terminate(ctx); err != nil {
-		panic("Failed to terminate container: " + err.Error())
-	}
-
-	os.Exit(code)
-}
-
-func TestApplication_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Create application with test container
-	application, err := app.New(ctx, app.Config{
-		DatabaseURL: testContainer.ConnectionString(),
-	})
-	require.NoError(t, err)
-	defer application.Close()
-
-	t.Run("creates and retrieves product", func(t *testing.T) {
-		// Create product
-		cmd := &commands.CreateProduct{
-			ProductID:    "PROD-INT-001",
-			SKU:          "INT-SKU-001",
-			Name:         "Integration Test Widget",
-			Description:  "A widget for integration testing",
-			Price:        49.99,
-			InitialStock: 25,
-		}
-
-		result, err := application.CommandBus.Dispatch(ctx, cmd)
-		require.NoError(t, err)
-		assert.False(t, result.IsError())
-		assert.Equal(t, "PROD-INT-001", result.AggregateID)
-
-		// Give projections time to process
-		time.Sleep(100 * time.Millisecond)
-
-		// Query the product
-		view, err := application.ProductRepo.Get(ctx, "PROD-INT-001")
-		require.NoError(t, err)
-		assert.Equal(t, "Integration Test Widget", view.Name)
-		assert.Equal(t, 49.99, view.Price)
-		assert.Equal(t, 25, view.AvailableStock)
-	})
-
-	t.Run("handles concurrent stock reservations", func(t *testing.T) {
-		// Create product
-		createCmd := &commands.CreateProduct{
-			ProductID:    "PROD-CONCURRENT",
-			SKU:          "CONC-001",
-			Name:         "Concurrent Test Product",
-			Price:        19.99,
-			InitialStock: 10,
-		}
-		_, err := application.CommandBus.Dispatch(ctx, createCmd)
-		require.NoError(t, err)
-
-		// Try to reserve more than available concurrently
-		reserveCmd1 := &commands.ReserveStock{
-			ProductID: "PROD-CONCURRENT",
-			OrderID:   "ORDER-C1",
-			Quantity:  7,
-		}
-		reserveCmd2 := &commands.ReserveStock{
-			ProductID: "PROD-CONCURRENT",
-			OrderID:   "ORDER-C2",
-			Quantity:  7,
-		}
-
-		// One should succeed, one should fail
-		result1, err1 := application.CommandBus.Dispatch(ctx, reserveCmd1)
-		result2, err2 := application.CommandBus.Dispatch(ctx, reserveCmd2)
-
-		// Check that exactly one succeeded
-		success := 0
-		if err1 == nil && !result1.IsError() {
-			success++
-		}
-		if err2 == nil && !result2.IsError() {
-			success++
-		}
-
-		assert.Equal(t, 1, success, "Exactly one reservation should succeed")
-	})
-
-	t.Run("full order flow", func(t *testing.T) {
-		// 1. Create product
-		createProductCmd := &commands.CreateProduct{
-			ProductID:    "PROD-FLOW-001",
-			SKU:          "FLOW-001",
-			Name:         "Flow Test Product",
-			Price:        29.99,
-			InitialStock: 100,
-		}
-		_, err := application.CommandBus.Dispatch(ctx, createProductCmd)
-		require.NoError(t, err)
-
-		// 2. Create cart and add items
-		addToCartCmd := &commands.AddToCart{
-			CartID:      "CART-FLOW-001",
-			CustomerID:  "CUST-FLOW-001",
-			ProductID:   "PROD-FLOW-001",
-			ProductName: "Flow Test Product",
-			Quantity:    2,
-			UnitPrice:   29.99,
-		}
-		_, err = application.CommandBus.Dispatch(ctx, addToCartCmd)
-		require.NoError(t, err)
-
-		// 3. Checkout cart
-		checkoutCmd := &commands.CheckoutCart{
-			CartID: "CART-FLOW-001",
-			ShippingAddress: commands.AddressDTO{
-				Name:       "Test User",
-				Street:     "123 Test St",
-				City:       "Test City",
-				State:      "TS",
-				PostalCode: "12345",
-				Country:    "Testland",
-			},
-		}
-		result, err := application.CommandBus.Dispatch(ctx, checkoutCmd)
-		require.NoError(t, err)
-		orderID := result.AggregateID
-
-		// 4. Process payment
-		paymentCmd := &commands.ReceivePayment{
-			OrderID:       orderID,
-			TransactionID: "TXN-001",
-			Amount:        59.98,
-			PaymentMethod: "card",
-		}
-		_, err = application.CommandBus.Dispatch(ctx, paymentCmd)
-		require.NoError(t, err)
-
-		// 5. Confirm order
-		confirmCmd := &commands.ConfirmOrder{OrderID: orderID}
-		_, err = application.CommandBus.Dispatch(ctx, confirmCmd)
-		require.NoError(t, err)
-
-		// 6. Ship order
-		shipCmd := &commands.ShipOrder{
-			OrderID:        orderID,
-			TrackingNumber: "TRACK-FLOW-001",
-			Carrier:        "TestCarrier",
-		}
-		_, err = application.CommandBus.Dispatch(ctx, shipCmd)
-		require.NoError(t, err)
-
-		// Give projections time
-		time.Sleep(200 * time.Millisecond)
-
-		// 7. Verify order state
-		orderView, err := application.OrderRepo.Get(ctx, orderID)
-		require.NoError(t, err)
-		assert.Equal(t, "shipped", orderView.Status)
-		assert.Equal(t, "TRACK-FLOW-001", orderView.TrackingNumber)
-		assert.Equal(t, 2, orderView.ItemCount)
-
-		// 8. Verify product stock was reduced
-		productView, err := application.ProductRepo.Get(ctx, "PROD-FLOW-001")
-		require.NoError(t, err)
-		assert.Equal(t, 98, productView.AvailableStock) // 100 - 2
-	})
-}
-
 func TestEventStore_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test")
-	}
+    fixture := containers.NewIntegrationTest(t)
+    ctx := fixture.Context()
+    db, err := postgres.NewAdapterWithDB(fixture.DB(), postgres.WithSchema(fixture.Schema()))
+    require.NoError(t, err)
+    require.NoError(t, db.Initialize(ctx))
 
-	ctx := context.Background()
+    records := []adapters.EventRecord{
+        {Type: "ProductCreated", Data: []byte(`{"sku":"A"}`)},
+        {Type: "StockReserved", Data: []byte(`{"quantity":2}`)},
+    }
+    written, err := db.Append(ctx, "Product-1", records, adapters.NoStream)
+    require.NoError(t, err)
+    require.Len(t, written, 2)
 
-	// Create adapter
-	adapter, err := postgres.NewAdapter(testContainer.ConnectionString())
-	require.NoError(t, err)
-	defer adapter.Close()
+    _, err = db.Append(ctx, "Product-1", records, adapters.NoStream)
+    require.ErrorIs(t, err, adapters.ErrConcurrencyConflict)
 
-	require.NoError(t, adapter.Initialize(ctx))
-
-	store := mink.New(adapter)
-
-	t.Run("appends and loads events", func(t *testing.T) {
-		streamID := "test-stream-" + time.Now().Format("150405")
-
-		// Append events
-		events := []mink.EventData{
-			{Type: "TestCreated", Data: []byte(`{"id":"1"}`)},
-			{Type: "TestUpdated", Data: []byte(`{"id":"1","value":"updated"}`)},
-		}
-
-		stored, err := adapter.Append(ctx, streamID, events, mink.NoStream)
-		require.NoError(t, err)
-		assert.Len(t, stored, 2)
-		assert.Equal(t, int64(1), stored[0].Version)
-		assert.Equal(t, int64(2), stored[1].Version)
-
-		// Load events
-		loaded, err := adapter.Load(ctx, streamID, 0)
-		require.NoError(t, err)
-		assert.Len(t, loaded, 2)
-		assert.Equal(t, "TestCreated", loaded[0].Type)
-		assert.Equal(t, "TestUpdated", loaded[1].Type)
-	})
-
-	t.Run("handles optimistic concurrency", func(t *testing.T) {
-		streamID := "concurrency-test-" + time.Now().Format("150405")
-
-		// First append
-		_, err := adapter.Append(ctx, streamID, []mink.EventData{
-			{Type: "Event1", Data: []byte(`{}`)},
-		}, mink.NoStream)
-		require.NoError(t, err)
-
-		// Second append with wrong version
-		_, err = adapter.Append(ctx, streamID, []mink.EventData{
-			{Type: "Event2", Data: []byte(`{}`)},
-		}, mink.NoStream) // Should be version 1
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, mink.ErrConcurrencyConflict)
-	})
+    afterFirst, err := db.Load(ctx, "Product-1", 1)
+    require.NoError(t, err)
+    require.Len(t, afterFirst, 1)
+    require.Equal(t, written[1].ID, afterFirst[0].ID)
 }
 ```
 
----
+The fixture owns the pool and needs it for cleanup. This test passes
+serialized `adapters.EventRecord` values directly to the backend.
+A test of `mink.EventStore` should pass domain events and use the registered
+serializer. Test command dispatch, delivery and reading a view separately so
+a successful append cannot hide a missing projection.
 
 ## Part 5: Test Helpers
 
@@ -1041,7 +455,7 @@ type TestFixture struct {
 func NewTestFixture(t *testing.T) *TestFixture {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	adapter := memory.NewAdapter()
 	store := mink.New(adapter)
 
@@ -1052,6 +466,9 @@ func NewTestFixture(t *testing.T) *TestFixture {
 
 	t.Cleanup(func() {
 		cancel()
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
 	})
 
 	return &TestFixture{
@@ -1077,13 +494,13 @@ func (f *TestFixture) CreateProduct(t *testing.T, id, sku, name string, price fl
 }
 
 // CreateOrder is a helper to create an order in tests.
-func (f *TestFixture) CreateOrder(t *testing.T, orderID, customerID string, items []order.OrderItem) *order.Order {
+func (f *TestFixture) CreateOrder(t *testing.T, orderID, customerID string, items []order.OrderLineItem) *order.Order {
 	t.Helper()
 
 	o := order.NewOrder(orderID)
-	if err := o.Place(customerID, items, order.ShippingAddress{
+	if err := o.Place(customerID, "CART-1", items, order.ShippingAddress{
 		Name: "Test", Street: "123 Test", City: "Test", State: "TS", PostalCode: "12345", Country: "Test",
-	}); err != nil {
+	}, 0, 0); err != nil {
 		t.Fatalf("Failed to place order: %v", err)
 	}
 	if err := f.Store.SaveAggregate(f.Ctx, o); err != nil {
@@ -1101,7 +518,7 @@ func (f *TestFixture) CreateOrder(t *testing.T, orderID, customerID string, item
 # Run unit tests only
 go test -short ./...
 
-# Run all tests (requires Docker for integration tests)
+# Run all tests with a disposable PostgreSQL instance available
 go test ./...
 
 # Run tests with coverage
@@ -1127,10 +544,10 @@ You've built comprehensive tests with:
 - ✅ BDD-style aggregate testing
 - ✅ Projection testing with fixtures
 - ✅ Event assertions and diffing
-- ✅ Integration tests with containers
+- ✅ Integration tests with an isolated PostgreSQL schema
 - ✅ Test helpers and fixtures
 
-In **Part 6: Production Ready**, you'll:
+In **Part 6: Deployment and operations**, you'll:
 
 - Add Prometheus metrics
 - Integrate OpenTelemetry tracing
@@ -1138,7 +555,7 @@ In **Part 6: Production Ready**, you'll:
 - Deploy with Docker
 
 
-**Next**: [Part 6: Production Ready →](/docs/tutorial/production)
+**Next**: [Part 6: Deployment and operations →](/docs/tutorial/production)
 
 
 ---
@@ -1156,5 +573,5 @@ In **Part 6: Production Ready**, you'll:
 ---
 
 :::tip
-💡 **Best Practice**: Run unit tests on every commit, integration tests in CI. Use test containers to ensure production-like behavior without external dependencies.
+💡 **Best Practice**: Run unit tests on every commit, integration tests in CI. Provision PostgreSQL before running database tests and check the output for skips.
 :::

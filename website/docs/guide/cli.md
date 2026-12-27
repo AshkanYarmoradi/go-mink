@@ -117,7 +117,8 @@ $ mink init my-project
 | `--non-interactive` | Skip interactive prompts |
 
 Initialization creates missing `.gitkeep` files under the selected project
-directory and preserves existing entries, including links.
+directory and preserves existing entries, including links. A directory link
+must resolve inside the project. This applies to absolute and relative links.
 
 **Generated `mink.yaml`:**
 
@@ -172,7 +173,9 @@ use a directory handle rooted in the project. Generators refuse to overwrite exi
 files by default. With `--force`, a generated file replaces a regular file through a
 temporary sibling. The command refuses symbolic links even with `--force` and leaves
 other hard links to the old file untouched. A multi-file generator can leave earlier
-files in place if a later file fails.
+files in place if a later file fails. On Unix a replacement source file is
+created with mode `0644` filtered by the current umask. Check permissions
+before sharing a generated tree with other build users.
 
 #### Generate Aggregate
 
@@ -633,6 +636,11 @@ Projection: OrderSummary
 
 #### Rebuild Projection
 
+Stop the relevant workers before resetting a checkpoint. This command resets
+stored progress. The application must run the projection again and decide how
+to clear or reconcile existing rows. The CLI has no access to the application's
+projection handlers.
+
 ```bash
 $ mink projection rebuild OrderSummary
 
@@ -649,6 +657,13 @@ $ mink projection rebuild OrderSummary --yes
 ```
 
 #### Pause/Resume Projections
+
+On PostgreSQL these commands change the status on an existing checkpoint row.
+Async workers using the PostgreSQL adapter as their checkpoint store check
+the status before each batch. Wait for all instances to report a pause and
+let in-flight work finish before maintenance. A successful CLI call confirms
+the status write only. Live workers, older engines through v1.1.39 and stores
+without `mink.ProjectionPauseReader` require separate coordination.
 
 ```bash
 # Pause
@@ -862,7 +877,11 @@ Recommendations:
 
 ### `mink schema`
 
-Schema management commands.
+Generation runs offline using the configured driver. PostgreSQL produces DDL,
+memory produces an informational message, and unsupported drivers fail.
+Run `mink schema validate` separately to check connectivity and installed
+tables. Check the target schema and table names before applying it. Event-store initialization uses `events` and
+`snapshots` even if the CLI has custom output names.
 
 #### Generate Schema
 

@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go-mink.dev/adapters"
+	"go-mink.dev/adapters/postgres"
 )
 
 // =============================================================================
@@ -456,21 +458,40 @@ func TestNewFullStackTest_Integration(t *testing.T) {
 func TestFullStackTest_SetupMinkSchema_Integration(t *testing.T) {
 	skipShort(t)
 
-	t.Run("creates mink tables", func(t *testing.T) {
+	open := func() *postgres.PostgresAdapter {
+		t.Helper()
 		fst := NewFullStackTest(t)
 		fst.SetupMinkSchema()
-
-		assertTableExists := func(tableName string) {
-			t.Helper()
+		fst.SetupMinkSchema()
+		for _, name := range []string{"streams", "events", "snapshots", "checkpoints", "mink_idempotency"} {
 			var exists bool
 			err := fst.DB().QueryRowContext(fst.Context(),
-				"SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = '"+tableName+"')").Scan(&exists)
+				"SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)",
+				fst.Schema(), name).Scan(&exists)
 			require.NoError(t, err)
-			assert.True(t, exists, "table %s should exist", tableName)
+			require.True(t, exists, "missing %s.%s", fst.Schema(), name)
 		}
-
-		assertTableExists("events")
-		assertTableExists("checkpoints")
-		assertTableExists("idempotency_keys")
-	})
+		store, err := postgres.NewAdapterWithBorrowedDB(fst.DB(), postgres.WithSchema(fst.Schema()))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		return store
+	}
+	ctx := t.Context()
+	first, second := open(), open()
+	require.NotEqual(t, first.Schema(), second.Schema())
+	events := []adapters.EventRecord{{Type: "Opened", Data: []byte(`{}`)}}
+	_, err := first.Append(ctx, "Account-1", events, adapters.NoStream)
+	require.NoError(t, err)
+	require.NoError(t, first.SetCheckpoint(ctx, "Accounts", 1))
+	position, err := first.GetCheckpoint(ctx, "Accounts")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, position)
+	found, err := postgres.NewIdempotencyStoreFromAdapter(first).Exists(ctx, "request")
+	require.NoError(t, err)
+	require.False(t, found)
+	loaded, err := second.Load(ctx, "Account-1", 0)
+	require.NoError(t, err)
+	require.Empty(t, loaded)
+	_, err = second.Append(ctx, "Account-1", events, adapters.NoStream)
+	require.NoError(t, err)
 }

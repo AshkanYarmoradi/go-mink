@@ -40,7 +40,7 @@ func (r *InMemoryRepository[T]) BackfillPage(ctx context.Context, after *string,
 	slices.Sort(ids)
 	page := make([]BackfillRow[T], len(ids))
 	for i, id := range ids {
-		page[i] = BackfillRow[T]{ID: id, Model: copyBackfillModel(r.data[id])}
+		page[i] = BackfillRow[T]{ID: id, Model: copyModel(r.data[id])}
 	}
 	return page, nil
 }
@@ -57,18 +57,4 @@ func (h *backfillIDs) Pop() any {
 	id := (*h)[last]
 	*h = (*h)[:last]
 	return id
-}
-
-// Detach nullable fields and top-level collections before calling the planner
-// outside the lock. Nested references in complex models remain read-only.
-func copyBackfillModel[T any](row *T) *T {
-	out := copyModel(row)
-	v := reflect.ValueOf(out).Elem()
-	for i := range v.NumField() {
-		f := v.Field(i)
-		if f.CanSet() {
-			f.Set(cloneReadModelValue(f))
-		}
-	}
-	return out
 }

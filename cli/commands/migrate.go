@@ -48,7 +48,7 @@ func (env *MigrationEnv) configureAtomic(enabled bool) error {
 	if !enabled {
 		return nil
 	}
-	adapter, ok := env.Adapter.(adapters.AtomicMigrationAdapter)
+	adapter, ok := env.migrationAdapter().(adapters.AtomicMigrationAdapter)
 	if !ok {
 		return fmt.Errorf("the configured database adapter does not support --atomic migrations")
 	}
@@ -115,7 +115,7 @@ By default, applies all pending migrations. Use --steps to limit.`,
 // Without --atomic, failure to record a migration can leave the database
 // inconsistent with its history. Stop on the first error in either mode.
 func runMigrateUp(ctx context.Context, env *MigrationEnv, steps int) error {
-	pending, err := getPendingMigrations(ctx, env.Adapter, env.MigrationsDir)
+	pending, err := getPendingMigrations(ctx, env.migrationAdapter(), env.MigrationsDir)
 	if err != nil {
 		return err
 	}
@@ -163,10 +163,10 @@ func (env *MigrationEnv) applyMigration(ctx context.Context, name, script string
 		}
 		return nil
 	}
-	if err := env.Adapter.ExecuteSQL(ctx, script); err != nil {
+	if err := env.migrationAdapter().ExecuteSQL(ctx, script); err != nil {
 		return fmt.Errorf("migration failed: %w", err)
 	}
-	if err := env.Adapter.RecordMigration(ctx, name); err != nil {
+	if err := env.migrationAdapter().RecordMigration(ctx, name); err != nil {
 		return fmt.Errorf("migration %q applied but failed to record (recorded state is now inconsistent; "+
 			"reconcile the migrations table before retrying): %w", name, err)
 	}
@@ -248,7 +248,7 @@ func resolveRollbackConfirmer(confirm rollbackConfirmer, yes, nonInteractive boo
 // .down.sql path is checked against the migrations directory again here so
 // this loop never silently depends on that invariant.
 func runMigrateDown(ctx context.Context, env *MigrationEnv, steps int, confirm rollbackConfirmer) error {
-	applied, err := getAppliedMigrations(ctx, env.Adapter, env.MigrationsDir)
+	applied, err := getAppliedMigrations(ctx, env.migrationAdapter(), env.MigrationsDir)
 	if err != nil {
 		return err
 	}
@@ -323,10 +323,10 @@ func (env *MigrationEnv) rollbackMigration(ctx context.Context, name, script str
 		}
 		return nil
 	}
-	if err := env.Adapter.ExecuteSQL(ctx, script); err != nil {
+	if err := env.migrationAdapter().ExecuteSQL(ctx, script); err != nil {
 		return fmt.Errorf("rollback failed: %w", err)
 	}
-	if err := env.Adapter.RemoveMigrationRecord(ctx, name); err != nil {
+	if err := env.migrationAdapter().RemoveMigrationRecord(ctx, name); err != nil {
 		return fmt.Errorf("failed to remove migration record %q (schema rolled back but the record remains — the migrations table is now inconsistent): %w", name, err)
 	}
 	return nil
@@ -378,7 +378,7 @@ func newMigrateStatusCommand() *cobra.Command {
 			}
 
 			// Get applied migrations using adapter
-			applied, err := env.Adapter.GetAppliedMigrations(ctx)
+			applied, err := env.migrationAdapter().GetAppliedMigrations(ctx)
 			if err != nil {
 				return fmt.Errorf("failed to read applied migrations: %w", err)
 			}
@@ -552,7 +552,7 @@ func listMigrations(dir string, entries []os.DirEntry) []Migration {
 	return migrations
 }
 
-func getPendingMigrations(ctx context.Context, adapter CLIAdapter, migrationsDir string) ([]Migration, error) {
+func getPendingMigrations(ctx context.Context, adapter adapters.MigrationAdapter, migrationsDir string) ([]Migration, error) {
 	all, err := getAllMigrations(migrationsDir)
 	if err != nil {
 		return nil, err
@@ -585,7 +585,7 @@ func getPendingMigrations(ctx context.Context, adapter CLIAdapter, migrationsDir
 // names are database rows, not trusted input: every name is validated and its
 // resolved path checked against migrationsDir, and a single bad row fails the
 // whole read rather than being skipped.
-func getAppliedMigrations(ctx context.Context, adapter CLIAdapter, migrationsDir string) ([]Migration, error) {
+func getAppliedMigrations(ctx context.Context, adapter adapters.MigrationAdapter, migrationsDir string) ([]Migration, error) {
 	applied, err := adapter.GetAppliedMigrations(ctx)
 	if err != nil {
 		// Same wrapper as getPendingMigrations, so `migrate up`, `migrate down`

@@ -1,7 +1,8 @@
 # saga-outbox-e2e Specification
 
 ## Purpose
-TBD - created by archiving change end-to-end-test-coverage. Update Purpose after archive.
+Exercise a workflow from saga dispatch through scheduling and publication on real infrastructure.
+
 ## Requirements
 ### Requirement: Saga-to-publisher orchestration is verified end-to-end (good-to-have)
 There SHALL be an end-to-end test in which a `SagaManager` reacts to events stored in PostgreSQL, emits commands that a handler persists to the store and enqueues as outbox messages, and the real `OutboxProcessor` delivers them via a real publisher (Kafka or webhook). The suite MUST cover both the happy-path completion and a forced-failure path that drives compensation, asserting compensation runs and the saga state reflects it — without mutating the append-only event log.

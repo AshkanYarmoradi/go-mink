@@ -485,6 +485,11 @@ type EventStoreMiddleware struct {
 	metrics *Metrics
 }
 
+// UnwrapEventStore exposes the wrapped store for optional capability discovery.
+func (em *EventStoreMiddleware) UnwrapEventStore() adapters.EventStoreAdapter {
+	return em.adapter
+}
+
 // WrapEventStore wraps an adapter with metrics collection.
 func (m *Metrics) WrapEventStore(adapter adapters.EventStoreAdapter) *EventStoreMiddleware {
 	return &EventStoreMiddleware{
@@ -590,14 +595,14 @@ func (em *EventStoreMiddleware) Close() error {
 
 // SupportsSubscriptions returns true if the underlying adapter supports subscriptions.
 func (em *EventStoreMiddleware) SupportsSubscriptions() bool {
-	_, ok := em.adapter.(adapters.SubscriptionAdapter)
+	_, ok := adapters.Resolve[adapters.SubscriptionAdapter](em.adapter)
 	return ok
 }
 
 // LoadFromPosition loads events from a global position with metrics.
 // Returns an error if the underlying adapter doesn't support subscriptions.
 func (em *EventStoreMiddleware) LoadFromPosition(ctx context.Context, fromPosition uint64, limit int) ([]adapters.StoredEvent, error) {
-	subAdapter, ok := em.adapter.(adapters.SubscriptionAdapter)
+	subAdapter, ok := adapters.Resolve[adapters.SubscriptionAdapter](em.adapter)
 	if !ok {
 		return nil, mink.ErrSubscriptionNotSupported
 	}
@@ -624,7 +629,7 @@ func (em *EventStoreMiddleware) LoadFromPosition(ctx context.Context, fromPositi
 // SubscribeAll subscribes to all events with metrics.
 // Returns an error if the underlying adapter doesn't support subscriptions.
 func (em *EventStoreMiddleware) SubscribeAll(ctx context.Context, fromPosition uint64, opts ...adapters.SubscriptionOptions) (<-chan adapters.StoredEvent, error) {
-	subAdapter, ok := em.adapter.(adapters.SubscriptionAdapter)
+	subAdapter, ok := adapters.Resolve[adapters.SubscriptionAdapter](em.adapter)
 	if !ok {
 		return nil, mink.ErrSubscriptionNotSupported
 	}
@@ -637,7 +642,7 @@ func (em *EventStoreMiddleware) SubscribeAll(ctx context.Context, fromPosition u
 // SubscribeStream subscribes to a stream with metrics.
 // Returns an error if the underlying adapter doesn't support subscriptions.
 func (em *EventStoreMiddleware) SubscribeStream(ctx context.Context, streamID string, fromVersion int64, opts ...adapters.SubscriptionOptions) (<-chan adapters.StoredEvent, error) {
-	subAdapter, ok := em.adapter.(adapters.SubscriptionAdapter)
+	subAdapter, ok := adapters.Resolve[adapters.SubscriptionAdapter](em.adapter)
 	if !ok {
 		return nil, mink.ErrSubscriptionNotSupported
 	}
@@ -650,7 +655,7 @@ func (em *EventStoreMiddleware) SubscribeStream(ctx context.Context, streamID st
 // SubscribeCategory subscribes to a category with metrics.
 // Returns an error if the underlying adapter doesn't support subscriptions.
 func (em *EventStoreMiddleware) SubscribeCategory(ctx context.Context, category string, fromPosition uint64, opts ...adapters.SubscriptionOptions) (<-chan adapters.StoredEvent, error) {
-	subAdapter, ok := em.adapter.(adapters.SubscriptionAdapter)
+	subAdapter, ok := adapters.Resolve[adapters.SubscriptionAdapter](em.adapter)
 	if !ok {
 		return nil, mink.ErrSubscriptionNotSupported
 	}

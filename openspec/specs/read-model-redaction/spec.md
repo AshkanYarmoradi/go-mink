@@ -1,7 +1,8 @@
 # read-model-redaction Specification
 
 ## Purpose
-TBD - created by archiving change gdpr-erasure-and-retention. Update Purpose after archive.
+Ensure rebuilding a view after key revocation does not reintroduce protected data.
+
 ## Requirements
 ### Requirement: Crypto-shredded events rebuild read models as redacted
 When a projection is rebuilt over events whose key has been revoked, go-mink SHALL deliver those events in redacted form (via the existing decryption-error/redaction handling) rather than failing, so a projection that simply rebuilds converges to a PII-free read model for an erased subject instead of crashing or carrying stale plaintext.

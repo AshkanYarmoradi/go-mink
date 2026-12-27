@@ -1,7 +1,8 @@
 # pii-anonymization Specification
 
 ## Purpose
-TBD - created by archiving change gdpr-erasure-and-retention. Update Purpose after archive.
+Provide scoped pseudonyms and application hooks for changes to data that the application controls.
+
 ## Requirements
 ### Requirement: Pseudonymization action
 The package SHALL provide an anonymization action that replaces configured PII fields with stable pseudonyms (deterministic tokenization keyed per field/tenant), usable as a retention or erasure action, preserving referential and analytic utility while removing direct identifiers.
