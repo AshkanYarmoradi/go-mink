@@ -415,66 +415,51 @@ func parseFieldTag(field reflect.StructField) (ColumnType, bool) {
 	return col, false
 }
 
-// Migrate creates or updates the table schema.
+// Migrate creates a table or adds missing non-key columns and indexes.
+// A required column on a populated table needs a declared default or an
+// explicit backfill. Existing columns and constraints are not rewritten.
 func (r *PostgresRepository[T]) Migrate(ctx context.Context) error {
-	// Create schema if not exists
+	// Use the very same definitions for fresh tables and added columns.
+	columns := make([]string, len(r.tableSchema.Columns), len(r.tableSchema.Columns)+1)
+	var keys []string
+	for i, col := range r.tableSchema.Columns {
+		if err := validateSQLLiteral(col.SQLType, "type"); err != nil {
+			return err
+		}
+		def := quoteIdentifier(col.Name) + " " + col.SQLType
+		if col.PrimaryKey {
+			keys = append(keys, col.Name)
+		} else if !col.Nullable {
+			def += " NOT NULL"
+		}
+		if col.Unique && !col.PrimaryKey {
+			def += " UNIQUE"
+		}
+		if col.Default != "" {
+			if err := validateSQLLiteral(col.Default, "default"); err != nil {
+				return err
+			}
+			def += " DEFAULT " + col.Default
+		}
+		columns[i] = def
+	}
+	if len(keys) == 0 {
+		return fmt.Errorf("%w: migration requires a primary key, declare pk or configure WithIDField", mink.ErrInvalidQuery)
+	}
+	columns = append(columns, "PRIMARY KEY ("+quotedColumns(keys)+")")
+
 	schemaQ := quoteIdentifier(r.config.schema)
 	_, err := r.db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+schemaQ)
 	if err != nil {
 		return fmt.Errorf("failed to create schema: %w", err)
 	}
 
-	// Build CREATE TABLE statement
 	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-
-	var columns []string
-	var pkColumn string
-	for _, col := range r.tableSchema.Columns {
-		// Validate SQL type if custom
-		if col.SQLType != "" {
-			if err := validateSQLLiteral(col.SQLType, "type"); err != nil {
-				return err
-			}
-		}
-
-		colDef := fmt.Sprintf("%s %s", quoteIdentifier(col.Name), col.SQLType)
-
-		if col.PrimaryKey {
-			pkColumn = col.Name
-			colDef += " PRIMARY KEY"
-		} else if !col.Nullable {
-			colDef += " NOT NULL"
-		}
-
-		if col.Unique && !col.PrimaryKey {
-			colDef += " UNIQUE"
-		}
-
-		if col.Default != "" {
-			// Validate default value to prevent SQL injection in DDL
-			if err := validateSQLLiteral(col.Default, "default"); err != nil {
-				return err
-			}
-			colDef += " DEFAULT " + col.Default
-		}
-
-		columns = append(columns, colDef)
-	}
-
-	createSQL := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (%s)`,
-		tableQ,
-		strings.Join(columns, ", "),
-	)
-
-	_, err = r.db.ExecContext(ctx, createSQL)
-	if err != nil {
+	createSQL := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (%s)`, tableQ, strings.Join(columns, ", "))
+	if _, err := r.db.ExecContext(ctx, createSQL); err != nil {
 		return fmt.Errorf("failed to create table: %w", err)
 	}
-
-	// Handle schema evolution - add missing columns BEFORE creating indexes
-	// This ensures all indexed columns exist
-	err = r.migrateColumns(ctx, pkColumn)
-	if err != nil {
+	if err := r.migrateColumns(ctx, columns); err != nil {
 		return fmt.Errorf("failed to migrate columns: %w", err)
 	}
 
@@ -517,7 +502,7 @@ func (r *PostgresRepository[T]) Migrate(ctx context.Context) error {
 }
 
 // migrateColumns adds any missing columns to an existing table.
-func (r *PostgresRepository[T]) migrateColumns(ctx context.Context, pkColumn string) error {
+func (r *PostgresRepository[T]) migrateColumns(ctx context.Context, definitions []string) error {
 	// Get existing columns
 	existingCols := make(map[string]bool)
 	rows, err := r.db.QueryContext(ctx, `
@@ -542,47 +527,23 @@ func (r *PostgresRepository[T]) migrateColumns(ctx context.Context, pkColumn str
 		return err
 	}
 
-	// Add missing columns
-	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
-	for _, col := range r.tableSchema.Columns {
+	// Group additions so a missing backfill cannot leave a partial upgrade.
+	var additions []string
+	for i, col := range r.tableSchema.Columns {
 		if existingCols[col.Name] {
 			continue
 		}
 		if col.PrimaryKey {
-			// Can't add PK column to existing table easily
-			continue
+			return fmt.Errorf("%w: missing primary key column %q requires an explicit migration", mink.ErrInvalidQuery, col.Name)
 		}
-
-		// Validate SQL type if custom
-		if col.SQLType != "" {
-			if err := validateSQLLiteral(col.SQLType, "type"); err != nil {
-				return err
-			}
-		}
-
-		colDef := fmt.Sprintf("%s %s", quoteIdentifier(col.Name), col.SQLType)
-		if col.Default != "" {
-			// Validate default value to prevent SQL injection
-			if err := validateSQLLiteral(col.Default, "default"); err != nil {
-				return err
-			}
-			colDef += " DEFAULT " + col.Default
-		}
-		if !col.Nullable && col.Default == "" {
-			// For NOT NULL without default, use appropriate default
-			colDef += " DEFAULT " + defaultForType(col.SQLType)
-		}
-
-		alterSQL := fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s`,
-			tableQ, colDef)
-
-		_, err := r.db.ExecContext(ctx, alterSQL)
-		if err != nil {
-			return fmt.Errorf("failed to add column %s: %w", col.Name, err)
-		}
+		additions = append(additions, "ADD COLUMN IF NOT EXISTS "+definitions[i])
 	}
-
-	return nil
+	if len(additions) == 0 {
+		return nil
+	}
+	tableQ := quoteQualifiedTable(r.config.schema, r.config.tableName)
+	_, err = r.db.ExecContext(ctx, "ALTER TABLE "+tableQ+" "+strings.Join(additions, ", "))
+	return err
 }
 
 // Get retrieves a read model by ID.
@@ -1380,26 +1341,6 @@ func containsWord(s, word string) bool {
 // isAlphanumeric returns true if the byte is a letter or digit.
 func isAlphanumeric(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-// defaultForType returns a default value for a SQL type.
-func defaultForType(sqlType string) string {
-	switch strings.ToUpper(sqlType) {
-	case "TEXT", "VARCHAR":
-		return "''"
-	case "INTEGER", "BIGINT", "SMALLINT", "REAL", "DOUBLE PRECISION":
-		return "0"
-	case "BOOLEAN":
-		return "false"
-	case "TIMESTAMPTZ", "TIMESTAMP":
-		return "NOW()"
-	case "JSONB", "JSON":
-		return "'{}'"
-	case "BYTEA":
-		return "'\\x'::bytea"
-	default:
-		return "''"
-	}
 }
 
 // Internal helper methods for database operations.

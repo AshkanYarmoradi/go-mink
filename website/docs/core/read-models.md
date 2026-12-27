@@ -617,15 +617,19 @@ return tx.Commit()
 
 #### Schema Migration
 
-Automatic migration creates the schema and table if needed, adds
-missing non-key columns, then creates the requested indexes. It executes
-multiple statements through the pool. A late failure can leave earlier
-changes in place.
+Automatic migration creates a table with a declared primary key. Multiple
+`pk` tags define one composite key. An absent key declaration or a missing
+primary key column on an existing table requires an explicit correction.
 
-On an existing table, the repository skips missing primary key columns
-and does not reconcile existing types, constraints or indexes. Newly added
-required fields can get a default **without** a `NOT NULL` constraint.
-A fresh schema and an upgraded one may therefore differ. Use explicit
+The adapter adds all missing non-key columns in one `ALTER TABLE` using
+the same nullability and declared defaults as on a fresh table. Adding a
+required column to a populated table needs a default or an application
+backfill. Earlier versions invented defaults based on SQL types. Check
+schemas upgraded by those versions for unintended nullable columns.
+
+Schema creation, column additions and index creation use separate statements.
+A late failure can leave earlier changes in place. The repository does not
+reconcile existing types, constraints or indexes. Use explicit
 [verified migrations](../guide/verified-migrations.md) for controlled
 changes and [schema inspection](../guide/schema-inspection.md) to check
 the result.
