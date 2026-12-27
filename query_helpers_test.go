@@ -8,7 +8,7 @@ import (
 )
 
 // These tests exercise the pure read-model query-predicate helpers in
-// repository.go (isNilValue/toTime/toFloat/compareOrdered/valuesEqual/
+// the repository (isNilValue/toTime/toFloat/compareOrdered/valuesEqual/
 // matchContains), the streamVersionFilter used by the fallback stream
 // subscription, and two public functional options. All are deterministic and
 // dependency-free, so their behaviour is worth pinning down directly.
