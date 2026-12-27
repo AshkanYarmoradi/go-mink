@@ -1,7 +1,7 @@
 # PostgreSQL relational plans
 
 Use a repository for reads and patches of a mapped model. Use
-[claims](./transactional-writes.md) for a lease with a token. The
+[ordered claims](./ordered-claims.md) for a lease with a token. The
 `go-mink.dev/adapters/postgres/rel` package covers operations that need a
 single statement across physical relations, including a write driven by
 the rows returned from another write. It has no memory implementation.
@@ -106,7 +106,9 @@ SQL true. `JSONText` returns SQL null for missing keys and JSON null.
 
 The API takes exact, quoted physical names. An empty schema uses the
 connection's search path. Choose tables, fields and allowed scopes in
-trusted code. Quoting identifiers alone cannot authorize a query.
+trusted code. Use [table definitions](./transactional-writes.md) for
+bootstrap DDL and [catalog inspection](./schema-inspection.md) for
+physical schema checks. Quoting identifiers alone cannot authorize a query.
 Reuse each `Source` for its column references. The compiler checks
 identifier lengths, alias scope, derived columns, projection width,
 guards, assignments and lock shapes before execution. The database
@@ -126,4 +128,3 @@ For a simple server timestamp use `UpdateMany` with `mink.Set` or
 `mink.SetIfNull` and `postgres.TransactionTime()` or `postgres.WallTime()`
 on a mapped timestamptz field. A predicate can match an empty string key.
 The stricter nonempty queue key contract of `UpdateKey` is unchanged.
-
