@@ -1008,9 +1008,9 @@ func (p *OrderSummaryProjection) Clear(ctx context.Context) error {
 on projections implementing `Clearable`. A supplied options struct
 replaces these defaults. For a partial replay into an existing view,
 disable both options explicitly. The rebuild still writes checkpoints
-as it processes batches. A failure can leave partial changes. Monitor
-checkpoint errors because the rebuilder logs failed checkpoint writes
-and deletions without aborting.
+as it processes batches. A failed checkpoint deletion stops the rebuild
+before clearing the view. A failed checkpoint write also stops the
+rebuild and can leave partial changes.
 
 ## Retry Policy
 
