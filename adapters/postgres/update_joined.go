@@ -46,7 +46,18 @@ func (tr *TxRepository[T]) UpdateJoined(ctx context.Context, id string, q Joined
 	return tr.repo.updateJoined(ctx, tr.tx, id, q, changes)
 }
 
-func (r *PostgresRepository[T]) updateJoined(ctx context.Context, exec dbExecutor, id string, q JoinedUpdate, changes []mink.Assignment) (*T, error) {
+// UpdateJoinedBytes applies UpdateJoined to a single bytea key, preserving
+// every byte including zeroes. A nil key is invalid. An empty key is valid.
+func (r *PostgresRepository[T]) UpdateJoinedBytes(ctx context.Context, id []byte, q JoinedUpdate, changes ...mink.Assignment) (*T, error) {
+	return r.updateJoined(ctx, r.db, id, q, changes)
+}
+
+// UpdateJoinedBytes applies the binary-key patch in the caller's transaction.
+func (tr *TxRepository[T]) UpdateJoinedBytes(ctx context.Context, id []byte, q JoinedUpdate, changes ...mink.Assignment) (*T, error) {
+	return tr.repo.updateJoined(ctx, tr.tx, id, q, changes)
+}
+
+func (r *PostgresRepository[T]) updateJoined(ctx context.Context, exec dbExecutor, id any, q JoinedUpdate, changes []mink.Assignment) (*T, error) {
 	query, args, err := r.buildJoinedUpdate(exec, id, q, changes)
 	if err != nil {
 		return nil, err
@@ -56,10 +67,20 @@ func (r *PostgresRepository[T]) updateJoined(ctx context.Context, exec dbExecuto
 	})
 }
 
-func (r *PostgresRepository[T]) buildJoinedUpdate(exec dbExecutor, id string, q JoinedUpdate, changes []mink.Assignment) (string, []any, error) {
+func (r *PostgresRepository[T]) buildJoinedUpdate(exec dbExecutor, id any, q JoinedUpdate, changes []mink.Assignment) (string, []any, error) {
 	key, err := r.mutationKey()
 	if err != nil {
 		return "", nil, err
+	}
+	if raw, ok := id.([]byte); ok {
+		_, idx, err := r.modelField(key)
+		if err != nil {
+			return "", nil, err
+		}
+		field := r.modelType.Field(idx)
+		if raw == nil || field.Type != reflect.TypeFor[[]byte]() || comparisonFamily(field) != "BYTEA" {
+			return "", nil, fmt.Errorf("%w: binary update requires a non-NULL []byte key mapped to bytea", mink.ErrInvalidQuery)
+		}
 	}
 	target := r.As(q.Alias)
 	target.exec = exec
@@ -111,9 +132,10 @@ func (r *PostgresRepository[T]) joinedAssignments(key string, scope relationScop
 	// ordinary and conditional assignments. Check even the unused branch.
 	patch := slices.Clone(changes)
 	for i, change := range changes {
-		if _, ok := change.Value.(keySource); ok {
+		switch change.Value.(type) {
+		case keySource, clockValue:
 			if change.IfNull {
-				return nil, fmt.Errorf("%w: FromKey cannot use SetIfNull", mink.ErrInvalidQuery)
+				return nil, fmt.Errorf("%w: joined expression cannot use SetIfNull", mink.ErrInvalidQuery)
 			}
 			_, idx, err := r.modelField(change.Field)
 			if err != nil {
@@ -138,6 +160,18 @@ func (r *PostgresRepository[T]) joinedAssignments(key string, scope relationScop
 	alias := builder.from.alias
 	out := make([]string, len(set))
 	for i, a := range set {
+		if clock, ok := changes[i].Value.(clockValue); ok {
+			_, field, err := scope.lookup(alias+"."+a.Field, modelField)
+			if err != nil {
+				return nil, err
+			}
+			value, err := clock.sql(field, builder.bind)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = quoteIdentifier(a.Field) + " = " + value
+			continue
+		}
 		if src, ok := changes[i].Value.(keySource); ok {
 			value, err := src.subquery(scope, builder, a.Field)
 			if err != nil {

@@ -23,6 +23,27 @@ type ReturningUpserter[T any] interface {
 	UpsertReturning(ctx context.Context, patch UpsertPatch) (*T, error)
 }
 
+// PrepareInsert validates a nonempty partial insert and an optional conflict
+// key. It returns mapped column names and typed values without filling omitted
+// fields. A conflict key requires one non-NULL value per key column.
+func PrepareInsert[T any](fields []Assignment, conflict []string) ([]Assignment, []string, error) {
+	m, err := writeModelFor(reflect.TypeFor[T]())
+	if err != nil {
+		return nil, nil, err
+	}
+	insert, err := m.prepareAssignments(fields, nil, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(conflict) != 0 {
+		conflict, err = m.conflictColumns(conflict, insert)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return insert, conflict, nil
+}
+
 // PrepareUpsert returns a validated copy using mapped columns and typed values.
 // Adapters must also protect any configured keys not declared by pk tags.
 func PrepareUpsert[T any](patch UpsertPatch) (UpsertPatch, error) {
