@@ -29,6 +29,27 @@ func TestPostgresHealthValidation(t *testing.T) {
 		t.Fatal("worker still running after close")
 	}
 }
+
+func TestClosedBorrowedAdapterRejectsSchemaOperations(t *testing.T) {
+	db := getTestDBWithCleanup(t)
+	schema := newTestSchema()
+	t.Cleanup(func() { cleanupSchema(t, db, schema) })
+	a, err := NewAdapterWithBorrowedDB(db, WithSchema(schema))
+	require.NoError(t, err)
+	require.NoError(t, a.Close())
+
+	ctx := t.Context()
+	require.ErrorIs(t, a.Initialize(ctx), ErrAdapterClosed)
+	require.ErrorIs(t, a.Migrate(ctx), ErrAdapterClosed)
+	_, err = a.MigrationVersion(ctx)
+	require.ErrorIs(t, err, ErrAdapterClosed)
+
+	// The caller can still use the pool, and even the first DDL statement was rejected.
+	var absent bool
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT to_regnamespace($1) IS NULL", schema).Scan(&absent))
+	require.True(t, absent)
+}
+
 func TestPostgresPoolLifetimeAndPause(t *testing.T) {
 	owner := setupIntegrationTest(t)
 	db := owner.DB()
