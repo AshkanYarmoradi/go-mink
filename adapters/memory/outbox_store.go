@@ -21,8 +21,9 @@ var (
 // This is primarily intended for testing and development purposes.
 // Note: ScheduleInTx ignores the tx parameter since in-memory storage has no real transactions.
 type OutboxStore struct {
-	mu       sync.RWMutex
-	messages map[string]*adapters.OutboxMessage
+	mu          sync.RWMutex
+	messages    map[string]*adapters.OutboxMessage
+	lastClaimAt time.Time
 }
 
 // NewOutboxStore creates a new in-memory OutboxStore.
@@ -32,7 +33,9 @@ func NewOutboxStore() *OutboxStore {
 	}
 }
 
-// Schedule stores new pending messages with zero delivery attempts.
+// Schedule stores new pending messages with zero delivery attempts. Explicit
+// IDs must be unique within the batch and absent from the store. A duplicate
+// rejects the entire batch with adapters.ErrOutboxMessageAlreadyExists.
 func (s *OutboxStore) Schedule(ctx context.Context, messages []*adapters.OutboxMessage) error {
 	select {
 	case <-ctx.Done():
@@ -43,11 +46,30 @@ func (s *OutboxStore) Schedule(ctx context.Context, messages []*adapters.OutboxM
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Check the full batch before assigning defaults or changing a live claim.
+	ids := make(map[*adapters.OutboxMessage]string, len(messages))
+	seen := make(map[string]struct{}, len(messages))
+	for _, msg := range messages {
+		if msg == nil {
+			return adapters.ErrNilOutboxMessage
+		}
+		if _, repeated := ids[msg]; repeated {
+			return adapters.ErrOutboxMessageAlreadyExists
+		}
+		id := msg.ID
+		if id == "" {
+			id = uuid.NewString()
+		}
+		if _, duplicate := seen[id]; duplicate || s.messages[id] != nil {
+			return adapters.ErrOutboxMessageAlreadyExists
+		}
+		seen[id] = struct{}{}
+		ids[msg] = id
+	}
+
 	now := time.Now()
 	for _, msg := range messages {
-		if msg.ID == "" {
-			msg.ID = uuid.New().String()
-		}
+		msg.ID = ids[msg]
 		if msg.CreatedAt.IsZero() {
 			msg.CreatedAt = now
 		}
@@ -99,6 +121,15 @@ func (s *OutboxStore) FetchPending(ctx context.Context, limit int) ([]*adapters.
 
 	if limit > 0 && len(pending) > limit {
 		pending = pending[:limit]
+	}
+
+	// An explicit ID may be reused after cleanup. Keep claims distinct even
+	// when the clock has not advanced since its previous delivery attempt.
+	if len(pending) > 0 {
+		if !now.After(s.lastClaimAt) {
+			now = s.lastClaimAt.Add(time.Nanosecond)
+		}
+		s.lastClaimAt = now
 	}
 
 	// Claim messages by setting status to Processing

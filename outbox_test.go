@@ -613,6 +613,13 @@ func TestOutboxUsesEventStorePipeline(t *testing.T) {
 		events := []any{outboxTestOrderCreated{OrderID: "1"}}
 		require.ErrorIs(t, routed.Append(ctx, "Order-1", events, ExpectVersion(-3)), ErrInvalidVersion)
 		require.ErrorIs(t, routed.Append(ctx, "Order-1", events), adapters.ErrNilOutboxStore)
+		routed = NewEventStoreWithOutbox(store, (*memory.OutboxStore)(nil), []OutboxRoute{{Destination: "test"}})
+		require.ErrorIs(t, routed.Append(ctx, "Order-1", events), adapters.ErrNilOutboxStore)
+		agg := newOutboxTestOrderAggregate("1")
+		agg.CreateOrder("1")
+		require.ErrorIs(t, routed.SaveAggregate(ctx, agg), adapters.ErrNilOutboxStore)
+		require.Len(t, agg.UncommittedEvents(), 1)
+		require.Zero(t, agg.Version())
 		pos, err := store.GetLastPosition(ctx)
 		require.NoError(t, err)
 		require.Zero(t, pos)

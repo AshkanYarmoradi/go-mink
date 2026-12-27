@@ -177,8 +177,10 @@ func (a *MemoryAdapter) AppendWithOutbox(ctx context.Context, streamID string, e
 
 	// Refuse to silently drop messages when no store was provided (parity with
 	// the PostgreSQL adapter, which also requires a store for the atomic path).
-	if len(outboxMessages) > 0 && outbox == nil {
-		return nil, adapters.ErrNilOutboxStore
+	if len(outboxMessages) > 0 {
+		if err := adapters.ValidateOutboxStore(outbox); err != nil {
+			return nil, err
+		}
 	}
 
 	a.mu.Lock()

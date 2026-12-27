@@ -2,8 +2,27 @@ package adapters
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"time"
 )
+
+var (
+	// ErrOutboxMessageAlreadyExists indicates a duplicate message ID in a schedule batch or store.
+	ErrOutboxMessageAlreadyExists = errors.New("mink: outbox message already exists")
+
+	// ErrNilOutboxMessage indicates a nil entry in a schedule batch.
+	ErrNilOutboxMessage = errors.New("mink: nil outbox message")
+)
+
+// ValidateOutboxStore rejects nil interfaces and typed nil pointers before
+// an append that requires message scheduling.
+func ValidateOutboxStore(store OutboxStore) error {
+	if v := reflect.ValueOf(store); store == nil || (v.Kind() == reflect.Pointer && v.IsNil()) {
+		return ErrNilOutboxStore
+	}
+	return nil
+}
 
 // OutboxStatus represents the current status of an outbox message.
 type OutboxStatus int

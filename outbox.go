@@ -238,8 +238,8 @@ func (es *EventStoreWithOutbox) appendRecords(ctx context.Context, streamID stri
 		return nil, err
 	}
 	if len(messages) > 0 {
-		if es.outbox == nil {
-			return nil, adapters.ErrNilOutboxStore
+		if err := adapters.ValidateOutboxStore(es.outbox); err != nil {
+			return nil, err
 		}
 		if appender, ok := adapters.Resolve[adapters.OutboxAppender](es.store.adapter); ok {
 			_, err := appender.AppendWithOutbox(ctx, streamID, records, expected, es.outbox, messages)
