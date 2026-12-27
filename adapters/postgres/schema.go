@@ -17,6 +17,10 @@ import (
 // NewSagaStoreFromAdapter sub-stores must call that store's Initialize(ctx)
 // to create its own table.
 func (a *PostgresAdapter) Migrate(ctx context.Context) error {
+	if a.closed.Load() {
+		return ErrAdapterClosed
+	}
+
 	for _, stmt := range eventStoreSchemaStatements(a.schema, "events", "snapshots") {
 		if _, err := a.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("mink/postgres: failed to initialize schema: %w", err)
@@ -184,6 +188,10 @@ func joinSQLStatements(statements []string) string {
 
 // MigrationVersion returns the current migration version.
 func (a *PostgresAdapter) MigrationVersion(ctx context.Context) (int, error) {
+	if a.closed.Load() {
+		return 0, ErrAdapterClosed
+	}
+
 	// For now, return 1 if tables exist
 	var exists bool
 	err := a.db.QueryRowContext(ctx, `

@@ -9,6 +9,10 @@ import (
 	"time"
 )
 
+// ErrIncompleteRebuild means the feed stopped before the captured replay bound.
+// The view may be partial. Reconcile or restart the rebuild before resuming.
+var ErrIncompleteRebuild = errors.New("mink: incomplete projection rebuild")
+
 // ProjectionRebuilder rebuilds projections from scratch.
 // It replays all events through a projection to reconstruct its read model.
 type ProjectionRebuilder struct {
@@ -121,7 +125,7 @@ type RebuildOptions struct {
 	FromPosition uint64
 
 	// ToPosition stops rebuilding at a specific position.
-	// Default: 0 (to end)
+	// Default: 0 (through the committed head captured before clearing the view).
 	ToPosition uint64
 }
 
@@ -147,10 +151,7 @@ func (r *ProjectionRebuilder) RebuildAsync(ctx context.Context, projection Async
 		options = opts[0]
 	}
 
-	if err := r.prepareRebuild(ctx, projection, options); err != nil {
-		return err
-	}
-	return r.rebuild(ctx, projection.Name(), func(ctx context.Context, events []StoredEvent) error {
+	return r.rebuild(ctx, projection, func(ctx context.Context, events []StoredEvent) error {
 		return r.processAsyncBatch(ctx, projection, events)
 	}, options)
 }
@@ -162,10 +163,7 @@ func (r *ProjectionRebuilder) RebuildInline(ctx context.Context, projection Inli
 		options = opts[0]
 	}
 
-	if err := r.prepareRebuild(ctx, projection, options); err != nil {
-		return err
-	}
-	return r.rebuild(ctx, projection.Name(), func(ctx context.Context, events []StoredEvent) error {
+	return r.rebuild(ctx, projection, func(ctx context.Context, events []StoredEvent) error {
 		return r.processInlineBatch(ctx, projection, events)
 	}, options)
 }
@@ -193,25 +191,30 @@ func (r *ProjectionRebuilder) prepareRebuild(ctx context.Context, projection Pro
 }
 
 // rebuild performs the actual rebuild logic.
-func (r *ProjectionRebuilder) rebuild(ctx context.Context, projectionName string, processBatch func(context.Context, []StoredEvent) error, options RebuildOptions) error {
+func (r *ProjectionRebuilder) rebuild(ctx context.Context, projection Projection, processBatch func(context.Context, []StoredEvent) error, options RebuildOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if resolveFeed(r.store.Adapter()) == nil {
+		return ErrSubscriptionNotSupported
+	}
+	// Capture a finite replay target before deleting a checkpoint or clearing
+	// the view. A poll can temporarily return no events below this position.
+	upper, err := r.store.GetLastPosition(ctx)
+	if err != nil {
+		return fmt.Errorf("mink: read rebuild head for %q: %w", projection.Name(), err)
+	}
+	if options.ToPosition > 0 {
+		upper = min(upper, options.ToPosition)
+	}
+	if err := r.prepareRebuild(ctx, projection, options); err != nil {
+		return err
+	}
+	projectionName := projection.Name()
 	r.logger.Info("Starting projection rebuild", "projection", projectionName)
 	startTime := time.Now()
 
-	// Get total events for progress tracking
-	var totalEvents uint64
-	adapter := r.store.Adapter()
-	if pos, err := adapter.GetLastPosition(ctx); err == nil {
-		// Determine the upper bound (head, or ToPosition if it caps the head),
-		// then guard against unsigned underflow when FromPosition exceeds it.
-		upper := pos
-		if options.ToPosition > 0 && options.ToPosition < pos {
-			upper = options.ToPosition
-		}
-		if upper > options.FromPosition {
-			totalEvents = upper - options.FromPosition
-		}
-	}
-
+	totalEvents := upper - min(upper, options.FromPosition)
 	var processedEvents uint64
 	currentPosition := options.FromPosition
 
@@ -223,7 +226,7 @@ func (r *ProjectionRebuilder) rebuild(ctx context.Context, projectionName string
 	}
 
 	// Process events in batches
-	for {
+	for currentPosition < upper {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -240,27 +243,13 @@ func (r *ProjectionRebuilder) rebuild(ctx context.Context, projectionName string
 		}
 
 		// Load batch of events
-		events, err := r.loadEventsFromPosition(ctx, currentPosition, r.batchSize)
+		events, err := r.loadEventsFromPosition(ctx, currentPosition, upper)
 		if err != nil {
 			return fmt.Errorf("failed to load events: %w", err)
 		}
 
 		if len(events) == 0 {
 			break
-		}
-
-		// Check toPosition limit
-		if options.ToPosition > 0 {
-			var filteredEvents []StoredEvent
-			for _, e := range events {
-				if e.GlobalPosition <= options.ToPosition {
-					filteredEvents = append(filteredEvents, e)
-				}
-			}
-			events = filteredEvents
-			if len(events) == 0 {
-				break
-			}
 		}
 
 		// Process batch
@@ -282,11 +271,6 @@ func (r *ProjectionRebuilder) rebuild(ctx context.Context, projectionName string
 			if err := r.checkpointStore.SetCheckpoint(ctx, projectionName, lastEvent.GlobalPosition); err != nil {
 				return fmt.Errorf("mink: failed to save checkpoint for %q at position %d: %w", projectionName, lastEvent.GlobalPosition, err)
 			}
-		}
-
-		// Check if we've reached the end
-		if options.ToPosition > 0 && lastEvent.GlobalPosition >= options.ToPosition {
-			break
 		}
 	}
 
@@ -374,15 +358,29 @@ func (r *ProjectionRebuilder) processInlineBatch(ctx context.Context, projection
 	return nil
 }
 
-// loadEventsFromPosition loads events from a global position, decrypting field-encrypted
-// events before they reach the projection (matching the async/inline engine paths and Load).
-// Without this, rebuilding a projection over encrypted events would apply ciphertext to the
-// read model. Returns ErrSubscriptionNotSupported if the adapter does not implement
-// SubscriptionAdapter.
-func (r *ProjectionRebuilder) loadEventsFromPosition(ctx context.Context, fromPosition uint64, limit int) ([]StoredEvent, error) {
-	events, err := r.store.LoadEventsFromPosition(ctx, fromPosition, limit)
+// loadEventsFromPosition returns the next batch in (after, through]. A visible
+// event beyond the bound proves a sparse range is complete. An empty poll
+// below the bound cannot distinguish a temporary gap from missing history.
+func (r *ProjectionRebuilder) loadEventsFromPosition(ctx context.Context, after, through uint64) ([]StoredEvent, error) {
+	events, err := r.store.LoadEventsFromPosition(ctx, after, r.batchSize)
 	if err != nil {
 		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(events) == 0 {
+		return nil, fmt.Errorf("%w: stopped at position %d before target %d", ErrIncompleteRebuild, after, through)
+	}
+	for i, event := range events {
+		if event.GlobalPosition <= after {
+			return nil, fmt.Errorf("%w: non-advancing position %d", ErrIncompleteRebuild, event.GlobalPosition)
+		}
+		if event.GlobalPosition > through {
+			events = events[:i]
+			break
+		}
+		after = event.GlobalPosition
 	}
 	return r.store.decryptStoredEvents(ctx, events)
 }

@@ -223,8 +223,10 @@ defaults to `mink`. Configure pool limits with `WithMaxConnections`,
 `WithConnectionMaxIdleTime`. Use a positive interval for `WithHealthCheck`.
 `NewAdapterWithDB` takes ownership of an existing `*sql.DB`. Use
 `NewAdapterWithBorrowedDB` when another component owns the pool. Closing a
-borrower stops its health worker and keeps the pool available. Repeated
-health options use the final interval, validated before worker startup.
+borrower stops its health worker and keeps the pool available. Calls to
+`Initialize`, `Migrate` and `MigrationVersion` on a closed adapter return
+`postgres.ErrAdapterClosed`. Repeated health options use the final interval,
+validated before worker startup.
 
 `Initialize` runs the core schema statements in sequence. It does not initialize
 sibling stores or run application migrations. The adapter's `ServerReady`,

@@ -95,6 +95,8 @@ Pass `WithCheckpointStore` to persist progress by projection name. The
 checkpoint is the last scanned global position, including events excluded
 by the projection filter. If a checkpoint write fails, the worker keeps its
 previous position and retries the pending write before processing more events.
+By default three consecutive failed attempts fault the worker. Restart it
+after recovery or configure `AsyncOptions.RestartPolicy` for automatic restart.
 A restart before the write succeeds can replay work. Make handlers idempotent
 and coordinate ownership separately when running multiple workers.
 
