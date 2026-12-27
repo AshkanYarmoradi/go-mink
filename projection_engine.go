@@ -7,13 +7,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go-mink.dev/adapters"
 )
 
 // ProjectionEngine manages the lifecycle of projections.
 // It handles registration, starting, stopping, and monitoring projections.
 type ProjectionEngine struct {
 	store           *EventStore
-	checkpointStore CheckpointStore
+	checkpointStore adapters.CheckpointAdapter
 	metrics         ProjectionMetrics
 	logger          Logger
 
@@ -48,8 +50,23 @@ type ProjectionEngine struct {
 // ProjectionEngineOption configures a ProjectionEngine.
 type ProjectionEngineOption func(*ProjectionEngine)
 
-// WithCheckpointStore sets the checkpoint store for the engine.
+// ProjectionPauseReader lets a checkpoint store expose operator-controlled
+// pauses. Async workers check it before each batch. Returning false for a
+// missing row allows a new projection to start. A pause is cooperative and
+// does not cancel a batch already in progress.
+type ProjectionPauseReader interface {
+	ProjectionPaused(ctx context.Context, name string) (bool, error)
+}
+
+// WithCheckpointStore sets the checkpoint store for polling and rebuilds.
 func WithCheckpointStore(store CheckpointStore) ProjectionEngineOption {
+	return WithCheckpointAdapter(store)
+}
+
+// WithCheckpointAdapter configures async polling with only a checkpoint
+// reader and writer. Rebuild requires a full CheckpointStore. An optional
+// ProjectionPauseReader controls polling independently of local Pause.
+func WithCheckpointAdapter(store adapters.CheckpointAdapter) ProjectionEngineOption {
 	return func(e *ProjectionEngine) {
 		e.checkpointStore = store
 	}
@@ -159,8 +176,9 @@ type AsyncOptions struct {
 
 	// OnPoisonEvent, if set, is invoked when an event keeps failing after the
 	// retry budget is exhausted. Returning nil tells the engine to skip the event
-	// (advance past it) and continue; returning an error stops the worker. When
-	// nil, the worker stops in the Faulted state after the retries are exhausted.
+	// once checkpointed. An error stops the worker. A failed multi-event
+	// ApplyBatch cannot identify a single failed event and is never skipped.
+	// A nil handler leaves the worker Faulted after exhausting retries.
 	OnPoisonEvent func(ctx context.Context, event StoredEvent, err error) error
 
 	// RestartPolicy optionally restarts a Faulted worker with backoff, resuming strictly
@@ -658,14 +676,16 @@ func (e *ProjectionEngine) Pause(name string) error {
 	return fmt.Errorf("%w: %s", ErrProjectionNotFound, name)
 }
 
-// Resume resumes a previously paused async or live projection.
+// Resume lifts a local pause. A stored pause still prevents async polling.
 // Returns ErrProjectionNotFound if no projection with the given name is registered.
 func (e *ProjectionEngine) Resume(name string) error {
 	e.asyncMu.RLock()
 	if w, ok := e.asyncProjections[name]; ok {
 		e.asyncMu.RUnlock()
 		w.paused.Store(false)
-		w.setState(ProjectionStateRunning)
+		if !w.storedPause.Load() {
+			w.setState(ProjectionStateRunning)
+		}
 		e.logger.Info("Resumed projection", "name", name)
 		return nil
 	}
@@ -685,7 +705,9 @@ func (e *ProjectionEngine) Resume(name string) error {
 
 // Rebuild rebuilds a registered async projection from scratch. The worker is
 // paused and marked ProjectionStateRebuilding for the duration; on completion it
-// resumes from the rebuilt checkpoint. For a consistent rebuild the projection
+// resumes from the rebuilt checkpoint. A failed rebuild leaves the worker
+// paused until the application reconciles the view and resumes it.
+// For a consistent rebuild the projection
 // should be quiescent (the engine stopped, or the projection already paused).
 // Returns ErrProjectionNotFound if the async projection is not registered.
 func (e *ProjectionEngine) Rebuild(ctx context.Context, name string, opts ...RebuildOptions) error {
@@ -695,12 +717,17 @@ func (e *ProjectionEngine) Rebuild(ctx context.Context, name string, opts ...Reb
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrProjectionNotFound, name)
 	}
+	checkpoints, full := e.checkpointStore.(CheckpointStore)
+	if e.checkpointStore != nil && !full {
+		return fmt.Errorf("%w: projection rebuild requires checkpoint management", ErrNotImplemented)
+	}
 
 	wasPaused := worker.paused.Swap(true)
+	completed := false
 	worker.setState(ProjectionStateRebuilding)
 	defer func() {
-		worker.paused.Store(wasPaused)
-		if wasPaused {
+		worker.paused.Store(wasPaused || !completed)
+		if worker.paused.Load() || worker.storedPause.Load() {
 			worker.setState(ProjectionStatePaused)
 		} else {
 			worker.setState(ProjectionStateRunning)
@@ -715,7 +742,9 @@ func (e *ProjectionEngine) Rebuild(ctx context.Context, name string, opts ...Reb
 	worker.processingMu.Lock()
 	defer worker.processingMu.Unlock()
 
-	rebuilder := NewProjectionRebuilder(e.store, e.checkpointStore,
+	worker.pendingPosition = 0
+	worker.clearFailedEvent()
+	rebuilder := NewProjectionRebuilder(e.store, checkpoints,
 		WithRebuilderLogger(e.logger), WithRebuilderMetrics(e.metrics))
 	if err := rebuilder.RebuildAsync(ctx, worker.projection, opts...); err != nil {
 		return err
@@ -724,13 +753,16 @@ func (e *ProjectionEngine) Rebuild(ctx context.Context, name string, opts ...Reb
 	// Resume the worker from the rebuilt checkpoint position.
 	var pos uint64
 	if e.checkpointStore != nil {
-		if p, err := e.checkpointStore.GetCheckpoint(ctx, name); err == nil {
-			pos = p
+		p, err := e.getCheckpointWithRetry(ctx, name)
+		if err != nil {
+			return fmt.Errorf("load checkpoint after rebuild: %w", err)
 		}
+		pos = p
 	}
 	worker.stateMu.Lock()
 	worker.lastPosition = pos
 	worker.stateMu.Unlock()
+	completed = true
 	return nil
 }
 
@@ -1038,11 +1070,12 @@ type asyncProjectionWorker struct {
 	options    AsyncOptions
 	engine     *ProjectionEngine
 
-	stopCh    chan struct{}
-	closeOnce sync.Once
-	state     ProjectionState
-	stateMu   sync.RWMutex
-	paused    atomic.Bool
+	stopCh      chan struct{}
+	closeOnce   sync.Once
+	state       ProjectionState
+	stateMu     sync.RWMutex
+	paused      atomic.Bool
+	storedPause atomic.Bool
 	// supervising is true while a supervising goroutine is alive for this worker. It
 	// guarantees at most one supervisor per worker across Start and manual Restart, and a
 	// race between them (see launchSupervisor).
@@ -1050,7 +1083,10 @@ type asyncProjectionWorker struct {
 	// processingMu serializes a worker's batch processing with a concurrent
 	// Rebuild, so the rebuilder never calls Apply on the projection while the
 	// worker is mid-batch (and vice versa).
-	processingMu    sync.Mutex
+	processingMu sync.Mutex
+	// pendingPosition is protected by processingMu. A failed checkpoint write
+	// is retried before applying any more events in this worker lifetime.
+	pendingPosition uint64
 	lastPosition    uint64
 	eventsProcessed uint64
 	lastProcessedAt time.Time
@@ -1180,7 +1216,16 @@ func (e *ProjectionEngine) handlePoisonEvent(ctx context.Context, worker *asyncP
 		)
 		return false
 	}
-	// Skip the poison event: advance the position past it and persist a checkpoint.
+	// A rebuild may have replaced the cursor while the callback ran.
+	worker.processingMu.Lock()
+	defer worker.processingMu.Unlock()
+	if worker.getFailedEvent() != failed {
+		return false
+	}
+	if err := e.advanceCheckpoint(ctx, worker, failed.GlobalPosition); err != nil {
+		worker.setError(err)
+		return false
+	}
 	e.logger.Warn("Skipping poison event after exhausting retries",
 		"projection", worker.projection.Name(),
 		"event_type", failed.Type,
@@ -1188,17 +1233,29 @@ func (e *ProjectionEngine) handlePoisonEvent(ctx context.Context, worker *asyncP
 		"global_position", failed.GlobalPosition,
 		"cause", cause,
 	)
+	return true
+}
+
+// advanceCheckpoint publishes progress only after the configured checkpoint
+// store accepts it. The caller holds processingMu. A process restart can still
+// replay uncheckpointed work, so handlers must tolerate duplicate delivery.
+func (e *ProjectionEngine) advanceCheckpoint(ctx context.Context, worker *asyncProjectionWorker, position uint64) error {
+	if e.checkpointStore != nil {
+		name := worker.projection.Name()
+		if err := e.checkpointStore.SetCheckpoint(ctx, name, position); err != nil {
+			worker.pendingPosition = position
+			e.logger.Error("Failed to save checkpoint", "projection", name, "error", err)
+			return fmt.Errorf("save checkpoint for %q at position %d: %w", name, position, err)
+		}
+		e.metrics.RecordCheckpoint(name, position)
+	}
+	worker.pendingPosition = 0
 	worker.stateMu.Lock()
-	worker.lastPosition = failed.GlobalPosition
+	worker.lastPosition = position
+	worker.lastProcessedAt = time.Now()
 	worker.failedEvent = nil
 	worker.stateMu.Unlock()
-	if e.checkpointStore != nil {
-		if err := e.checkpointStore.SetCheckpoint(ctx, worker.projection.Name(), failed.GlobalPosition); err != nil {
-			e.logger.Error("Failed to checkpoint after skipping poison event",
-				"projection", worker.projection.Name(), "error", err)
-		}
-	}
-	return true
+	return nil
 }
 
 // checkpointReadRetries / checkpointReadBackoff bound the transient-retry of the initial
@@ -1322,43 +1379,44 @@ func (e *ProjectionEngine) superviseAsyncWorker(ctx context.Context, worker *asy
 	}
 }
 
-// runAsyncWorkerOnce runs a single lifetime of the async worker: catch up from the
-// checkpoint, then poll and process batches until it stops (exitStopped) or faults
-// (exitFaulted). resumeFromCheckpoint forces the checkpoint read even when
-// StartFromBeginning is set — true on every restart, so a restart never reprocesses from
-// position 0 (StartFromBeginning governs only the first boot, when no checkpoint exists).
-func (e *ProjectionEngine) runAsyncWorkerOnce(ctx context.Context, worker *asyncProjectionWorker, resumeFromCheckpoint bool) exitReason {
-	worker.setState(ProjectionStateCatchingUp)
+// initializeProgress serializes startup with rebuild so a stale checkpoint
+// read cannot overwrite the rebuilt cursor. A restart always resumes from
+// persisted progress, even if the first boot started from the beginning.
+func (e *ProjectionEngine) initializeProgress(ctx context.Context, worker *asyncProjectionWorker, resumeFromCheckpoint bool) error {
+	worker.processingMu.Lock()
+	defer worker.processingMu.Unlock()
+	worker.pendingPosition = 0
+	worker.clearFailedEvent()
 
-	// Get initial checkpoint. On a restart we always read it (resumeFromCheckpoint);
-	// StartFromBeginning is honored only on the first boot.
 	var startPosition uint64
 	if (resumeFromCheckpoint || !worker.options.StartFromBeginning) && e.checkpointStore != nil {
 		pos, err := e.getCheckpointWithRetry(ctx, worker.projection.Name())
 		if err != nil {
-			// A load error is NOT "no checkpoint" — adapters return (0, nil) for a missing
-			// checkpoint. Defaulting to 0 here would replay the entire history into a
-			// non-idempotent projection. The read is retried on a transient error first
-			// (above); only a shutdown or a persistent error reaches here.
-			if isShutdownError(err) {
-				// Engine stopping during startup — stop cleanly rather than fault.
-				worker.setState(ProjectionStateStopped)
-				return exitStopped
-			}
-			// A persistent checkpoint-read failure faults (never defaults to 0). It is a
-			// fault like any other, so a configured RestartPolicy will retry it — a
-			// checkpoint-store outage that later heals self-recovers.
-			e.logger.Error("Failed to get checkpoint after retries; faulting worker instead of restarting from 0",
-				"projection", worker.projection.Name(), "error", err)
-			worker.setError(fmt.Errorf("load checkpoint: %w", err))
-			return exitFaulted
+			return err
 		}
 		startPosition = pos
 	}
 	worker.stateMu.Lock()
 	worker.lastPosition = startPosition
 	worker.stateMu.Unlock()
+	return nil
+}
 
+// runAsyncWorkerOnce runs a single lifetime of the async worker.
+func (e *ProjectionEngine) runAsyncWorkerOnce(ctx context.Context, worker *asyncProjectionWorker, resumeFromCheckpoint bool) exitReason {
+	worker.setState(ProjectionStateCatchingUp)
+	if err := e.initializeProgress(ctx, worker, resumeFromCheckpoint); err != nil {
+		if isShutdownError(err) {
+			worker.setState(ProjectionStateStopped)
+			return exitStopped
+		}
+		// Treating a storage error as a missing checkpoint could replay the
+		// entire stream into a non-idempotent projection.
+		e.logger.Error("Failed to get checkpoint after retries; faulting worker instead of restarting from 0",
+			"projection", worker.projection.Name(), "error", err)
+		worker.setError(fmt.Errorf("load checkpoint: %w", err))
+		return exitFaulted
+	}
 	worker.setState(ProjectionStateRunning)
 
 	baseInterval := worker.options.PollInterval
@@ -1497,7 +1555,7 @@ func (e *ProjectionEngine) runAsyncWorkerOnce(ctx context.Context, worker *async
 					return exitStopped
 				case <-time.After(delay):
 				}
-			} else if backoffErrors > 0 {
+			} else if backoffErrors > 0 && !worker.storedPause.Load() && !worker.paused.Load() {
 				// Recovered from errors
 				outageDuration := time.Since(firstErrorAt)
 				e.logger.Info("Async projection recovered",
@@ -1515,6 +1573,9 @@ func (e *ProjectionEngine) runAsyncWorkerOnce(ctx context.Context, worker *async
 
 // processAsyncBatch processes a batch of events for an async projection.
 func (e *ProjectionEngine) processAsyncBatch(ctx context.Context, worker *asyncProjectionWorker) (retErr error) {
+	// A poll, checkpoint or opaque batch failure has no skippable event. Never
+	// inherit a candidate from an earlier attempt.
+	worker.clearFailedEvent()
 	// Recover from panics in projection Apply/ApplyBatch handlers to prevent
 	// a panicking projection from killing the async worker goroutine. Only
 	// PanicValueSummary of the recovered value is logged and wrapped, so a
@@ -1559,6 +1620,28 @@ func (e *ProjectionEngine) processAsyncBatch(ctx context.Context, worker *asyncP
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, worker.options.BatchTimeout)
 		defer cancel()
+	}
+
+	// Pause can arrive while a tick waits behind Rebuild.
+	if worker.paused.Load() {
+		return nil
+	}
+	if reader, ok := e.checkpointStore.(ProjectionPauseReader); ok {
+		paused, err := reader.ProjectionPaused(ctx, worker.projection.Name())
+		if err != nil {
+			return fmt.Errorf("read projection pause: %w", err)
+		}
+		wasPaused := worker.storedPause.Swap(paused)
+		if paused {
+			worker.setState(ProjectionStatePaused)
+			return nil
+		}
+		if wasPaused && !worker.paused.Load() {
+			worker.setState(ProjectionStateRunning)
+		}
+	}
+	if worker.pendingPosition != 0 {
+		return e.advanceCheckpoint(ctx, worker, worker.pendingPosition)
 	}
 
 	events, err := e.loadEventsFromPosition(ctx, worker.lastPosition, worker.options.BatchSize)
@@ -1616,21 +1699,7 @@ func (e *ProjectionEngine) processAsyncBatch(ctx context.Context, worker *asyncP
 	}
 
 	if len(filteredEvents) == 0 {
-		// Update checkpoint and position even if no events were handled
-		newPosition := events[len(events)-1].GlobalPosition
-		if e.checkpointStore != nil {
-			if err := e.checkpointStore.SetCheckpoint(ctx, worker.projection.Name(), newPosition); err != nil {
-				e.logger.Error("Failed to save checkpoint", "projection", worker.projection.Name(), "error", err)
-			} else {
-				e.metrics.RecordCheckpoint(worker.projection.Name(), newPosition)
-			}
-		}
-
-		worker.stateMu.Lock()
-		worker.lastPosition = newPosition
-		worker.lastProcessedAt = time.Now()
-		worker.stateMu.Unlock()
-		return nil
+		return e.advanceCheckpoint(ctx, worker, events[len(events)-1].GlobalPosition)
 	}
 
 	// Try batch processing first. Record the batch's position range for panic
@@ -1655,34 +1724,18 @@ func (e *ProjectionEngine) processAsyncBatch(ctx context.Context, worker *asyncP
 		}
 	} else if err != nil {
 		e.metrics.RecordBatchProcessed(worker.projection.Name(), len(filteredEvents), time.Since(start), false)
-		// ApplyBatch is opaque about which event failed, so on a poison-skip we report
-		// the last APPLIED (filtered) event — never an event the projection does not
-		// handle — as the poison event. Any unhandled trailing events after it are
-		// harmlessly re-loaded and re-filtered on the next cycle.
-		worker.setFailedEvent(&filteredEvents[len(filteredEvents)-1])
+		// With multiple handled events, neither the failing event nor an
+		// applied prefix is known. A skip could discard unprocessed events.
+		if len(filteredEvents) == 1 {
+			worker.setFailedEvent(&filteredEvents[0])
+		}
 		return err
 	} else {
 		e.metrics.RecordBatchProcessed(worker.projection.Name(), len(filteredEvents), time.Since(start), true)
 		atomic.AddUint64(&worker.eventsProcessed, uint64(len(filteredEvents)))
 	}
-	worker.clearFailedEvent()
-
-	// Update checkpoint
-	newPosition := events[len(events)-1].GlobalPosition
-	if e.checkpointStore != nil {
-		if err := e.checkpointStore.SetCheckpoint(ctx, worker.projection.Name(), newPosition); err != nil {
-			e.logger.Error("Failed to save checkpoint", "projection", worker.projection.Name(), "error", err)
-		} else {
-			e.metrics.RecordCheckpoint(worker.projection.Name(), newPosition)
-		}
-	}
-
-	worker.stateMu.Lock()
-	worker.lastPosition = newPosition
-	worker.lastProcessedAt = time.Now()
-	worker.stateMu.Unlock()
-
-	return nil
+	currentEvent, batchRange = nil, ""
+	return e.advanceCheckpoint(ctx, worker, events[len(events)-1].GlobalPosition)
 }
 
 // loadEventsFromPosition loads events, AS STORED, starting from the given global

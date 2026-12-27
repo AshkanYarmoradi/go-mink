@@ -147,7 +147,7 @@ func (r *ProjectionRebuilder) RebuildAsync(ctx context.Context, projection Async
 		options = opts[0]
 	}
 
-	if err := r.clearReadModel(ctx, projection, options); err != nil {
+	if err := r.prepareRebuild(ctx, projection, options); err != nil {
 		return err
 	}
 	return r.rebuild(ctx, projection.Name(), func(ctx context.Context, events []StoredEvent) error {
@@ -162,7 +162,7 @@ func (r *ProjectionRebuilder) RebuildInline(ctx context.Context, projection Inli
 		options = opts[0]
 	}
 
-	if err := r.clearReadModel(ctx, projection, options); err != nil {
+	if err := r.prepareRebuild(ctx, projection, options); err != nil {
 		return err
 	}
 	return r.rebuild(ctx, projection.Name(), func(ctx context.Context, events []StoredEvent) error {
@@ -170,10 +170,14 @@ func (r *ProjectionRebuilder) RebuildInline(ctx context.Context, projection Inli
 	}, options)
 }
 
-// clearReadModel clears the projection's read model before a rebuild when
-// RebuildOptions.ClearReadModel is set and the projection implements Clearable,
-// so a rebuild starts from scratch instead of appending to stale state.
-func (r *ProjectionRebuilder) clearReadModel(ctx context.Context, projection Projection, options RebuildOptions) error {
+// prepareRebuild resets progress before clearing the view. If either step
+// fails, stop and let the caller reconcile the two stores before retrying.
+func (r *ProjectionRebuilder) prepareRebuild(ctx context.Context, projection Projection, options RebuildOptions) error {
+	if options.DeleteCheckpoint && r.checkpointStore != nil {
+		if err := r.checkpointStore.DeleteCheckpoint(ctx, projection.Name()); err != nil {
+			return fmt.Errorf("mink: failed to delete checkpoint for %q: %w", projection.Name(), err)
+		}
+	}
 	if !options.ClearReadModel {
 		return nil
 	}
@@ -192,13 +196,6 @@ func (r *ProjectionRebuilder) clearReadModel(ctx context.Context, projection Pro
 func (r *ProjectionRebuilder) rebuild(ctx context.Context, projectionName string, processBatch func(context.Context, []StoredEvent) error, options RebuildOptions) error {
 	r.logger.Info("Starting projection rebuild", "projection", projectionName)
 	startTime := time.Now()
-
-	// Delete existing checkpoint if requested
-	if options.DeleteCheckpoint && r.checkpointStore != nil {
-		if err := r.checkpointStore.DeleteCheckpoint(ctx, projectionName); err != nil {
-			r.logger.Warn("Failed to delete checkpoint", "projection", projectionName, "error", err)
-		}
-	}
 
 	// Get total events for progress tracking
 	var totalEvents uint64
@@ -283,7 +280,7 @@ func (r *ProjectionRebuilder) rebuild(ctx context.Context, projectionName string
 		// Save checkpoint periodically
 		if r.checkpointStore != nil {
 			if err := r.checkpointStore.SetCheckpoint(ctx, projectionName, lastEvent.GlobalPosition); err != nil {
-				r.logger.Warn("Failed to save checkpoint", "projection", projectionName, "error", err)
+				return fmt.Errorf("mink: failed to save checkpoint for %q at position %d: %w", projectionName, lastEvent.GlobalPosition, err)
 			}
 		}
 

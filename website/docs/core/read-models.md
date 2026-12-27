@@ -178,7 +178,9 @@ func (p *DashboardProjection) OnEvent(ctx context.Context, event mink.StoredEven
 
 Register handlers before starting the engine. The example uses a memory
 checkpoint store for one process. A production worker needs a durable
-store across restarts.
+store across restarts. For async polling alone, `mink.WithCheckpointAdapter`
+accepts the two-method `adapters.CheckpointAdapter`. Use a full
+`mink.CheckpointStore` for rebuilds.
 
 ```go
 checkpointStore := memory.NewCheckpointStore()
@@ -248,11 +250,11 @@ For per-event handling, return an error from `OnPoisonEvent` to stop, or
 return nil after recording the failed event durably to continue.
 
 :::warning Skipping after ApplyBatch
-A custom `ApplyBatch` failure identifies no individual failed event.
-The worker reports the last matching event to the poison handler. Returning
-nil can skip **the entire failed batch**, including earlier changes that
-rolled back. Keep the worker faulted, process events individually, or
-choose a batch size of one for per-event skipping.
+A failed `ApplyBatch` with multiple matching events identifies no individual
+failed event. The worker retries or faults without invoking `OnPoisonEvent`.
+Use an atomic or replay-safe batch handler. For per-event skipping, return
+`mink.ErrNotImplemented` from `ApplyBatch` to use sequential `Apply`, or set
+the batch size to one.
 :::
 
 Field-encrypted events that can no longer be decrypted — a crypto-shredded key
@@ -337,10 +339,12 @@ for _, s := range engine.GetAllStatuses() {
 }
 ```
 
-`LastPosition` is the async worker's in-process position. A failed
-checkpoint write can leave it ahead of durable storage. The engine
-does not populate `Lag` or `AverageLatency` here. Inline registrations
-report a running state without processing counters.
+`LastPosition` advances after the checkpoint write succeeds. A write failure
+enters the worker's retry policy. During a retry the worker saves the pending
+position before applying new events. A restart can replay uncheckpointed
+work. A failed checkpoint after a poison skip faults the worker.
+The engine does not populate `Lag` or `AverageLatency` here. Inline
+registrations report a running state without processing counters.
 
 ### Pausing, Resuming, and Rebuilding
 
@@ -348,10 +352,15 @@ Use `Pause` and `Resume` for async or live registrations. Pausing an
 async worker takes effect between batches. Wait separately for in-flight
 work if maintenance requires a quiet database. A paused live worker can
 still drain previously queued notifications. It drops new notifications.
+Async workers also check `mink.ProjectionPauseReader` when their checkpoint
+store implements it. This lets a PostgreSQL operator [pause polling through
+the CLI](/docs/guide/cli). Local and stored pauses are independent.
 
 `Rebuild` targets a registered async worker. It takes the worker's
 processing lock, waits for an active batch and restores the previous
-pause setting on return. Other processes need separate coordination.
+pause setting on success. A failed rebuild leaves the worker paused for
+reconciliation. A checkpoint store lacking management operations returns
+`mink.ErrNotImplemented` before rebuilding. Coordinate other processes separately.
 All three operations report `mink.ErrProjectionNotFound` for unknown names.
 
 ```go

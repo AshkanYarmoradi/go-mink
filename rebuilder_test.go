@@ -696,21 +696,9 @@ func TestProjectionRebuilder_CheckpointDeleteError(t *testing.T) {
 	ctx := context.Background()
 	projection := newTestAsyncProjection("CheckpointDeleteErr")
 
-	// Should still succeed (checkpoint delete failure is non-fatal)
 	err := rebuilder.RebuildAsync(ctx, projection)
-	require.NoError(t, err)
-
-	// Logger should warn about failed delete
-	logger.mu.Lock()
-	hasWarn := false
-	for _, msg := range logger.warnLogs {
-		if msg == "Failed to delete checkpoint" {
-			hasWarn = true
-			break
-		}
-	}
-	logger.mu.Unlock()
-	assert.True(t, hasWarn)
+	require.ErrorIs(t, err, checkpoint.deleteErr)
+	require.Empty(t, projection.Events())
 }
 
 func TestProjectionRebuilder_CheckpointSetError(t *testing.T) {
@@ -731,19 +719,8 @@ func TestProjectionRebuilder_CheckpointSetError(t *testing.T) {
 
 	projection := newTestAsyncProjection("CheckpointSetErr")
 	err := rebuilder.RebuildAsync(ctx, projection)
-	require.NoError(t, err)
-
-	// Logger should warn about failed set
-	logger.mu.Lock()
-	hasWarn := false
-	for _, msg := range logger.warnLogs {
-		if msg == "Failed to save checkpoint" {
-			hasWarn = true
-			break
-		}
-	}
-	logger.mu.Unlock()
-	assert.True(t, hasWarn)
+	require.ErrorIs(t, err, checkpoint.setErr)
+	require.Len(t, projection.Events(), 1)
 }
 
 func TestProjectionRebuilder_RebuildWithFilteredEvents(t *testing.T) {

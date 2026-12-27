@@ -659,9 +659,11 @@ $ mink projection rebuild OrderSummary --yes
 #### Pause/Resume Projections
 
 On PostgreSQL these commands change the status on an existing checkpoint row.
-The projection engine does not poll this status. To stop work, coordinate
-each application instance through `ProjectionEngine.Pause` or shut down the
-workers. Wait for in-flight work to finish before changing stored progress.
+Async workers using the PostgreSQL adapter as their checkpoint store check
+the status before each batch. Wait for all instances to report a pause and
+let in-flight work finish before maintenance. A successful CLI call confirms
+the status write only. Live workers, older engines through v1.1.39 and stores
+without `mink.ProjectionPauseReader` require separate coordination.
 
 ```bash
 # Pause
