@@ -9,6 +9,7 @@
 //	init        Initialize a new mink project
 //	generate    Generate code scaffolding (aggregates, events, projections)
 //	migrate     Manage database migrations
+//	db          Check PostgreSQL readiness, create a database or stream a dump
 //	projection  Manage event projections
 //	stream      Inspect and manage event streams
 //	schema      Generate and manage database schema
@@ -56,6 +57,6 @@ func main() {
 	commands.BuildDate = buildDate
 
 	if err := commands.Execute(); err != nil {
-		os.Exit(1)
+		os.Exit(commands.ExitCode(err))
 	}
 }

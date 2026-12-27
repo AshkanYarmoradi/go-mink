@@ -56,6 +56,7 @@ Usage:
 Available Commands:
   init        Initialize a new mink project
   generate    Generate code scaffolding
+  db          Check PostgreSQL readiness, create a database or stream a dump
   migrate     Database migrations
   projection  Manage projections
   stream      Inspect and manage event streams
@@ -349,6 +350,77 @@ func (h *CreateOrderHandler) Handle(ctx context.Context, cmd CreateOrder) error 
     return nil
 }
 ```
+
+---
+
+### `mink db`
+
+These PostgreSQL commands work before the event store is initialized. They
+use the database URL from `mink.yaml`, or `DATABASE_URL` outside a project.
+The example assumes the project reads `DATABASE_URL` or has no configuration
+file. Configure credentials with a PostgreSQL password file.
+
+```bash
+export DATABASE_URL=postgres://operator@localhost:5432/postgres
+mink db ready --timeout 5s
+mink db create orders
+
+export DATABASE_URL=postgres://operator@localhost:5432/orders
+mink db dump --schema-only --output orders-schema.sql
+mink db dump --format custom --output orders.dump
+```
+
+| Command | Behavior | Default timeout |
+| --- | --- | --- |
+| `db ready` (alias `db pg_isready`) | Runs [pg_isready](https://www.postgresql.org/docs/17/app-pg-isready.html). Exit codes are 0 for accepting, 1 for rejecting, 2 for no response or timeout and 3 for a failed probe. | 3s |
+| `db create NAME` | Runs [CREATE DATABASE](https://www.postgresql.org/docs/17/sql-createdatabase.html) on the configured maintenance database using the Go driver. The role needs permission to create databases. An existing name returns an error. | 30s |
+| `db dump` | Runs [pg_dump](https://www.postgresql.org/docs/17/app-pgdump.html) for the configured database. The default includes schema and data as plain SQL. Use `--format custom` for a `pg_restore` archive. | 30m |
+
+Use a positive `--timeout` on any command. Install the required PostgreSQL
+client tools on `PATH`. Use a `pg_dump` version at least as new as the
+server's major version. None of these commands invokes `psql`.
+
+For `ready` and `dump`, supply a single-host `postgres://` or `postgresql://`
+URL with a database name. Supported query parameters are `sslmode`,
+`sslrootcert`, `sslcert`, `sslkey`, `connect_timeout`, `application_name`,
+`channel_binding`, `target_session_attrs` and `options`. The client tools
+receive connection settings separately from their command arguments. A
+password in the URL uses a temporary [password file](https://www.postgresql.org/docs/17/libpq-pgpass.html).
+Without a URL password, the tools can use `PGPASSFILE` or the default password file.
+
+Choose a **new file** with `--output` or `-o`. The CLI writes to a private
+temporary file in the same directory, then publishes the completed backup
+with a hard link. Existing files are preserved. Use a directory with restricted
+access on Windows. On filesystems without hard links, use `--output -` to
+stream to stdout. Check the exit code before using streamed data, since a
+failed command can leave a partial stream.
+
+#### Go API
+
+Use the `go-mink.dev/adapters/postgres` package with a caller-owned maintenance
+pool and a URL for the new database. The probe checks server status. Use
+`postgres.CheckReady(ctx, db)` for a query that requires a working login.
+
+```go
+func provision(ctx context.Context, maintenance *sql.DB, targetURL string, out io.Writer) error {
+    if err := postgres.ServerReady(ctx, targetURL); err != nil {
+        return err
+    }
+    if err := postgres.CreateDatabase(ctx, maintenance, "orders"); err != nil {
+        return err
+    }
+    return postgres.DumpDatabase(ctx, targetURL, out, postgres.DumpOptions{
+        CustomFormat: true,
+    })
+}
+```
+
+`CreateDatabase` runs outside a transaction and preserves PostgreSQL errors,
+including SQLSTATE `42P04` for a duplicate name. A later dump failure leaves
+the database in place. The dump uses its own connection and leaves the writer
+open. Discard its output on error. Use `errors.Is` with
+`postgres.ErrServerRejecting` or `postgres.ErrServerNoResponse` for probe
+failures, and `errors.As` with `*exec.ExitError` for tool exit codes.
 
 ---
 
