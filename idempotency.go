@@ -249,7 +249,8 @@ type IdempotencyConfig struct {
 	Scope func(ctx context.Context, cmd Command) string
 
 	// StoreErrors determines if failed commands should be stored.
-	// If true, replaying a failed command returns the same error.
+	// If true, returned and embedded failures (including cancellation) replay
+	// as a failed result containing an IdempotencyReplayError.
 	// If false, failed commands can be retried.
 	// Default is false.
 	StoreErrors bool

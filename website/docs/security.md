@@ -455,8 +455,8 @@ guessing the input, so call `Validate()` at startup — `NewAnonymizer` itself n
   `store.ReEncryptStreamInPlace(ctx, streamID) (reEncrypted int, keyIDs []string, err error)`.
   It seals each not-yet-encrypted event's configured fields under the current key and
   **rewrites the same rows**, preserving id/type/stream/version/global-position/timestamp
-  while changing the at-rest representation. On PostgreSQL, this changes the row version
-  that the feed filter observes. Use it when your aggregates read
+  while changing the at-rest representation. Rewriting an existing position
+  does not deliver it again to a consumer that already passed it. Use it when your aggregates read
   **fixed** stream ids (`ReEncryptStream`'s copy-to-new-stream doesn't fit those). It is:
   - **idempotent / resumable** — already-encrypted events are skipped, so a re-run or a
     resume after a mid-stream failure is safe;

@@ -277,7 +277,7 @@ and the checked-out Git revision for version-specific statements. See the
 
 `postgres.NewAdapter` opens a `database/sql` handle. Explicitly initialize
 the store before use. The runtime calls `eventStoreSchemaStatements` in
-[postgres.go](adapters/postgres/postgres.go) with `events` and `snapshots`.
+[schema.go](adapters/postgres/schema.go) with `events` and `snapshots`.
 It also creates streams and checkpoints. CLI schema output can have different
 table names. Check runtime tables and generated DDL together. Companion stores
 initialize their own tables. A global position is an ordering value and does

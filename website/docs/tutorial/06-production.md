@@ -30,7 +30,7 @@ In this part, you'll:
 Run the [storage contract](/docs/guide/implementing-an-adapter) with your
 server settings. Assert required capabilities on the final adapter, including
 any instrumentation wrappers. If commands depend on atomic event and outbox
-writes, check that `adapters.OutboxAppender` remains available. Test replay,
+writes, check `adapters.Resolve[adapters.OutboxAppender](backend)`. Test replay,
 stale worker recovery and idempotent downstream effects under failure.
 See the [current implementation limits](/docs/advanced/architecture-review).
 

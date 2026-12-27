@@ -1147,7 +1147,7 @@ type FeedFilter = adapters.FeedFilter
 // ErrFilteredFeedNotSupported if the adapter does not implement FilteredFeedAdapter.
 // Results keep the LoadEventsFromPosition contract: ascending global position,
 // exclusive of fromPosition, bounded by limit, and (on the PostgreSQL adapter)
-// subject to the same transaction-age filter. An empty filter is equivalent to
+// subject to the same committed-prefix checks. An empty filter is equivalent to
 // LoadEventsFromPosition.
 //
 // This is an introspection / ops / migration primitive for reading the raw event log

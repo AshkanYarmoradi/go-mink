@@ -101,21 +101,22 @@ driver-specific payload limits and the impact of failover on acknowledged data.
 | Async projections and sagas | `adapters.SubscriptionAdapter` with exclusive cursors, stable ordering, cancellation, restart and slow-consumer tests. Add a `mink.CheckpointStore` for projection checkpoint management. Test concurrent writers and rewrites before promising a complete feed. |
 | Filtered queries | `adapters.FilteredFeedAdapter`. Check empty filters, intersections, category boundaries and limit after filtering. |
 | Governance scans | `adapters.EventInventoryAdapter`. Exhaust a consistent committed snapshot. When protection is requested, exclude writers through the callback or reject the operation. The legacy feed fallback requires quiesced writers and a complete prefix. |
-| Outbox | `adapters.OutboxAppender` and a compatible `adapters.OutboxStore`. Force scheduling failure and prove rollback. A successful database commit cannot guarantee a single delivery to an external system. |
+| Outbox | `adapters.OutboxAppender` and a compatible `adapters.OutboxStore`. Force scheduling failure and prove rollback. For stale worker rejection implement `adapters.FencedOutboxStore`. A successful database commit cannot guarantee a single delivery to an external system. |
 | Idempotency, audit and sagas | Separate stores implement `adapters.IdempotencyStore`, `adapters.AuditStore` and `adapters.SagaStore`. Add `IdempotencyReservationStore` to atomically finalize or release the current reservation. Test stale owners, retention and scope isolation. |
 | Read models | Implement `mink.ReadModelRepository[T]` and only the relevant optional contracts. Reuse `testing/readmodeltest`. Check field aliases, nulls, numeric boundaries, ownership of mutable values, cardinality and composite keys. |
 | Schema and migrations | Declare the exact dialect and rollback boundary. `adapters.TransactionalDDL` requires a whole verified batch and journal in one rollback boundary. Its verifier takes a SQL-specific `MigrationQuerier`. |
-| CLI | Extend driver validation, configuration, creation and each relevant command explicitly. The current CLI combines multiple capabilities. Refuse unavailable operations before execution. |
+| CLI | Extend driver validation, configuration, creation and each relevant command explicitly. Commands request a specific capability. Keep full factory compatibility separate. Refuse unavailable operations before execution. |
 
-A wrapper embedding only `adapters.EventStoreAdapter` hides the concrete
-adapter's other methods. Check capabilities on the **wrapped** object passed
-to `mink.New`. For example, the metrics and tracing wrappers hide the bundled
-adapters' atomic outbox method. If atomic scheduling is required, assert
-`adapters.OutboxAppender` on the final value at startup and reject a missing
-capability. Compile-time satisfaction also says nothing about whether two
-stores share a transaction or whether a particular model is valid.
+Call `adapters.Resolve[adapters.OutboxAppender](backend)` on the final adapter
+before relying on atomic scheduling. The built-in metrics and tracing wrappers
+implement `adapters.EventStoreWrapper`. Resolution preserves supported forwarding
+methods and checks the underlying backend. A wrapper that enforces a policy
+must expose its allowed operations directly and remain opaque. Test wrappers
+on the same stack used in production. PostgreSQL atomic scheduling also
+requires the same connection pool.
+
 See the [current implementation matrix](/docs/core/adapters) and
-[known contract failures](/docs/advanced/architecture-review).
+[regression tests and upgrade notes](/docs/advanced/architecture-review).
 
 ## Backend design exercises
 

@@ -159,16 +159,16 @@ values on one axis match any listed value. PostgreSQL pushes these predicates
 into SQL. Memory scans its log. Project a read model for payload queries.
 
 :::warning Delivery and inventory serve different purposes
-PostgreSQL uses a transaction-age filter to delay delivery while writes are
-in flight. An empty page can be temporary. `GetLastPosition` and an inventory
-scan can see committed rows the feed is holding back. Never advance a consumer
-checkpoint to either of those heads.
+PostgreSQL returns a consecutive committed page directly. Before crossing a
+position gap, the adapter checks whether a lower position can still commit.
+A poll may return a short or empty page while older transactions finish.
+Always resume after the last delivered position. Never checkpoint an inventory
+scan or the maximum from `GetLastPosition`.
 
-The filter uses the current row version's `xmin`, which changes on an update.
-A rewrite of an earlier event while another transaction holds an older
-transaction ID can hide that event even when a later position is returned.
-Pause advancing consumers during in-place rewrites, let overlapping writers
-finish and reconcile affected checkpoints before resuming. See
+Use a primary, the default ascending sequence with `CACHE 1` and the adapter's
+append path. Never preallocate, reset or reuse positions. A payload rewrite
+preserves the position. It cannot notify a reader that already passed it.
+Reconcile previously affected cursors after upgrading from v1.1.39. See
 [ADR-002](/docs/adr/postgresql-primary-storage#subscription-via-polling).
 :::
 
@@ -176,7 +176,7 @@ finish and reconcile affected checkpoints before resuming. See
 
 `postgres.NewAdapter` defaults to schema `mink`. `Initialize` calls `Migrate`
 and creates the following core objects. The implementation and generated DDL
-share `eventStoreSchemaStatements` in `adapters/postgres/postgres.go`.
+share `eventStoreSchemaStatements` in `adapters/postgres/schema.go`.
 
 | Table | Stored state |
 | --- | --- |

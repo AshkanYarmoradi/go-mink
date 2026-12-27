@@ -28,8 +28,7 @@ No database required — it uses the in-memory adapter.
 - An **empty** `FeedFilter` is identical to `LoadEventsFromPosition`.
 
 Results use ascending positions, an exclusive cursor and a limit after filtering.
-The same PostgreSQL transaction-age filter applies to both feed methods.
-During a rewrite, a later position may be visible before an earlier event.
-Use the [implementation review](../../website/docs/advanced/architecture-review.md)
-to plan maintenance, and a complete inventory for governance checks.
+A PostgreSQL page may stop before a gap while earlier writers finish.
+Resume from the last delivered position. For a complete governance scan
+use the inventory API. See [the adapter guide](../../website/docs/core/event-store.md).
 A backend without `adapters.FilteredFeedAdapter` returns `ErrFilteredFeedNotSupported`.

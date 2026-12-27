@@ -365,8 +365,8 @@ defer processor.Stop(ctx)
 ```
 
 This example uses process-local storage. For durable atomic scheduling, use a
-compatible PostgreSQL outbox and check that the final adapter still implements
-`adapters.OutboxAppender`. Without that capability, scheduling can fail after
+PostgreSQL outbox constructed from the same pool and check
+`adapters.Resolve[adapters.OutboxAppender](store.Adapter())`. Without that capability, scheduling can fail after
 the append commits. Delivery can repeat. Make receivers idempotent.
 
 Publishers include [`outbox/webhook`](outbox/webhook), [`outbox/kafka`](outbox/kafka), [`outbox/sns`](outbox/sns).

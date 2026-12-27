@@ -131,7 +131,7 @@ small optional interfaces around callers' needs.
 
 ## PostgreSQL Schema
 
-Check `eventStoreSchemaStatements` in `adapters/postgres/postgres.go`.
+Check `eventStoreSchemaStatements` in `adapters/postgres/schema.go`.
 Compare runtime initialization and schema generation in tests.
 
 ## Common Tasks

@@ -877,10 +877,10 @@ Recommendations:
 
 ### `mink schema`
 
-When configuration or adapter setup fails, schema generation can fall back
-to PostgreSQL DDL. A generated script does not confirm connectivity, the
-selected engine or the installed schema. Check the target schema and table
-names before applying it. Event-store initialization uses `events` and
+Generation runs offline using the configured driver. PostgreSQL produces DDL,
+memory produces an informational message, and unsupported drivers fail.
+Run `mink schema validate` separately to check connectivity and installed
+tables. Check the target schema and table names before applying it. Event-store initialization uses `events` and
 `snapshots` even if the CLI has custom output names.
 
 #### Generate Schema

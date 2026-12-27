@@ -20,9 +20,9 @@ release date or support commitment.
 
 | Priority | Work | Evidence needed before claiming support |
 |---|---|---|
-| Data integrity | Guard single-ID operations, preserve feed completeness during rewrites, fix resume boundaries and compare integers exactly | Regression tests on the affected adapters, including concurrent sessions and restarts |
-| Workflow reliability | Align routed writes with normal preparation, fence outbox completions and specify checkpoint failure behavior | Failure injection before and after commit, stale worker tests and retry/replay tests |
-| Adapter portability | Narrow the CLI's dependency on storage, align subscription and checkpoint interfaces and exercise wrapper capability loss | Minimal external implementation, shared contract tests, explicit unsupported operations |
+| Data integrity | Maintain the composite-key, feed, cursor and numeric regressions | Run the [review tests](/docs/advanced/architecture-review) against every claimed capability |
+| Workflow reliability | Verify deployments across worker upgrades and interrupted recovery | Failure injection before and after commit, stale worker tests and retry/replay tests |
+| Adapter portability | Exercise optional methods and command dependencies with a separate backend | Minimal external implementation, shared contract tests, explicit unsupported operations |
 | Additional databases | Assess MySQL and MongoDB independently using the [implementation guide](/docs/guide/implementing-an-adapter) | Real engine tests, support matrix, failure and recovery procedures |
 
 ## Contributing

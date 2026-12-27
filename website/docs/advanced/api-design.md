@@ -201,14 +201,11 @@ and [governance operations](/docs/security).
 
 ### Middleware
 
-Check adapter capabilities **after wrapping**. In v1.1.39 the tracing
-event-store wrapper forwards only `adapters.EventStoreAdapter` methods.
-The metrics wrapper also exposes subscription methods and provides
-`SupportsSubscriptions()` to check the underlying adapter. Neither wrapper
-forwards `OutboxAppender` or `RequiresJSONData`. This can select the
-non-atomic outbox fallback or defer a serializer mismatch to the driver.
-Use command middleware or component-specific metrics for applications
-depending on those capabilities.
+Use `adapters.Resolve[T](wrapped)` when checking storage capabilities.
+Both instrumentation wrappers opt into discovery. Subscription metrics apply
+when the underlying adapter supports subscriptions. Operations without a
+matching instrumentation method can reach the inner store directly. Avoid
+opt-in unwrapping for policy checks and tenant boundaries.
 
 A `Middleware` wraps a `MiddlewareFunc`. Forward the context supplied by
 the caller and preserve both result and error.

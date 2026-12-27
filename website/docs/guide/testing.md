@@ -5,7 +5,7 @@ sidebar_position: 9
 
 # Testing
 
-<span class="badge badge--success">v1.0.0</span>
+
 
 ---
 
@@ -510,7 +510,7 @@ func TestWithIsolatedSchema(t *testing.T) {
     })
 
     // Point the adapter at the schema and initialize mink's tables in it
-    adapter, err := postgres.NewAdapterWithDB(db, postgres.WithSchema(schema))
+    adapter, err := postgres.NewAdapterWithBorrowedDB(db, postgres.WithSchema(schema))
     require.NoError(t, err)
     require.NoError(t, adapter.Initialize(ctx))
 
@@ -553,7 +553,7 @@ no ownership check, confers no ownership, and will drop `public` if asked.
 ```go
 func TestFullIntegration(t *testing.T) {
     it := containers.NewIntegrationTest(t)
-    adapter, err := postgres.NewAdapterWithDB(it.DB(), postgres.WithSchema(it.Schema()))
+    adapter, err := postgres.NewAdapterWithBorrowedDB(it.DB(), postgres.WithSchema(it.Schema()))
     require.NoError(t, err)
     require.NoError(t, adapter.Initialize(it.Context()))
     adaptertest.AssertEventStore(t, adapter)
@@ -568,8 +568,8 @@ the [event store contract](/docs/guide/implementing-an-adapter).
 
 `NewFullStackTest` embeds the integration fixture. It does not construct an
 event store, command bus or projection engine. Compose them in application
-code and use `adapter.Initialize` for the runtime schema. The helper's
-`SetupMinkSchema` uses a different, simplified table layout.
+code and use `adapter.Initialize` for the runtime schema. Alternatively, `SetupMinkSchema` initializes the adapter tables and idempotency
+store in the isolated fixture schema.
 
 ## Mock Adapters
 

@@ -313,11 +313,10 @@ scope a client-supplied request ID to the authenticated user as well (e.g. a
 ```
 
 A replay returns the stored aggregate ID and version on success. It does
-not reconstruct `CommandResult.Data`. `StoreErrors` currently checks the
-returned Go error when deciding to cache a failed result, while the error
-message comes from `CommandResult.Error`. For a replayable failure, return
-`mink.NewErrorResult(err), err`. A failure carried only in the result can run
-again. Finalization and any follow-up cleanup each have a five-second timeout
+not reconstruct `CommandResult.Data`. `StoreErrors` covers both a returned Go error and an error embedded in the
+result, including cancellation. A returned error wins over a contradictory
+success. Stored failures replay as a failed result carrying an
+`IdempotencyReplayError`. Leave this option off to retry failures. Finalization and any follow-up cleanup each have a five-second timeout
 independent of caller cancellation.
 
 Defaults are 24 hours for completed records and five minutes for in-flight
@@ -957,15 +956,15 @@ durable. Reconcile the missing messages before retrying. When atomic
 scheduling is a requirement, check the capability at startup.
 
 ```go
-if _, ok := store.Adapter().(adapters.OutboxAppender); !ok {
+if _, ok := adapters.Resolve[adapters.OutboxAppender](store.Adapter()); !ok {
     return errors.New("atomic outbox scheduling required")
 }
 ```
 
-Register event types explicitly on the underlying store. In v1.1.39 the
-outbox wrapper has a separate write path that omits automatic event
-registration and the base store's early binary serializer compatibility
-check. Use JSON with PostgreSQL.
+Direct and routed writes share serializer validation, first-use registration
+and aggregate bookkeeping. Register event types explicitly for replay in a
+fresh process. Use JSON with PostgreSQL and create the outbox from the same
+pool as the adapter. A route transformation error aborts the write.
 
 ### Metrics Integration
 

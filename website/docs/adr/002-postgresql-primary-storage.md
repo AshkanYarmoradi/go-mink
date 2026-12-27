@@ -34,7 +34,7 @@ The unique stream ID arbitrates concurrent creation. The unique pair
 
 The [schema summary](../core/event-store.md#postgresql-schema) lists the
 other core tables. Use `eventStoreSchemaStatements` in
-`adapters/postgres/postgres.go` for executable DDL. Initialize sibling
+`adapters/postgres/schema.go` for executable DDL. Initialize sibling
 stores separately.
 
 ### Key Features Used
@@ -109,28 +109,35 @@ used by the reference implementation.
 ### Connection Pooling
 
 `postgres.NewAdapter` calls `sql.Open("pgx", connStr)`. The connection
-pool is a `*sql.DB`. `NewAdapterWithDB` accepts a pre-existing pool.
-Both forms close the pool when the adapter closes. See
+pool is a `*sql.DB`. `NewAdapterWithDB` takes ownership of an injected pool.
+Use `NewAdapterWithBorrowedDB` for a pool shared with other services.
+Closing a borrowing adapter leaves the pool open. See
 [pool configuration](../core/adapters.md#postgresql-adapter).
 
 ### Subscription via Polling
 
-Global position scans in `adapters/postgres/subscription.go` sort by
-`global_position` and filter on the age of each tuple's `xmin` relative
-to the snapshot's oldest active transaction. This holds back newer rows
-in the concurrent append case exercised by
-`TestPostgresAdapter_LoadFromPosition_SafeWatermark`. A delayed page
-does not establish the end of committed history.
+PostgreSQL sequences can leave holes after a rollback. A transaction can
+also reserve a lower position and commit after a higher one. The earlier
+implementation checked each row's `xmin`. Rewrites replace that transaction ID,
+and transaction order can differ from allocation order.
 
-**Known limitation.** This is a per-row predicate, so it cannot prove that
-every lower position is safe to skip. An update creates a new row version
-with a new `xmin`. On PostgreSQL 17, given two committed positions 1 and 2,
-holding another transaction ID open and rewriting position 1 on a separate
-connection can let a read after zero return only position 2. A consumer
-checkpointed at 2 then misses 1 even after the older transaction ends.
-Transaction IDs and sequence positions can also be allocated in different
-orders. Quiesce consumers for rewrites, allow overlapping writers to finish
-and check their progress before resuming.
+The adapter now acquires a transaction ID before allocating any position.
+Contiguous reads need no further proof. To cross a gap, the adapter observes
+a committed upper bound, takes a fresh 64-bit transaction ID on the primary,
+and checks the oldest transaction in a fresh snapshot. Once that lower bound
+reaches the marker, every possible earlier writer has finished. The adapter
+rereads the bounded page so a late commit is included. It keeps a pending
+marker across polls so newer transactions cannot move the target. An unrelated
+long transaction can delay progress. A filtered query may also check whether
+all underlying positions in a range are present.
+
+These guarantees assume one primary, increasing sequence values with `CACHE 1`,
+and allocation inside the writer transaction **after** it obtains its ID.
+Use the adapter append APIs. External position assignment, sequence resets,
+hot standby reads across gaps and moving one adapter between databases are
+unsupported. Read-only transactions on the primary can obtain a marker.
+See [transaction IDs and snapshots](https://www.postgresql.org/docs/17/functions-info.html#FUNCTIONS-PG-SNAPSHOT)
+and [sequence caching](https://www.postgresql.org/docs/17/sql-createsequence.html).
 
 For a complete snapshot of committed events, the separate
 `EventInventoryAdapter` uses repeatable read and optionally locks the

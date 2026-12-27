@@ -25,8 +25,9 @@ to the meaning of an expected version must work in every backend.
 
 Use `go-mink.dev/adapters` for the persistence contracts. Pass the implementation
 to `mink.New`. Go-mink discovers optional capabilities on the concrete value,
-so a wrapper embedding only `adapters.EventStoreAdapter` can hide subscriptions,
-JSON requirements or atomic outbox support.
+so an opaque wrapper embedding only `adapters.EventStoreAdapter` can hide subscriptions,
+JSON requirements or atomic outbox support. Use `adapters.Resolve[T]` on the
+final value. It follows the built-in metrics and tracing wrappers.
 
 | Contract on the event adapter | PostgreSQL | Memory |
 | --- | --- | --- |
@@ -44,7 +45,7 @@ JSON requirements or atomic outbox support.
 | `AtomicMigrationAdapter`, `TransactionalDDL` and `SchemaInspector` | Supported | Unsupported |
 | `StreamQueryAdapter`, `ProjectionQueryAdapter` and `DiagnosticAdapter` | Database inspection | Per-instance inspection |
 
-The two-method `adapters.CheckpointAdapter` reads and writes a position.
+Pass a two-method `adapters.CheckpointAdapter` to `mink.WithCheckpointAdapter` for asynchronous polling. Rebuilds need the management methods too.
 `mink.CheckpointStore` additionally requires `DeleteCheckpoint` and
 `GetAllCheckpoints`. Neither backend exposes event appends through
 `adapters.Transaction`. Repository transactions and the
@@ -78,9 +79,7 @@ Implement `adapters.SubscriptionAdapter` with `LoadFromPosition`, `SubscribeAll`
 `PollInterval` and `OnError`. Direct callers must cancel their context.
 
 `mink.SubscriptionAdapter` is a separate interface with different event types
-and method signatures. The catch-up code recognizes both forms. The store's
-`LoadEventsFromPosition` and the saga manager require the interface from
-`adapters`. Use that interface for a new backend. For details on native stream
+and method signatures. Catch-up, polling and `LoadEventsFromPosition` share a bridge for both forms. The saga manager requires `adapters.SubscriptionAdapter`. Use that interface for a new backend. For details on native stream
 subscriptions, polling and checkpoint safety, see
 [Subscriptions](./event-store.md#subscriptions).
 
@@ -216,8 +215,10 @@ original inputs with `mink.EffectiveIdempotencyKey`. Avoid mixed-version writers
 defaults to `mink`. Configure pool limits with `WithMaxConnections`,
 `WithMaxIdleConnections`, `WithConnectionMaxLifetime` and
 `WithConnectionMaxIdleTime`. Use a positive interval for `WithHealthCheck`.
-`NewAdapterWithDB` accepts a pre-existing `*sql.DB`. **Closing either adapter
-closes its pool**, including a pool supplied by the caller.
+`NewAdapterWithDB` takes ownership of an existing `*sql.DB`. Use
+`NewAdapterWithBorrowedDB` when another component owns the pool. Closing a
+borrower stops its health worker and keeps the pool available. Repeated
+health options use the final interval, validated before worker startup.
 
 `Initialize` runs the core schema statements in sequence. It does not initialize
 sibling stores or run application migrations. The adapter's `ServerReady`,
