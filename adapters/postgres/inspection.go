@@ -26,7 +26,7 @@ func (a *PostgresAdapter) ListStreams(ctx context.Context, prefix string, limit 
 
 	schemaQ := a.schemaQ
 	query := `
-		SELECT 
+		SELECT
 			s.stream_id,
 			s.version as event_count,
 			COALESCE((SELECT event_type FROM ` + schemaQ + `.events e WHERE e.stream_id = s.stream_id ORDER BY version DESC LIMIT 1), '') as last_event_type,
@@ -163,8 +163,8 @@ func (a *PostgresAdapter) ListProjections(ctx context.Context) ([]adapters.Proje
 	_, _ = a.db.ExecContext(ctx, `ALTER TABLE `+schemaQ+`.checkpoints ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'active'`)
 
 	rows, err := a.db.QueryContext(ctx, `
-		SELECT projection_name, position, COALESCE(status, 'active'), updated_at 
-		FROM `+schemaQ+`.checkpoints 
+		SELECT projection_name, position, COALESCE(status, 'active'), updated_at
+		FROM `+schemaQ+`.checkpoints
 		ORDER BY projection_name
 	`)
 	if err != nil {
@@ -193,8 +193,8 @@ func (a *PostgresAdapter) GetProjection(ctx context.Context, name string) (*adap
 	schemaQ := a.schemaQ
 	var p adapters.ProjectionInfo
 	err := a.db.QueryRowContext(ctx, `
-		SELECT projection_name, position, COALESCE(status, 'active'), updated_at 
-		FROM `+schemaQ+`.checkpoints 
+		SELECT projection_name, position, COALESCE(status, 'active'), updated_at
+		FROM `+schemaQ+`.checkpoints
 		WHERE projection_name = $1
 	`, name).Scan(&p.Name, &p.Position, &p.Status, &p.UpdatedAt)
 
@@ -216,8 +216,8 @@ func (a *PostgresAdapter) SetProjectionStatus(ctx context.Context, name string, 
 
 	schemaQ := a.schemaQ
 	result, err := a.db.ExecContext(ctx, `
-		UPDATE `+schemaQ+`.checkpoints 
-		SET status = $1, updated_at = NOW() 
+		UPDATE `+schemaQ+`.checkpoints
+		SET status = $1, updated_at = NOW()
 		WHERE projection_name = $2
 	`, status, name)
 	if err != nil {
@@ -255,8 +255,8 @@ func (a *PostgresAdapter) ResetProjectionCheckpoint(ctx context.Context, name st
 
 	schemaQ := a.schemaQ
 	_, err := a.db.ExecContext(ctx, `
-		UPDATE `+schemaQ+`.checkpoints 
-		SET position = 0, updated_at = NOW() 
+		UPDATE `+schemaQ+`.checkpoints
+		SET position = 0, updated_at = NOW()
 		WHERE projection_name = $1
 	`, name)
 	if err != nil {
@@ -335,7 +335,7 @@ func (a *PostgresAdapter) CheckSchema(ctx context.Context, tableName string) (*a
 	var exists bool
 	err := a.db.QueryRowContext(ctx, `
 		SELECT EXISTS (
-			SELECT 1 FROM information_schema.tables 
+			SELECT 1 FROM information_schema.tables
 			WHERE table_schema = $1 AND table_name = $2
 		)
 	`, tableSchema, tableName).Scan(&exists)
@@ -377,7 +377,7 @@ func (a *PostgresAdapter) GetProjectionHealth(ctx context.Context) (*adapters.Pr
 	var exists bool
 	err := a.db.QueryRowContext(ctx, `
 		SELECT EXISTS (
-			SELECT 1 FROM information_schema.tables 
+			SELECT 1 FROM information_schema.tables
 			WHERE table_schema = $1 AND table_name = 'checkpoints'
 		)
 	`, a.schema).Scan(&exists)

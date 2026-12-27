@@ -188,7 +188,7 @@ func (a *PostgresAdapter) MigrationVersion(ctx context.Context) (int, error) {
 	var exists bool
 	err := a.db.QueryRowContext(ctx, `
 		SELECT EXISTS (
-			SELECT FROM information_schema.tables 
+			SELECT FROM information_schema.tables
 			WHERE table_schema = $1 AND table_name = 'events'
 		)`, a.schema).Scan(&exists)
 
