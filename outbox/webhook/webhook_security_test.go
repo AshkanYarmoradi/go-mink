@@ -573,7 +573,34 @@ func TestRedactURL(t *testing.T) {
 
 func TestRedactRequestError_NonURLError(t *testing.T) {
 	plain := errors.New("boom")
-	assert.Same(t, plain, redactRequestError(plain, "http://x/y"))
+	err := redactRequestError(plain, "http://x/y")
+	assert.ErrorIs(t, err, plain)
+	assert.NotContains(t, err.Error(), "boom")
+}
+
+func TestPublisher_ClearAllowlist(t *testing.T) {
+	server, hits, _ := countingServer(t, http.StatusOK)
+	for _, policy := range []Option{WithAllowedHosts(), WithAllowedHosts(" ", "")} {
+		p := New(WithAllowedHosts(mustHostname(t, server.URL)), policy)
+		require.Empty(t, p.allowedHosts)
+		err := p.Publish(context.Background(), oneMessage("webhook:"+server.URL, "{}"))
+		require.ErrorIs(t, err, ErrHostNotAllowed)
+		assert.Zero(t, hits.Load())
+	}
+}
+
+func TestPublisher_RedactsMalformedRedirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", r.URL.RequestURI()+"%")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	err := New().Publish(context.Background(), oneMessage("webhook:"+server.URL+"/private/token", "{}"))
+	var ue *url.Error
+	require.ErrorAs(t, err, &ue)
+	assert.Equal(t, server.URL, ue.URL)
+	assert.NotContains(t, err.Error(), "private")
+	assert.NotContains(t, ue.Err.Error(), "private")
 }
 
 // =============================================================================

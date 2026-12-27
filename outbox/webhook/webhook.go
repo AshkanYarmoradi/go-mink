@@ -166,18 +166,22 @@ func WithDefaultHeaders(headers map[string]string) Option {
 // fails with ErrHostNotAllowed without any request being sent.
 //
 // The allowlist fails closed: once this option is applied, calling it with no
-// (or only blank) hosts denies every destination rather than allowing all.
+// (or only blank) hosts clears any prior entries and denies every destination.
 // Entries are hostnames only — a scheme, port, or path in an entry is not
 // supported and such an entry never matches.
 func WithAllowedHosts(hosts ...string) Option {
 	return func(p *Publisher) {
 		p.hostAllowlist = true
+		before := len(p.allowedHosts)
 		for _, h := range hosts {
 			h = normalizeHost(h)
 			if h == "" || h == wildcardPrefix {
 				continue
 			}
 			p.allowedHosts = append(p.allowedHosts, h)
+		}
+		if len(p.allowedHosts) == before {
+			p.allowedHosts = nil
 		}
 	}
 }
@@ -281,7 +285,7 @@ func (p *Publisher) guardRedirects(client *http.Client) *http.Client {
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if req != nil && req.URL != nil {
 			if err := p.validateURL(req.URL); err != nil {
-				return err
+				return &redirectPolicyError{err}
 			}
 		}
 		return userCheck(req, via)
@@ -374,12 +378,7 @@ func (p *Publisher) validateDestination(destination string) (*url.URL, error) {
 
 	u, err := url.Parse(raw)
 	if err != nil {
-		// *url.Error embeds the raw URL in its message; report only the cause.
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
-		return nil, fmt.Errorf("%w: cannot parse URL: %w", ErrInvalidDestination, err)
+		return nil, fmt.Errorf("%w: cannot parse URL: %w", ErrInvalidDestination, &requestCause{err})
 	}
 
 	if err := p.validateURL(u); err != nil {
@@ -475,16 +474,32 @@ func redactURL(u *url.URL) string {
 	return c.String()
 }
 
-// redactRequestError rewrites the *url.Error that net/http wraps transport
-// failures in so its message carries the redacted URL instead of the raw one
-// (net/http masks only the password, keeping the username and query string).
-// The error type and the underlying cause are preserved for errors.Is/As.
+// Only our own validated redirect diagnostics are safe to display. Transport
+// errors (including malformed Location headers) can repeat a secret URL.
+type redirectPolicyError struct{ error }
+
+func (e *redirectPolicyError) Unwrap() error { return e.error }
+
+type requestCause struct{ cause error }
+
+func (e *requestCause) Error() string { return "HTTP request error" }
+func (e *requestCause) Unwrap() error { return e.cause }
+func (e *requestCause) Timeout() bool {
+	t, ok := e.cause.(interface{ Timeout() bool })
+	return ok && t.Timeout()
+}
+
+// redactRequestError preserves errors.Is/As without displaying untrusted causes.
 func redactRequestError(err error, safe string) error {
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return &url.Error{Op: ue.Op, URL: safe, Err: ue.Err}
+		cause := ue.Err
+		if _, ok := cause.(*redirectPolicyError); !ok {
+			cause = &requestCause{cause}
+		}
+		return &url.Error{Op: ue.Op, URL: safe, Err: cause}
 	}
-	return err
+	return &requestCause{err}
 }
 
 // extractURL removes the "webhook:" prefix from a destination.
