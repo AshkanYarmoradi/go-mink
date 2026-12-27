@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"sort"
 	"sync"
-
-	"go-mink.dev/adapters"
 )
 
 // SubjectIndexPurger is the OPTIONAL purge side of a subject index: it removes every
@@ -122,7 +120,7 @@ func (m *MemorySubjectIndex) DeleteSubject(ctx context.Context, subjectID string
 // index-backed resolve finds every event the backfill indexed — provided the resolver
 // attributes with the SAME tagger (the store's own by default, or WithResolverTagger).
 //
-// Requires a scannable adapter (SubscriptionAdapter) — returns
+// Requires an EventInventoryAdapter or SubscriptionAdapter and returns
 // ErrSubscriptionNotSupported otherwise. Returns the number of events scanned
 // (BackfillReport.Scanned). Safe to re-run (IndexSubjects is idempotent).
 //
@@ -176,31 +174,17 @@ func BackfillSubjectIndexWithReport(ctx context.Context, store *EventStore, tagg
 	if batchSize <= 0 {
 		batchSize = 1000
 	}
-	if _, ok := store.Adapter().(adapters.SubscriptionAdapter); !ok {
-		// The backfill scans every event, which needs a SubscriptionAdapter. Report that
-		// missing capability directly — not the export sentinel, whose "provide explicit
-		// stream IDs" guidance is meaningless here (backfill takes no stream IDs).
+	if !store.supportsInventory() {
 		return rep, ErrSubscriptionNotSupported
 	}
 
 	defer warnUndecryptable(store.logger, &rep)
 	run := &subjectBackfill{store: store, tagger: tagger, writer: writer, rep: &rep}
-	var position uint64
-	for {
-		if err := ctx.Err(); err != nil {
-			return rep, err
-		}
-		batch, err := store.LoadEventsFromPosition(ctx, position, batchSize)
-		if err != nil {
-			return rep, fmt.Errorf("mink: backfill scan from %d: %w", position, err)
-		}
-		if len(batch) == 0 {
-			break
-		}
-		if err := run.indexBatch(ctx, batch); err != nil {
-			return rep, err
-		}
-		position = batch[len(batch)-1].GlobalPosition
+	err := store.scanInventory(ctx, batchSize, func(batch []StoredEvent) error {
+		return run.indexBatch(ctx, batch)
+	}, nil)
+	if err != nil {
+		return rep, fmt.Errorf("mink: backfill scan: %w", err)
 	}
 	return rep, nil
 }

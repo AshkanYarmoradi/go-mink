@@ -30,12 +30,10 @@ var (
 	ErrSharedKeyRevocation = errors.New("mink: erasure would revoke a key shared with other subjects (blast-radius guard); set AllowSharedKeyRevocation to proceed")
 
 	// ErrResidualCountUnsupported is returned by a SubjectResidualCounter whose
-	// underlying store cannot count the rows attributable to a subject — it lacks the
-	// optional adapters counter extension (SubjectOutboxCounter, SubjectAuditCounter,
-	// SubjectIdempotencyCounter, SubjectSagaCounter). DataEraser.Verify and the
-	// erasure certificate record such a store under UncheckedStores / StoresUnchecked
-	// rather than failing: the store is neither proven clean nor proven dirty.
-	ErrResidualCountUnsupported = errors.New("mink: subject store cannot count residual rows (counter extension not implemented)")
+	// underlying store lacks a counter or whose selectors cannot establish a
+	// complete count. Verify and the erasure certificate report this store as
+	// unchecked and withhold verification.
+	ErrResidualCountUnsupported = errors.New("mink: subject store cannot count all residual rows")
 )
 
 // SharedKeyError reports that erasing the target subject would revoke one or more

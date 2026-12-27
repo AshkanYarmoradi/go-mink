@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
-	"go-mink.dev/adapters"
 	"go-mink.dev/encryption"
 )
 
@@ -144,7 +144,8 @@ func WithErasureHook(hooks ...ErasureHook) DataEraserOption {
 // radius (erasing one subject would crypto-shred the whole tenant). On a shared key it
 // returns *SharedKeyError (errors.Is ErrSharedKeyRevocation). Pair with
 // AllowSharedKeyRevocation to override. Zero overhead when unset. Requires a scannable
-// adapter (SubscriptionAdapter).
+// adapter. PostgreSQL excludes event writers during the guarded scan and
+// revocation. Quiesce writes when using a legacy SubscriptionAdapter.
 func WithSharedKeyGuard() DataEraserOption {
 	return func(e *DataEraser) { e.sharedKeyGuard = true }
 }
@@ -175,13 +176,12 @@ func WithSubjectStore(stores ...SubjectErasable) DataEraserOption {
 	return func(e *DataEraser) { e.subjectStores = append(e.subjectStores, stores...) }
 }
 
-// WithDerivedAggregateIDs makes the built-in sibling-store erasers (NewAuditSubjectEraser,
-// NewSagaSubjectEraser, NewOutboxSubjectEraser, NewIdempotencySubjectEraser) purge and
-// count by SubjectFootprintIDsWithDerived instead of SubjectFootprintIDs: in addition to
-// the bare subject id and the subject's exclusive footprint stream ids, the raw aggregate
-// id derived from each exclusive stream ("User-u1" → "u1", "Order-ord-42" → "ord-42") —
-// which is what the audit and idempotency AggregateID columns and most saga correlation
-// ids actually hold.
+// WithDerivedAggregateIDs asserts that audit and idempotency targets and saga
+// correlations use exclusive stream IDs or their globally unique raw aggregate
+// IDs ("User-u1" → "u1", "Order-ord-42" → "ord-42"). It enables deletion and
+// verification of both forms. Without this assertion these stores cannot be
+// verified from an empty count over stream IDs alone. The outbox always uses
+// the producing stream ID.
 //
 // SAFE ONLY WHEN AGGREGATE IDS ARE GLOBALLY UNIQUE (UUIDs, or ids that embed their type).
 // Those columns carry no aggregate type, so a derived id is matched across every
@@ -205,8 +205,8 @@ func WithDerivedAggregateIDs() DataEraserOption {
 // WITHOUT a sink, Erase runs the very same verification internally (events checked
 // against key revocation, sibling-store residual counts, the non-vacuous rule, marker
 // and read-model outcomes — nothing is emitted) and purges only if that would have been
-// Verified. A KeyIDs-only or explicit-Streams erasure that checked no subject-attributed
-// event is vacuous and never purges. Otherwise the index is kept so a re-run can still
+// Verified. Explicit key, stream or filter requests always retain the index because
+// their scope may cover only part of the subject. A re-run can still
 // resolve the subject through it, and ErasureResult.Notes says so (that note is
 // result-only; see ErasureResult.Notes). The outcome is reported in
 // ErasureResult.SubjectIndexPurged; a purge failure is a non-fatal ErasureResult.Errors
@@ -265,7 +265,7 @@ type ErasureRequest struct {
 
 	// Filter selects which events identify the keys to revoke. When Streams is empty
 	// and Filter is set, the eraser scans all events (requires the adapter to
-	// implement SubscriptionAdapter).
+	// implement EventInventoryAdapter or SubscriptionAdapter).
 	Filter ExportFilter
 
 	// KeyIDs explicitly names master keys to revoke. They are revoked in addition to
@@ -373,6 +373,10 @@ type ErasureResult struct {
 	// revoking their keys, so the certificate verifies exactly those events (see
 	// erasureMatches). Internal; nil on a result the eraser did not build.
 	attributed erasureMatches
+
+	// resolvedFootprint distinguishes a subject lookup from explicit selectors
+	// that yielded no matches. Only the former can establish an empty subject.
+	resolvedFootprint bool
 }
 
 // erasureMatches records, by stream and version, the events an erasure attributed to
@@ -471,7 +475,6 @@ func (e *DataEraser) Erase(ctx context.Context, req ErasureRequest) (*ErasureRes
 	// events the resolver attributes to the subject are remembered (result.attributed)
 	// so the certificate can verify them after their keys — and, for a derived-only
 	// encrypted event, their attributability — are gone.
-	resolved := false
 	if e.resolver != nil && len(req.Streams) == 0 && req.Filter == nil && len(req.KeyIDs) == 0 {
 		fp, err := e.resolver.resolve(ctx, req.SubjectID, result.attributed)
 		if err != nil {
@@ -487,9 +490,9 @@ func (e *DataEraser) Erase(ctx context.Context, req ErasureRequest) (*ErasureRes
 		result.EventsScanned = fp.EventCount
 		result.CleartextEvents = fp.CleartextEvents
 		result.Partial = fp.Partial
-		resolved = true
+		result.resolvedFootprint = true
 	}
-	if !resolved {
+	if !result.resolvedFootprint {
 		if err := e.validateRequest(req); err != nil {
 			return nil, err
 		}
@@ -497,9 +500,7 @@ func (e *DataEraser) Erase(ctx context.Context, req ErasureRequest) (*ErasureRes
 
 	// Discover the keys to revoke: explicit KeyIDs plus keys found on matched events.
 	for _, k := range req.KeyIDs {
-		if k != "" {
-			keySet[k] = struct{}{}
-		}
+		keySet[k] = struct{}{}
 	}
 	if len(req.Streams) > 0 || req.Filter != nil {
 		if err := e.discoverKeys(ctx, req, result, func(se StoredEvent) {
@@ -520,40 +521,16 @@ func (e *DataEraser) Erase(ctx context.Context, req ErasureRequest) (*ErasureRes
 		}
 	}
 
-	// Blast-radius guard: refuse (before the irreversible revoke) to shred a key that
-	// also protects other subjects' events, unless explicitly allowed.
-	if e.sharedKeyGuard && !e.allowSharedKey && len(keySet) > 0 {
-		serr, err := e.detectSharedKeys(ctx, req.SubjectID, keySet)
-		if err != nil {
-			return nil, err
-		}
-		if serr != nil {
-			return nil, serr
-		}
+	if err := e.revokeKeys(ctx, req.SubjectID, cfg, keySet, result); err != nil {
+		return nil, err
 	}
-
-	// Revoke each distinct key (idempotent). An unsupported provider is fatal —
-	// nothing can be crypto-shredded.
-	for keyID := range keySet {
-		if err := cfg.RevokeKey(keyID); err != nil {
-			if errors.Is(err, encryption.ErrRevocationUnsupported) {
-				return nil, NewErasureError(req.SubjectID, encryption.ErrRevocationUnsupported)
-			}
-			result.Errors = append(result.Errors, fmt.Errorf("revoke key %q: %w", keyID, err))
-			result.KeysFailed = append(result.KeysFailed, keyID)
-			continue
-		}
-		result.KeysRevoked = append(result.KeysRevoked, keyID)
-	}
-	sort.Strings(result.KeysRevoked)
-	sort.Strings(result.KeysFailed)
 	result.Streams = sortedSet(streamSet)
 
 	// TOCTOU mitigation: an event for the subject may have been appended under a new
 	// key between discovery and revocation. Re-resolve once and revoke any newcomers;
 	// if the footprint grew, flag Partial (race-free erasure requires quiescing the
 	// subject's writes — see ErasureRequest).
-	if resolved && e.resolver != nil {
+	if result.resolvedFootprint {
 		e.reconcileAfterRevoke(ctx, req.SubjectID, cfg, keySet, result)
 	}
 
@@ -612,6 +589,10 @@ func (e *DataEraser) Erase(ctx context.Context, req ErasureRequest) (*ErasureRes
 // resolve the subject, and records why. A purge failure is non-fatal (partial-failure
 // contract).
 func (e *DataEraser) purgeSubjectIndex(ctx context.Context, subjectID string, result *ErasureResult, verified bool) {
+	if !result.resolvedFootprint {
+		result.Notes = append(result.Notes, "subject index retained: explicit selectors do not establish the subject's full footprint")
+		return
+	}
 	if result.Failed() || !verified {
 		result.Notes = append(result.Notes, "subject index retained: the erasure was not fully verified, so index-backed re-resolution stays available for a re-run")
 		return
@@ -629,6 +610,13 @@ func (e *DataEraser) validateRequest(req ErasureRequest) error {
 	}
 	if len(req.Streams) == 0 && req.Filter == nil && len(req.KeyIDs) == 0 {
 		return ErrNoErasureSources
+	}
+	for _, ids := range [][]string{req.KeyIDs, req.Streams} {
+		for _, id := range ids {
+			if strings.TrimSpace(id) == "" {
+				return fmt.Errorf("%w: explicit key and stream IDs must be non-empty", ErrNoErasureSources)
+			}
+		}
 	}
 	return nil
 }
@@ -846,29 +834,20 @@ func (c streamScopeCounts) annotate(result *ErasureResult, listed int) {
 }
 
 // discoverKeysByScan is the scan-based half of discoverKeys: it walks the whole store
-// (which needs a SubscriptionAdapter), hands every event matching req to fn, and then
+// inventory, hands every event matching req to fn, and then
 // settles which matched streams are shared with other subjects. The caller's filter
 // defines the scope; no subject-scoping is applied here.
 func (e *DataEraser) discoverKeysByScan(ctx context.Context, req ErasureRequest, result *ErasureResult, fn func(StoredEvent)) error {
-	if _, ok := e.store.Adapter().(adapters.SubscriptionAdapter); !ok {
+	if !e.store.supportsInventory() {
 		return NewErasureError(req.SubjectID, ErrErasureScanNotSupported)
 	}
 	matchedStreams := map[string]struct{}{}
-	var position uint64
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		batch, err := e.store.LoadEventsFromPosition(ctx, position, e.batchSize)
-		if err != nil {
-			return NewErasureError(req.SubjectID,
-				fmt.Errorf("failed to scan events from position %d: %w", position, err))
-		}
-		if len(batch) == 0 {
-			break
-		}
+	err := e.store.scanInventory(ctx, e.batchSize, func(batch []StoredEvent) error {
 		e.collectScanKeys(ctx, batch, req, matchedStreams, result.attributed, fn)
-		position = batch[len(batch)-1].GlobalPosition
+		return nil
+	}, nil)
+	if err != nil {
+		return NewErasureError(req.SubjectID, fmt.Errorf("failed to scan events: %w", err))
 	}
 	// A co-tenant's event can precede the subject's first matched event in a stream, so
 	// sharing is settled by re-reading the matched streams (O(matched events)).
@@ -1038,64 +1017,71 @@ func (e *DataEraser) runErasureHooks(ctx context.Context, subjectID string, resu
 	}
 }
 
-// detectSharedKeys scans the store and reports (via *SharedKeyError) any key in keySet
-// that also protects events attributed (tagged, or tagger-derived) to a subject other
-// than target, or events that cannot be attributed to anyone and whose ownership
-// therefore cannot be proven. Returns (nil, nil) when every key is exclusive to the
-// target. Requires a SubscriptionAdapter (the guard cannot verify otherwise). It runs
-// BEFORE revocation, while every event under the candidate keys is still decryptable,
-// so a derived attribution is as good here as a persisted tag.
-func (e *DataEraser) detectSharedKeys(ctx context.Context, target string, keySet map[string]struct{}) (*SharedKeyError, error) {
-	if _, ok := e.store.Adapter().(adapters.SubscriptionAdapter); !ok {
-		return nil, NewErasureError(target, fmt.Errorf("shared-key guard needs event scanning: %w", ErrErasureScanNotSupported))
+// revokeKeys applies the same checks to initial and late-arriving keys. A
+// guard failure stops the entire set before the first irreversible call.
+func (e *DataEraser) revokeKeys(ctx context.Context, target string, cfg *FieldEncryptionConfig, keys map[string]struct{}, result *ErasureResult) error {
+	if len(keys) == 0 {
+		return nil
 	}
-	shared := map[string]struct{}{}
-	others := map[string]struct{}{}
-	var position uint64
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	guarded := e.sharedKeyGuard && !e.allowSharedKey
+	var provider *FieldEncryptionConfig
+	if guarded {
+		if !e.store.supportsInventory() {
+			return NewErasureError(target, fmt.Errorf("shared-key guard needs event scanning: %w", ErrErasureScanNotSupported))
 		}
-		batch, err := e.store.LoadEventsFromPosition(ctx, position, e.batchSize)
-		if err != nil {
-			return nil, NewErasureError(target, fmt.Errorf("shared-key scan from %d: %w", position, err))
-		}
-		if len(batch) == 0 {
-			break
-		}
-		for _, se := range batch {
-			// Same predicate as key discovery: an event without a complete envelope is
-			// not ciphertext a revocation would erase, so it neither shares nor owns a key.
-			if !HasEncryptionEnvelope(se.Metadata) {
-				continue
-			}
-			keyID := GetEncryptionKeyID(se.Metadata)
-			if _, want := keySet[keyID]; !want {
-				continue
-			}
-			at := e.attribute(ctx, se)
-			exclusive := at.attributed() // unattributable → ownership unprovable → treat as shared
-			for _, s := range at.subjects {
-				if s != target {
-					exclusive = false
-					others[s] = struct{}{}
+		provider = cfg
+	}
+	g, err := newKeyGuard(ctx, provider, keys)
+	if err != nil {
+		return NewErasureError(target, err)
+	}
+	revoke := func() error {
+		for _, ref := range sortedSet(keys) {
+			if err := cfg.RevokeKey(g.targets[ref]); err != nil {
+				if errors.Is(err, encryption.ErrRevocationUnsupported) {
+					return NewErasureError(target, encryption.ErrRevocationUnsupported)
 				}
+				result.Errors = append(result.Errors, fmt.Errorf("revoke key %q: %w", ref, err))
+				result.KeysFailed = append(result.KeysFailed, ref)
+				continue
 			}
-			if !exclusive {
-				shared[keyID] = struct{}{}
+			result.KeysRevoked = append(result.KeysRevoked, ref)
+		}
+		sort.Strings(result.KeysRevoked)
+		sort.Strings(result.KeysFailed)
+		return nil
+	}
+	if !guarded {
+		return revoke()
+	}
+	shared, others := map[string]struct{}{}, map[string]struct{}{}
+	check := func(se StoredEvent, ref string) {
+		at := e.attribute(ctx, se)
+		if !at.attributed() {
+			shared[ref] = struct{}{}
+		}
+		for _, subject := range at.subjects {
+			if subject != target {
+				shared[ref] = struct{}{}
+				others[subject] = struct{}{}
 			}
 		}
-		position = batch[len(batch)-1].GlobalPosition
 	}
-	if len(shared) == 0 {
-		return nil, nil
+	err = e.store.scanInventory(ctx, e.batchSize, func(batch []StoredEvent) error {
+		return g.visit(ctx, batch, check)
+	}, func() error {
+		if len(shared) > 0 {
+			return &SharedKeyError{
+				SubjectID: target, SharedKeys: sortedSet(shared),
+				OtherSubjects: sampleSet(others, 10), OtherSubjectCount: len(others),
+			}
+		}
+		return revoke()
+	})
+	if err != nil && !errors.Is(err, ErrSharedKeyRevocation) && !errors.Is(err, encryption.ErrRevocationUnsupported) {
+		return NewErasureError(target, fmt.Errorf("shared-key scan: %w", err))
 	}
-	return &SharedKeyError{
-		SubjectID:         target,
-		SharedKeys:        sortedSet(shared),
-		OtherSubjects:     sampleSet(others, 10),
-		OtherSubjectCount: len(others),
-	}, nil
+	return err
 }
 
 // reconcileAfterRevoke re-resolves the subject once after revocation and revokes any
@@ -1105,6 +1091,7 @@ func (e *DataEraser) detectSharedKeys(ctx context.Context, target string, keySet
 func (e *DataEraser) reconcileAfterRevoke(ctx context.Context, subjectID string, cfg *FieldEncryptionConfig, keySet map[string]struct{}, result *ErasureResult) {
 	fp, err := e.resolver.Resolve(ctx, subjectID)
 	if err != nil {
+		result.Partial = true
 		result.Errors = append(result.Errors, fmt.Errorf("post-revoke re-resolve: %w", err))
 		return
 	}
@@ -1117,37 +1104,15 @@ func (e *DataEraser) reconcileAfterRevoke(ctx context.Context, subjectID string,
 	if len(newKeys) == 0 {
 		return
 	}
-	// Apply the same blast-radius guard to late-arriving keys as the initial revoke:
-	// a newcomer key that also protects another subject must not be silently shredded.
-	if e.sharedKeyGuard && !e.allowSharedKey {
-		newSet := make(map[string]struct{}, len(newKeys))
-		for _, k := range newKeys {
-			newSet[k] = struct{}{}
-		}
-		serr, derr := e.detectSharedKeys(ctx, subjectID, newSet)
-		if derr != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("post-revoke shared-key check: %w", derr))
-			result.Partial = true
-			return
-		}
-		if serr != nil {
-			// A late key also protects another subject; do not shred it.
-			result.Errors = append(result.Errors, serr)
-			result.Partial = true
-			return
-		}
-	}
+	newSet := make(map[string]struct{}, len(newKeys))
 	for _, k := range newKeys {
-		keySet[k] = struct{}{}
-		if err := cfg.RevokeKey(k); err != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("revoke late key %q: %w", k, err))
-			result.KeysFailed = append(result.KeysFailed, k)
-			continue
-		}
-		result.KeysRevoked = append(result.KeysRevoked, k)
+		newSet[k] = struct{}{}
 	}
-	sort.Strings(result.KeysRevoked)
-	sort.Strings(result.KeysFailed)
+	if err := e.revokeKeys(ctx, subjectID, cfg, newSet, result); err != nil {
+		result.Errors = append(result.Errors, fmt.Errorf("post-revoke shared-key check: %w", err))
+		result.Partial = true
+		return
+	}
 	result.Partial = true
 	result.Errors = append(result.Errors, fmt.Errorf(
 		"subject %q had events appended during erasure under new key(s) %v; revoked them but marking Partial — re-run after quiescing the subject's writes",
@@ -1179,20 +1144,33 @@ func (e *DataEraser) eraseSubjectStores(ctx context.Context, subjectID string, r
 	}
 	if len(skippedShared) > 0 {
 		result.Notes = append(result.Notes, fmt.Sprintf(
-			"%d of %d footprint stream(s) are shared with other subjects; sibling store(s) %v purged only the subject id and the exclusive streams, so rows for the subject on the shared streams may remain",
+			"%d of %d footprint stream(s) are shared with other subjects; sibling store(s) %v skipped shared targets, so rows for the subject on those streams may remain",
 			len(result.SharedStreams), len(result.Streams), skippedShared))
 	}
 }
 
-// footprint is the SubjectFootprint handed to sibling stores and residual counters:
-// the matched streams (shared ones flagged) and the revoked keys.
+// footprint supplies sibling stores with attributed streams and revoked keys.
+// An explicit stream or filter can match legacy events for key discovery
+// without establishing ownership of the stream's other resources.
 func (r *ErasureResult) footprint(subjectID string) *SubjectFootprint {
-	return &SubjectFootprint{
+	fp := &SubjectFootprint{
 		SubjectID:     subjectID,
 		Streams:       r.Streams,
 		SharedStreams: r.SharedStreams,
+		Partial:       r.Partial,
 		KeyIDs:        r.KeysRevoked,
 	}
+	if !r.resolvedFootprint {
+		fp.Streams = nil
+		for _, stream := range r.Streams {
+			if len(r.attributed[stream]) == 0 {
+				fp.Partial = true
+				continue
+			}
+			fp.Streams = append(fp.Streams, stream)
+		}
+	}
+	return fp
 }
 
 func sortedSet(m map[string]struct{}) []string {

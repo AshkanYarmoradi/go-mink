@@ -105,6 +105,24 @@ func (m *mockKMSRevocationClient) GenerateDataKey(ctx context.Context, params *k
 	return m.mockKMSClient.GenerateDataKey(ctx, params, o...)
 }
 
+func TestProvider_ResolveKeyIdentity(t *testing.T) {
+	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}, canonicalID: "key-1"}
+	p := New(WithKMSClient(rc))
+	for _, ref := range []string{"key-1", "arn:aws:kms:eu-west-1:123456789012:key/key-1"} {
+		id, err := p.ResolveKeyIdentity(context.Background(), ref)
+		require.NoError(t, err)
+		assert.Equal(t, "key-1", id)
+	}
+	_, err := p.ResolveKeyIdentity(context.Background(), "alias/mutable")
+	require.Error(t, err)
+	rc.describeFunc = func(context.Context, *kms.DescribeKeyInput) (*kms.DescribeKeyOutput, error) {
+		return &kms.DescribeKeyOutput{}, nil
+	}
+	_, err = p.ResolveKeyIdentity(context.Background(), "key-1")
+	require.Error(t, err)
+	assert.Zero(t, rc.scheduled)
+}
+
 func TestProvider_RevokeMakesDecryptFail(t *testing.T) {
 	rc := &mockKMSRevocationClient{mockKMSClient: &mockKMSClient{}}
 	p := New(WithKMSClient(rc))

@@ -21,9 +21,9 @@ func TestAuditSubjectEraser(t *testing.T) {
 	out, err := NewAuditSubjectEraser(store).EraseSubject(ctx, "u1", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "audit", out.Name)
-	assert.Equal(t, int64(2), out.Erased) // actor==u1 AND aggregate_id==u1
+	assert.Equal(t, int64(1), out.Erased)
 	assert.False(t, out.Skipped)
-	assert.Equal(t, 1, store.Len(), "only u2's entry remains")
+	assert.Equal(t, 2, store.Len(), "only actor ownership was established")
 }
 
 // auditNoPurger is an AuditStore that does NOT implement SubjectAuditPurger.
@@ -51,7 +51,7 @@ func TestSagaSubjectEraser(t *testing.T) {
 	require.NoError(t, store.Save(ctx, &adapters.SagaState{ID: "s1", CorrelationID: "u1"}))
 	require.NoError(t, store.Save(ctx, &adapters.SagaState{ID: "s2", CorrelationID: "u2"}))
 
-	out, err := NewSagaSubjectEraser(store).EraseSubject(ctx, "u1", nil)
+	out, err := NewSagaSubjectEraser(store).EraseSubject(ctx, "u1", &SubjectFootprint{Streams: []string{"u1"}})
 	require.NoError(t, err)
 	assert.Equal(t, "saga", out.Name)
 	assert.Equal(t, int64(1), out.Erased)
@@ -71,7 +71,7 @@ func TestOutboxSubjectEraser(t *testing.T) {
 		{AggregateID: "u2", EventType: "E", Destination: "webhook:x", Payload: []byte("{}")},
 	}))
 
-	out, err := NewOutboxSubjectEraser(store).EraseSubject(ctx, "u1", nil)
+	out, err := NewOutboxSubjectEraser(store).EraseSubject(ctx, "u1", &SubjectFootprint{Streams: []string{"u1"}})
 	require.NoError(t, err)
 	assert.Equal(t, "outbox", out.Name)
 	assert.Equal(t, int64(2), out.Erased)
@@ -85,7 +85,7 @@ func TestIdempotencySubjectEraser(t *testing.T) {
 	require.NoError(t, store.Store(ctx, &adapters.IdempotencyRecord{Key: "k1", AggregateID: "u1", ProcessedAt: time.Now(), ExpiresAt: exp}))
 	require.NoError(t, store.Store(ctx, &adapters.IdempotencyRecord{Key: "k2", AggregateID: "u2", ProcessedAt: time.Now(), ExpiresAt: exp}))
 
-	out, err := NewIdempotencySubjectEraser(store).EraseSubject(ctx, "u1", nil)
+	out, err := NewIdempotencySubjectEraser(store).EraseSubject(ctx, "u1", &SubjectFootprint{Streams: []string{"u1"}})
 	require.NoError(t, err)
 	assert.Equal(t, "idempotency", out.Name)
 	assert.Equal(t, int64(1), out.Erased)

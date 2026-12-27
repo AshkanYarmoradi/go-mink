@@ -7,14 +7,11 @@ import (
 	"go-mink.dev/adapters"
 )
 
-// Footprint-aware purger and counter extensions, aliased from the adapters package
-// (exactly like SubjectAuditPurger, SubjectSagaPurger, SubjectOutboxPurger and
-// SubjectIdempotencyPurger) so applications and custom stores can name them without
-// importing adapters. The built-in erasers below prefer these over the legacy
-// id-equality purgers: a legacy purger matches one column against the BARE subject
-// id, which never matches the rows the library itself writes (see SubjectFootprintIDs).
-// Both built-in adapters (memory, postgres) implement them.
+// Footprint-aware purger and counter extensions are aliases so applications
+// can refer to these optional adapter capabilities from the root package.
 type (
+	// SubjectAuditActorPurger deletes audit entries by actor alone.
+	SubjectAuditActorPurger = adapters.SubjectAuditActorPurger
 	// SubjectOutboxFootprintPurger deletes outbox messages by producing stream id.
 	SubjectOutboxFootprintPurger = adapters.SubjectOutboxFootprintPurger
 	// SubjectAuditFootprintPurger deletes audit entries by targeted aggregate/stream id.
@@ -33,8 +30,6 @@ type (
 	SubjectSagaCounter = adapters.SubjectSagaCounter
 )
 
-// Compile-time checks: every built-in eraser can also prove itself clean, and every
-// store-backed one can be switched to derived aggregate ids by DataEraser.
 var (
 	_ SubjectResidualCounter = (*auditSubjectEraser)(nil)
 	_ SubjectResidualCounter = (*sagaSubjectEraser)(nil)
@@ -44,7 +39,6 @@ var (
 
 	_ derivedAggregateIDEnabler = (*auditSubjectEraser)(nil)
 	_ derivedAggregateIDEnabler = (*sagaSubjectEraser)(nil)
-	_ derivedAggregateIDEnabler = (*outboxSubjectEraser)(nil)
 	_ derivedAggregateIDEnabler = (*idempotencySubjectEraser)(nil)
 )
 
@@ -56,79 +50,52 @@ type derivedAggregateIDEnabler interface {
 	withDerivedAggregateIDs() SubjectErasable
 }
 
-// SubjectFootprintIDs returns the de-duplicated, order-preserving set of identifiers
-// under which rows attributable to subjectID — and to NO other subject — are keyed in
-// sibling stores:
-//
-//   - the bare subject id itself (rows an application keys by subject, and audit rows
-//     whose Actor is the subject);
-//   - every EXCLUSIVE stream id in the resolved footprint (fp.ExclusiveStreams: Streams
-//     minus SharedStreams) — the outbox's AggregateID is the producing STREAM id (e.g.
-//     "User-u1"), and audit / idempotency rows may carry it.
-//
-// Streams shared with other subjects (SubjectFootprint.SharedStreams) are deliberately
-// left out: rows keyed by such a stream — a co-tenant's pending outbox messages, an
-// in-flight saga, another subject's audit or idempotency rows — cannot be attributed
-// to this subject alone, and the built-in erasers report them as
-// SubjectErasureOutcome.SharedStreamsSkipped instead of deleting them.
-//
-// Aggregate ids derived from stream ids ("User-u1" → "u1") are NOT included: audit and
-// idempotency rows and saga correlation ids carry the aggregate id WITHOUT its type, so
-// a derived id collides across aggregate types ("Order-123" and "User-123" both derive
-// "123") and would purge other aggregates' — other subjects' — rows. Opt in with
-// SubjectFootprintIDsWithDerived / WithDerivedAggregateIDs when aggregate ids are
-// globally unique.
-//
-// Empty strings are dropped and a nil footprint yields just the subject id. The
-// built-in erasers pass this set to the footprint-aware purgers and counters; a custom
-// SubjectErasable can use it to target exactly the same rows.
+// SubjectFootprintIDs returns the exclusive stream IDs in footprint order,
+// omitting duplicates, empty IDs and identifiers that also name a shared
+// aggregate. A subject ID alone never establishes ownership of a resource.
+// A nil footprint or one attributed to a different subject yields no IDs.
 func SubjectFootprintIDs(subjectID string, fp *SubjectFootprint) []string {
 	return footprintIDs(subjectID, fp, false)
 }
 
-// SubjectFootprintIDsWithDerived is SubjectFootprintIDs plus, for each EXCLUSIVE
-// footprint stream, the aggregate id derived from it: stream ids are built as
-// AggregateType + "-" + AggregateID, so the part after the FIRST '-' is the raw
-// aggregate id ("User-u1" → "u1", "Order-ord-42" → "ord-42"; aggregate ids may
-// themselves contain '-'), which is what the audit and idempotency AggregateID columns
-// and most saga correlation ids hold.
-//
-// The derived id is matched WITHOUT the aggregate type, so this is only exact when raw
-// aggregate ids are unique across aggregate types (UUIDs, or ids that embed their
-// type). With per-type sequential ids a footprint stream "Order-123" also purges the
-// audit / idempotency rows and sagas of "Invoice-123" — possibly another subject's.
-// Derived ids are never taken from shared streams. DataEraser switches its built-in
-// erasers to this set with WithDerivedAggregateIDs.
+// SubjectFootprintIDsWithDerived also returns the raw aggregate ID after
+// the first dash in each exclusive stream ID. Use this only when aggregate
+// IDs are globally unique and cannot name unrelated streams or correlations.
+// Shared stream IDs and their raw IDs remain protected even on collision.
 func SubjectFootprintIDsWithDerived(subjectID string, fp *SubjectFootprint) []string {
 	return footprintIDs(subjectID, fp, true)
 }
 
 func footprintIDs(subjectID string, fp *SubjectFootprint, derived bool) []string {
-	streams := fp.ExclusiveStreams()
-	ids := make([]string, 0, 1+2*len(streams))
-	ids = append(ids, subjectID)
-	for _, streamID := range streams {
-		ids = append(ids, streamID)
-		if !derived {
-			continue
-		}
-		if agg, ok := derivedAggregateID(streamID); ok {
-			ids = append(ids, agg)
+	if fp == nil || (fp.SubjectID != "" && fp.SubjectID != subjectID) {
+		return nil
+	}
+	// Pre-seed with every protected spelling. A raw ID derived from an
+	// exclusive stream can itself equal the full ID of a shared stream,
+	// and a shared raw ID can look like an exclusive stream.
+	seen := map[string]bool{"": true}
+	for _, stream := range fp.SharedStreams {
+		seen[stream] = true
+		if id, ok := derivedAggregateID(stream); ok {
+			seen[id] = true
 		}
 	}
-	seen := make(map[string]struct{}, len(ids))
-	out := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if id == "" {
-			continue
+	var ids []string
+	add := func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
 		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		out = append(out, id)
 	}
-	return out
+	for _, stream := range fp.ExclusiveStreams() {
+		add(stream)
+		if derived {
+			if id, ok := derivedAggregateID(stream); ok {
+				add(id)
+			}
+		}
+	}
+	return ids
 }
 
 // derivedAggregateID extracts the aggregate id from a "Type-id" stream id: the part
@@ -151,67 +118,55 @@ func sharedStreamCount(fp *SubjectFootprint) int {
 	return len(fp.Streams) - len(fp.ExclusiveStreams())
 }
 
-// footprintIDSet is the id set a built-in eraser purges and counts by: exclusive
-// footprint ids, with derived aggregate ids when the eraser was opted in.
-func footprintIDSet(subjectID string, fp *SubjectFootprint, derived bool) []string {
-	if derived {
-		return SubjectFootprintIDsWithDerived(subjectID, fp)
-	}
-	return SubjectFootprintIDs(subjectID, fp)
+func coversStreams(subjectID string, fp *SubjectFootprint) bool {
+	return fp != nil && (fp.SubjectID == "" || fp.SubjectID == subjectID) &&
+		!fp.Partial && len(fp.SharedStreams) == 0
 }
 
-// purgeByFootprint runs the footprint-aware purge (over ids) when the store offers one,
-// else the legacy bare-subject-id purge, else reports Skipped. It never fails on absence.
-// On the footprint path the shared footprint streams are reported as skipped.
-func purgeByFootprint(ctx context.Context, name, subjectID string, fp *SubjectFootprint, ids []string,
-	footprint func(context.Context, []string) (int64, error),
-	legacy func(context.Context, string) (int64, error),
+func coversAggregates(subjectID string, fp *SubjectFootprint, derived bool) bool {
+	if !derived || !coversStreams(subjectID, fp) || len(fp.Streams) == 0 {
+		return false
+	}
+	for _, stream := range fp.Streams {
+		if _, ok := derivedAggregateID(stream); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// A positive count proves a residual even for a narrow selector. Zero can
+// attest cleanliness only when the selector covers the store's key scheme.
+func checkedResidual(n int64, err error, complete bool) (int64, error) {
+	if err == nil && n == 0 && !complete {
+		return 0, ErrResidualCountUnsupported
+	}
+	return n, err
+}
+
+// Legacy equality purgers conflate subject identity with resource ownership.
+// A missing footprint purger is a skipped store, never a fallback to bare IDs.
+func purgeByFootprint(ctx context.Context, name string, fp *SubjectFootprint, ids []string,
+	purge func(context.Context, []string) (int64, error),
 ) (SubjectErasureOutcome, error) {
 	out := SubjectErasureOutcome{Name: name}
-	switch {
-	case footprint != nil:
-		n, err := footprint(ctx, ids)
-		if err != nil {
-			return out, err
-		}
-		out.Erased, out.FootprintAware = n, true
-		out.SharedStreamsSkipped = sharedStreamCount(fp)
-	case legacy != nil:
-		n, err := legacy(ctx, subjectID)
-		if err != nil {
-			return out, err
-		}
-		out.Erased = n
-	default:
+	if purge == nil {
 		out.Skipped = true
+		return out, nil
 	}
+	n, err := purge(ctx, ids)
+	if err != nil {
+		return out, err
+	}
+	out.Erased, out.FootprintAware = n, true
+	out.SharedStreamsSkipped = sharedStreamCount(fp)
 	return out, nil
 }
 
-// NewAuditSubjectEraser wraps an AuditStore as a SubjectErasable so DataEraser reaches
-// the subject's audit trail (Article 17). The audit log records who/what/when in
-// plaintext (actor, tenant, arbitrary metadata, raw error strings that can carry PII),
-// which crypto-shredding the events does NOT touch.
-//
-// Two purge passes run, each only when the store supports it:
-//
-//   - SubjectAuditFootprintPurger (footprint-aware): deletes rows whose AggregateID is
-//     any id in SubjectFootprintIDs — the bare subject id and the subject's EXCLUSIVE
-//     stream ids (plus the aggregate ids derived from them under
-//     WithDerivedAggregateIDs; the audit AggregateID is the raw aggregate id the
-//     command targeted, e.g. "u1" for stream "User-u1", which only the derived set
-//     matches). Streams shared with other subjects are skipped and reported in
-//     SubjectErasureOutcome.SharedStreamsSkipped.
-//   - SubjectAuditPurger (legacy): deletes rows whose Actor (or AggregateID) equals
-//     the bare subject id, so rows the subject PERFORMED are reached too. Actor
-//     matching needs this interface; a store offering only the footprint purger does
-//     not reach actor rows.
-//
-// The footprint pass runs first, so a row matched by both (AggregateID equal to the
-// subject id) is deleted — and counted — exactly once; Erased is the exact sum. When
-// the store implements neither, EraseSubject reports Skipped (never fails). It also
-// implements SubjectResidualCounter through SubjectAuditCounter (actor OR the same
-// footprint ids). Register with the WithSubjectStore option of NewDataEraser.
+// NewAuditSubjectEraser deletes rows by exclusive resource ID through
+// SubjectAuditFootprintPurger and by actor through SubjectAuditActorPurger.
+// These independent passes count each row once. A missing capability is
+// reported as skipped even if the other pass succeeded.
 func NewAuditSubjectEraser(store AuditStore) SubjectErasable {
 	return &auditSubjectEraser{store: store}
 }
@@ -228,58 +183,40 @@ func (a *auditSubjectEraser) withDerivedAggregateIDs() SubjectErasable {
 }
 
 func (a *auditSubjectEraser) EraseSubject(ctx context.Context, subjectID string, fp *SubjectFootprint) (SubjectErasureOutcome, error) {
-	out := SubjectErasureOutcome{Name: a.ErasableName()}
-	fpPurger, fpOK := a.store.(SubjectAuditFootprintPurger)
-	legacy, legacyOK := a.store.(SubjectAuditPurger)
-	if !fpOK && !legacyOK {
+	var purge func(context.Context, []string) (int64, error)
+	if p, ok := a.store.(SubjectAuditFootprintPurger); ok {
+		purge = p.DeleteAuditByAggregateIDs
+	}
+	out, err := purgeByFootprint(ctx, a.ErasableName(), fp, footprintIDs(subjectID, fp, a.derived), purge)
+	if err != nil {
+		return out, err
+	}
+	actor, ok := a.store.(SubjectAuditActorPurger)
+	if !ok {
 		out.Skipped = true
 		return out, nil
 	}
-	if fpOK {
-		n, err := fpPurger.DeleteAuditByAggregateIDs(ctx, footprintIDSet(subjectID, fp, a.derived))
-		if err != nil {
-			return out, err
-		}
-		out.Erased += n
-		out.FootprintAware = true
-		out.SharedStreamsSkipped = sharedStreamCount(fp)
+	n, err := actor.DeleteAuditByActor(ctx, subjectID)
+	if err != nil {
+		return out, err
 	}
-	if legacyOK {
-		// Runs AFTER the footprint pass: a row already removed above cannot be
-		// matched again, so the two counts never overlap.
-		n, err := legacy.DeleteAuditBySubject(ctx, subjectID)
-		if err != nil {
-			return out, err
-		}
-		out.Erased += n
-	}
+	out.Erased += n
 	return out, nil
 }
 
-// CountSubjectResidual counts audit rows whose Actor is the subject or whose
-// AggregateID is any footprint id (the same set EraseSubject purged). Implements
-// SubjectResidualCounter.
+// CountSubjectResidual counts actor rows and eligible target rows once.
 func (a *auditSubjectEraser) CountSubjectResidual(ctx context.Context, subjectID string, fp *SubjectFootprint) (int64, error) {
 	counter, ok := a.store.(SubjectAuditCounter)
 	if !ok {
 		return 0, ErrResidualCountUnsupported
 	}
-	return counter.CountAuditBySubject(ctx, subjectID, footprintIDSet(subjectID, fp, a.derived))
+	n, err := counter.CountAuditBySubject(ctx, subjectID, footprintIDs(subjectID, fp, a.derived))
+	return checkedResidual(n, err, coversAggregates(subjectID, fp, a.derived))
 }
 
-// NewSagaSubjectEraser wraps a SagaStore as a SubjectErasable so DataEraser reaches the
-// subject's saga state. Sagas copy correlation/business data out of events into their
-// own plaintext state, which crypto-shredding does NOT touch. A saga's CorrelationID is
-// whatever its correlation function derived — usually the subject's stream or aggregate
-// id, not the bare subject id — so when the store implements
-// SubjectSagaFootprintPurger, EraseSubject deletes sagas whose CorrelationID is any id
-// in SubjectFootprintIDs (bare subject id + exclusive stream ids; aggregate ids derived
-// from them only under WithDerivedAggregateIDs, since a bare correlation id such as
-// "123" is not type-qualified); sagas correlated on a stream shared with other subjects
-// are skipped and reported (SharedStreamsSkipped). Otherwise it falls back to
-// SubjectSagaPurger (bare subject id); otherwise it reports Skipped. It also implements
-// SubjectResidualCounter through SubjectSagaCounter over the same id set. Register with
-// the WithSubjectStore option of NewDataEraser.
+// NewSagaSubjectEraser deletes sagas correlated on exclusive stream IDs or,
+// with WithDerivedAggregateIDs, their globally unique aggregate IDs. Supply
+// a custom SubjectErasable for other business correlation schemes.
 func NewSagaSubjectEraser(store SagaStore) SubjectErasable {
 	return &sagaSubjectEraser{store: store}
 }
@@ -297,91 +234,54 @@ func (s *sagaSubjectEraser) withDerivedAggregateIDs() SubjectErasable {
 
 func (s *sagaSubjectEraser) EraseSubject(ctx context.Context, subjectID string, fp *SubjectFootprint) (SubjectErasureOutcome, error) {
 	var footprint func(context.Context, []string) (int64, error)
-	var legacy func(context.Context, string) (int64, error)
 	if p, ok := s.store.(SubjectSagaFootprintPurger); ok {
 		footprint = p.DeleteSagasByCorrelationIDs
 	}
-	if p, ok := s.store.(SubjectSagaPurger); ok {
-		legacy = p.DeleteSagasBySubject
-	}
-	return purgeByFootprint(ctx, s.ErasableName(), subjectID, fp, footprintIDSet(subjectID, fp, s.derived), footprint, legacy)
+	return purgeByFootprint(ctx, s.ErasableName(), fp, footprintIDs(subjectID, fp, s.derived), footprint)
 }
 
-// CountSubjectResidual counts sagas whose CorrelationID is any footprint id (the same
-// set EraseSubject purged). Implements SubjectResidualCounter.
+// CountSubjectResidual counts sagas under the same correlation IDs as the purge.
 func (s *sagaSubjectEraser) CountSubjectResidual(ctx context.Context, subjectID string, fp *SubjectFootprint) (int64, error) {
 	counter, ok := s.store.(SubjectSagaCounter)
 	if !ok {
 		return 0, ErrResidualCountUnsupported
 	}
-	return counter.CountSagasByCorrelationIDs(ctx, footprintIDSet(subjectID, fp, s.derived))
+	n, err := counter.CountSagasByCorrelationIDs(ctx, footprintIDs(subjectID, fp, s.derived))
+	return checkedResidual(n, err, coversAggregates(subjectID, fp, s.derived))
 }
 
-// NewOutboxSubjectEraser wraps an OutboxStore as a SubjectErasable so DataEraser reaches
-// the subject's outbox rows. The default outbox path stores the ENCRYPTED payload (which
-// crypto-shredding erases), but a route Transform that emits a decrypted/reshaped payload
-// leaves an independent plaintext copy, and dead-lettered rows persist. The outbox's
-// AggregateID is the producing STREAM id ("User-u1", never "u1"), so when the store
-// implements SubjectOutboxFootprintPurger, EraseSubject deletes rows — of any status —
-// whose AggregateID is any id in SubjectFootprintIDs (the subject's EXCLUSIVE footprint
-// streams). Rows of a stream shared with other subjects are left in place (a co-tenant's
-// pending, undelivered messages live there too) and reported in
-// SubjectErasureOutcome.SharedStreamsSkipped. Otherwise it falls back to
-// SubjectOutboxPurger (bare subject id, which library-written rows never match);
-// otherwise it reports Skipped. It also implements SubjectResidualCounter through
-// SubjectOutboxCounter over the same id set. Register with the WithSubjectStore option
-// of NewDataEraser.
+// NewOutboxSubjectEraser deletes messages of any status by exclusive
+// producing stream ID. The outbox never uses derived aggregate IDs.
 func NewOutboxSubjectEraser(store OutboxStore) SubjectErasable {
 	return &outboxSubjectEraser{store: store}
 }
 
 type outboxSubjectEraser struct {
-	store   OutboxStore
-	derived bool
+	store OutboxStore
 }
 
 func (o *outboxSubjectEraser) ErasableName() string { return "outbox" }
 
-func (o *outboxSubjectEraser) withDerivedAggregateIDs() SubjectErasable {
-	return &outboxSubjectEraser{store: o.store, derived: true}
-}
-
 func (o *outboxSubjectEraser) EraseSubject(ctx context.Context, subjectID string, fp *SubjectFootprint) (SubjectErasureOutcome, error) {
 	var footprint func(context.Context, []string) (int64, error)
-	var legacy func(context.Context, string) (int64, error)
 	if p, ok := o.store.(SubjectOutboxFootprintPurger); ok {
 		footprint = p.DeleteOutboxByAggregateIDs
 	}
-	if p, ok := o.store.(SubjectOutboxPurger); ok {
-		legacy = p.DeleteOutboxBySubject
-	}
-	return purgeByFootprint(ctx, o.ErasableName(), subjectID, fp, footprintIDSet(subjectID, fp, o.derived), footprint, legacy)
+	return purgeByFootprint(ctx, o.ErasableName(), fp, SubjectFootprintIDs(subjectID, fp), footprint)
 }
 
-// CountSubjectResidual counts outbox rows whose AggregateID is any footprint id (the
-// same set EraseSubject purged). Implements SubjectResidualCounter.
+// CountSubjectResidual counts messages under the same stream IDs as the purge.
 func (o *outboxSubjectEraser) CountSubjectResidual(ctx context.Context, subjectID string, fp *SubjectFootprint) (int64, error) {
 	counter, ok := o.store.(SubjectOutboxCounter)
 	if !ok {
 		return 0, ErrResidualCountUnsupported
 	}
-	return counter.CountOutboxByAggregateIDs(ctx, footprintIDSet(subjectID, fp, o.derived))
+	n, err := counter.CountOutboxByAggregateIDs(ctx, SubjectFootprintIDs(subjectID, fp))
+	return checkedResidual(n, err, coversStreams(subjectID, fp))
 }
 
-// NewIdempotencySubjectEraser wraps an IdempotencyStore as a SubjectErasable so DataEraser
-// reaches the subject's idempotency records. Records are TTL-bounded and keyed by a command
-// hash, but the optional Response payload can hold PII. A record's AggregateID is the raw
-// aggregate id the command affected, so when the store implements
-// SubjectIdempotencyFootprintPurger, EraseSubject deletes records whose AggregateID is
-// any id in SubjectFootprintIDs (bare subject id + exclusive stream ids; the derived
-// aggregate ids that a raw AggregateID column actually holds only under
-// WithDerivedAggregateIDs, because they are not type-qualified and deleting another
-// aggregate's record would let a replayed command execute twice). Records keyed by a
-// stream shared with other subjects are skipped and reported (SharedStreamsSkipped).
-// Otherwise it falls back to SubjectIdempotencyPurger (bare subject id); otherwise it
-// reports Skipped. It also implements SubjectResidualCounter through
-// SubjectIdempotencyCounter over the same id set. Register with the WithSubjectStore
-// option of NewDataEraser.
+// NewIdempotencySubjectEraser deletes records keyed by exclusive stream IDs
+// or, with WithDerivedAggregateIDs, their globally unique aggregate IDs.
 func NewIdempotencySubjectEraser(store IdempotencyStore) SubjectErasable {
 	return &idempotencySubjectEraser{store: store}
 }
@@ -399,24 +299,20 @@ func (i *idempotencySubjectEraser) withDerivedAggregateIDs() SubjectErasable {
 
 func (i *idempotencySubjectEraser) EraseSubject(ctx context.Context, subjectID string, fp *SubjectFootprint) (SubjectErasureOutcome, error) {
 	var footprint func(context.Context, []string) (int64, error)
-	var legacy func(context.Context, string) (int64, error)
 	if p, ok := i.store.(SubjectIdempotencyFootprintPurger); ok {
 		footprint = p.DeleteIdempotencyByAggregateIDs
 	}
-	if p, ok := i.store.(SubjectIdempotencyPurger); ok {
-		legacy = p.DeleteIdempotencyBySubject
-	}
-	return purgeByFootprint(ctx, i.ErasableName(), subjectID, fp, footprintIDSet(subjectID, fp, i.derived), footprint, legacy)
+	return purgeByFootprint(ctx, i.ErasableName(), fp, footprintIDs(subjectID, fp, i.derived), footprint)
 }
 
-// CountSubjectResidual counts idempotency records whose AggregateID is any footprint
-// id (the same set EraseSubject purged). Implements SubjectResidualCounter.
+// CountSubjectResidual counts records under the same IDs as the purge.
 func (i *idempotencySubjectEraser) CountSubjectResidual(ctx context.Context, subjectID string, fp *SubjectFootprint) (int64, error) {
 	counter, ok := i.store.(SubjectIdempotencyCounter)
 	if !ok {
 		return 0, ErrResidualCountUnsupported
 	}
-	return counter.CountIdempotencyByAggregateIDs(ctx, footprintIDSet(subjectID, fp, i.derived))
+	n, err := counter.CountIdempotencyByAggregateIDs(ctx, footprintIDs(subjectID, fp, i.derived))
+	return checkedResidual(n, err, coversAggregates(subjectID, fp, i.derived))
 }
 
 // NewSnapshotSubjectEraser wraps a SnapshotAdapter as a SubjectErasable that deletes the

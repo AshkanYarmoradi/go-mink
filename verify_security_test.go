@@ -141,6 +141,94 @@ func TestVerify_SoftRevokedKey_IsRecoverableNotErased(t *testing.T) {
 	assert.True(t, notesContain(rep.Notes, "2 event(s) remain recoverable"), "%v", rep.Notes)
 }
 
+func TestDataEraser_ExplicitScopeKeepsOtherResourcesAndIndex(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newSubjectTestStore(t, "k")
+	appendUser(t, ctx, store, "User-u1", "u1")
+	appendUser(t, ctx, store, "Order-o1", "u1")
+	require.NoError(t, store.Append(ctx, "Legacy-x", []interface{}{eraseUserCreated{Email: "x@example.com"}}))
+	idx := NewMemorySubjectIndex()
+	outbox := memory.NewOutboxStore()
+	for _, stream := range []string{"User-u1", "Order-o1", "Legacy-x"} {
+		if stream != "Legacy-x" {
+			require.NoError(t, idx.IndexSubjects(ctx, stream, []string{"u1"}))
+		}
+		require.NoError(t, outbox.Schedule(ctx, []*adapters.OutboxMessage{
+			{AggregateID: stream, EventType: "E", Destination: "webhook:x", Payload: []byte("{}")},
+		}))
+	}
+	var cert ErasureCertificate
+	eraser := NewDataEraser(store, WithSubjectIndexPurge(idx), captureCert(&cert),
+		WithSubjectStore(NewOutboxSubjectEraser(outbox)))
+	res, err := eraser.Erase(ctx, ErasureRequest{SubjectID: "u1", Streams: []string{"User-u1"}})
+	require.NoError(t, err)
+	assert.True(t, cert.Verified)
+	assert.True(t, notesContain(cert.Notes, "explicitly selected scope"))
+	assert.False(t, res.SubjectIndexPurged)
+	got, err := idx.StreamsBySubject(ctx, "u1")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"User-u1", "Order-o1"}, got)
+	assert.Equal(t, 2, outbox.Count())
+
+	res, err = eraser.Erase(ctx, ErasureRequest{SubjectID: "u1", Streams: []string{"Legacy-x"}})
+	require.NoError(t, err)
+	assert.False(t, cert.Verified)
+	assert.False(t, res.SubjectIndexPurged)
+	assert.Equal(t, 2, outbox.Count(), "a legacy key match alone cannot select resources for deletion")
+}
+
+func TestDataEraser_EmptyExplicitSelectorsRetainIndex(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		req     ErasureRequest
+		invalid bool
+	}{
+		{"empty key", ErasureRequest{KeyIDs: []string{""}}, true},
+		{"mixed keys", ErasureRequest{KeyIDs: []string{"k", " "}}, true},
+		{"mixed streams", ErasureRequest{Streams: []string{"User-u1", ""}}, true},
+		{"missing stream", ErasureRequest{Streams: []string{"missing"}}, false},
+		{"unrelated stream", ErasureRequest{Streams: []string{"User-u2"}}, false},
+		{"no matching events", ErasureRequest{Filter: func(StoredEvent) bool { return false }}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, provider := newSubjectTestStore(t, "k")
+			appendUser(t, ctx, store, "User-u1", "u1")
+			appendUser(t, ctx, store, "User-u2", "u2")
+			idx := NewMemorySubjectIndex()
+			require.NoError(t, idx.IndexSubjects(ctx, "User-u1", []string{"u1"}))
+			req := tc.req
+			req.SubjectID = "u1"
+			for _, emit := range []bool{false, true} {
+				var cert ErasureCertificate
+				opts := []DataEraserOption{WithSubjectIndexPurge(idx), WithEraseSubjectResolver(NewSubjectResolver(store))}
+				if emit {
+					opts = append(opts, captureCert(&cert))
+				}
+				res, err := NewDataEraser(store, opts...).Erase(ctx, req)
+				if tc.invalid {
+					require.ErrorIs(t, err, ErrNoErasureSources)
+					assert.Nil(t, res)
+					assert.Empty(t, cert.SubjectID)
+				} else {
+					require.NoError(t, err)
+					assert.False(t, res.SubjectIndexPurged)
+					if emit {
+						assert.False(t, cert.Verified)
+						assert.True(t, notesContain(cert.Notes, "no events attributed"))
+					}
+				}
+				got, err := idx.StreamsBySubject(ctx, "u1")
+				require.NoError(t, err)
+				assert.Equal(t, []string{"User-u1"}, got)
+				revoked, err := provider.IsRevoked("k")
+				require.NoError(t, err)
+				assert.False(t, revoked)
+			}
+		})
+	}
+}
+
 func TestVerify_SiblingStoreResidualsBlockVerification(t *testing.T) {
 	ctx := context.Background()
 	store, _ := newSubjectTestStore(t, "k")
@@ -213,7 +301,7 @@ func TestVerify_UncountableStoresAreReportedUnchecked(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"outbox", "custom"}, cert.StoresUnchecked, "the certificate names what it does NOT attest")
 	assert.Empty(t, cert.StoresVerified)
-	assert.True(t, cert.Verified, "unchecked stores are disclosed, not silently failed")
+	assert.False(t, cert.Verified, "unchecked stores prevent a full attestation")
 }
 
 func TestVerify_ResidualCountFailureIsAnError(t *testing.T) {

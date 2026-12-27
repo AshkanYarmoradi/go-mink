@@ -4,11 +4,9 @@
 //
 // # Key identifiers
 //
-// The keyID passed to every method is forwarded to AWS as the KeyId parameter and
-// stamped into event metadata ($encryption_key_id) by the event store. Stamp key
-// ARNs (or bare key ids), not aliases: an alias ("alias/...") is a mutable pointer
-// that can be re-targeted after the event was written, so a later revocation or
-// revocation probe would act on whatever key the alias happens to point at today.
+// GenerateDataKey returns the key identity supplied by KMS for persistence
+// in event metadata. Use key ARNs or bare key IDs for administrative calls.
+// Guarded revocation rejects legacy aliases because they can be retargeted.
 // The revocation methods defensively resolve whatever id they are given through
 // DescribeKey and operate on the canonical KeyMetadata.KeyId (ScheduleKeyDeletion
 // and CancelKeyDeletion reject aliases outright), but the ARN recorded at write
@@ -124,6 +122,7 @@ type KMSDeletionCanceller interface {
 // implements KMSRevocationClient (and KMSDeletionCanceller for UnrevokeKey).
 var (
 	_ encryption.Provider             = (*Provider)(nil)
+	_ encryption.KeyIdentityResolver  = (*Provider)(nil)
 	_ encryption.Revocable            = (*Provider)(nil)
 	_ encryption.StatefulRevocable    = (*Provider)(nil)
 	_ encryption.RecoverableRevocable = (*Provider)(nil)
@@ -258,6 +257,15 @@ func (p *Provider) GenerateDataKey(ctx context.Context, keyID string) (*encrypti
 		return nil, encryption.NewEncryptionError(keyID, "", fmt.Errorf("KMS generate data key: %w", err))
 	}
 
+	// Persist the identity KMS actually used, even when the caller supplied
+	// an alias that could later be retargeted.
+	if output.KeyId != nil && *output.KeyId != "" {
+		keyID = *output.KeyId
+	}
+	if keyID == "" || isAliasID(keyID) {
+		encryption.ClearBytes(output.Plaintext)
+		return nil, encryption.NewEncryptionError(keyID, "", errors.New("KMS did not return an immutable key identity"))
+	}
 	return &encryption.DataKey{
 		Plaintext:  output.Plaintext,
 		Ciphertext: output.CiphertextBlob,
@@ -416,6 +424,29 @@ func (p *Provider) RevocationState(keyID string) (encryption.RevocationState, er
 		return encryption.NotRevoked, err
 	}
 	return info.state, nil
+}
+
+// ResolveKeyIdentity resolves immutable KMS references to their key ID.
+// A historical alias may have moved since encryption. Its current target
+// cannot establish which key protected the original event.
+func (p *Provider) ResolveKeyIdentity(ctx context.Context, keyID string) (string, error) {
+	if keyID == "" || isAliasID(keyID) {
+		return "", fmt.Errorf("mink/kms: guarded revocation requires a key ID or key ARN")
+	}
+	rc, err := p.revocationClient()
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := p.boundedContext(ctx)
+	defer cancel()
+	out, err := rc.DescribeKey(ctx, &kms.DescribeKeyInput{KeyId: &keyID})
+	if err != nil {
+		return "", fmt.Errorf("mink/kms: resolve key identity: %w", err)
+	}
+	if out == nil || out.KeyMetadata == nil || out.KeyMetadata.KeyId == nil || *out.KeyMetadata.KeyId == "" || isAliasID(*out.KeyMetadata.KeyId) {
+		return "", errors.New("mink/kms: missing immutable key identity")
+	}
+	return *out.KeyMetadata.KeyId, nil
 }
 
 // scheduleDeletion is the shared body of RevokeKey and SoftRevokeKey.

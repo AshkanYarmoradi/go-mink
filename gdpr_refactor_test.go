@@ -366,7 +366,9 @@ func TestCertificateDraft_GateVacuous(t *testing.T) {
 		{name: "nothing checked but keys revoked", result: ErasureResult{KeysRevoked: []string{"k"}}, wantNotes: []string{vacuousNote}},
 		{name: "nothing checked but keys failed", result: ErasureResult{KeysFailed: []string{"k"}}, wantNotes: []string{vacuousNote}},
 		{name: "nothing checked but streams targeted", result: ErasureResult{Streams: []string{"s"}}, wantNotes: []string{vacuousNote}},
-		{name: "nothing checked, nothing attempted: honest empty footprint", wantVerified: true, wantNotes: []string{"nothing to erase: the subject has no resolved streams or keys"}},
+		{name: "explicit selector with no matches", wantNotes: []string{vacuousNote}},
+		{name: "incomplete lookup", result: ErasureResult{resolvedFootprint: true, Partial: true}, wantNotes: []string{vacuousNote}},
+		{name: "honest empty footprint", result: ErasureResult{resolvedFootprint: true}, wantVerified: true, wantNotes: []string{"nothing to erase: the subject has no resolved streams or keys"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -491,11 +493,13 @@ func TestTallyOutOfScopeKeys_CountsUncoveredCandidateEvents(t *testing.T) {
 	}
 
 	outOfScope := map[string]int{}
-	tallyOutOfScopeKeys(batch, candidates, policies, now, outOfScope)
+	g, err := newKeyGuard(context.Background(), nil, candidates)
+	require.NoError(t, err)
+	require.NoError(t, tallyOutOfScopeKeys(context.Background(), batch, g, policies, now, outOfScope))
 	assert.Equal(t, map[string]int{"k1": 2}, outOfScope)
 
 	// Accumulates across batches rather than resetting.
-	tallyOutOfScopeKeys(batch[1:2], candidates, policies, now, outOfScope)
+	require.NoError(t, tallyOutOfScopeKeys(context.Background(), batch[1:2], g, policies, now, outOfScope))
 	assert.Equal(t, map[string]int{"k1": 3}, outOfScope)
 }
 
