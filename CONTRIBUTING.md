@@ -235,37 +235,9 @@ mutations. Include the server version, topology, isolation settings,
 unsupported capabilities and all skipped checks with real-engine results.
 
 ```bash
-go test -count=1 -race -v -run '^TestEventStoreContract
-
-## Good First Contributions
-
-Looking for a place to start? Any of these are genuinely useful:
-
-- 📝 Improve a documentation page or an example README.
-- 🧪 Add a test that covers an edge case.
-- 📊 Add a benchmark using the shared helpers in `adapters/common.go`.
-- 🔌 Implement an `EventStoreAdapter` for another database.
-- 🐛 Pick up a [good first issue](https://github.com/AshkanYarmoradi/go-mink/labels/good%20first%20issue).
-
-Not sure where your idea fits? Open a [Discussion](https://github.com/AshkanYarmoradi/go-mink/discussions) — we're happy to help you get started.
-
-Thank you for contributing! 🦫 ./adapters/memory
+go test -count=1 -race -v -run '^TestEventStoreContract$' ./adapters/memory
 # Set TEST_DATABASE_URL to a disposable database first.
-go test -count=1 -race -v -run '^TestEventStoreContract
-
-## Good First Contributions
-
-Looking for a place to start? Any of these are genuinely useful:
-
-- 📝 Improve a documentation page or an example README.
-- 🧪 Add a test that covers an edge case.
-- 📊 Add a benchmark using the shared helpers in `adapters/common.go`.
-- 🔌 Implement an `EventStoreAdapter` for another database.
-- 🐛 Pick up a [good first issue](https://github.com/AshkanYarmoradi/go-mink/labels/good%20first%20issue).
-
-Not sure where your idea fits? Open a [Discussion](https://github.com/AshkanYarmoradi/go-mink/discussions) — we're happy to help you get started.
-
-Thank you for contributing! 🦫 ./adapters/postgres
+go test -count=1 -race -v -run '^TestEventStoreContract$' ./adapters/postgres
 ```
 
 Update the capability matrix and affected examples when changing observable

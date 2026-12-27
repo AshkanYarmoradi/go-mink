@@ -93,10 +93,10 @@ for application-level version transformation and deserialization.
 
 Pass `WithCheckpointStore` to persist progress by projection name. The
 checkpoint is the last scanned global position, including events excluded
-by the projection filter. A failed checkpoint write is logged and the
-in-memory position still advances. Restart can therefore replay previously
-applied work. A checkpoint alone provides no distributed ownership of
-a projection.
+by the projection filter. If a checkpoint write fails, the worker keeps its
+previous position and retries the pending write before processing more events.
+A restart before the write succeeds can replay work. Make handlers idempotent
+and coordinate ownership separately when running multiple workers.
 
 ### Rebuild Support
 
