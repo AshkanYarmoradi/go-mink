@@ -240,3 +240,47 @@ func TestE2E_ProjectionPipeline_PoisonEvent(t *testing.T) {
 	defer pmu.Unlock()
 	assert.Contains(t, poisoned, "poison", "the poison event was delivered to OnPoisonEvent")
 }
+
+func TestE2E_RebuildBlockedFeed(t *testing.T) {
+	p := newE2EPG(t, e2eOrderPlaced{})
+	appendOrder := func(id string) {
+		require.NoError(t, p.Store.Append(p.Ctx, "order-"+id, []interface{}{e2eOrderPlaced{OrderID: id, Amount: 1}}))
+	}
+	appendOrder("first")
+	// Leave a permanent sequence gap. An unrelated older transaction then
+	// prevents a reader on another connection from immediately proving it safe.
+	var gap int64
+	require.NoError(t, p.DB.QueryRowContext(p.Ctx,
+		"SELECT nextval(pg_get_serial_sequence($1, 'global_position'))", p.table("events")).Scan(&gap))
+	require.Equal(t, int64(2), gap)
+	appendOrder("last")
+	pin, err := p.DB.BeginTx(p.Ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = pin.Rollback() }()
+	_, err = pin.ExecContext(p.Ctx, "SELECT pg_current_xact_id()")
+	require.NoError(t, err)
+
+	r := mink.NewProjectionRebuilder(p.Store, p.Adapter)
+	view := newE2EAsyncProjection("blocked", nil)
+	require.ErrorIs(t, r.RebuildAsync(p.Ctx, view), mink.ErrIncompleteRebuild)
+	require.Equal(t, []string{"first"}, view.appliedIDs())
+	pos, err := p.Adapter.GetCheckpoint(p.Ctx, view.Name())
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), pos)
+
+	require.NoError(t, pin.Rollback())
+	// Resume the existing partial view after the barrier clears.
+	opts := mink.RebuildOptions{FromPosition: pos}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.NoError(c, r.RebuildAsync(p.Ctx, view, opts))
+	}, 5*time.Second, 25*time.Millisecond)
+	require.Equal(t, []string{"first", "last"}, view.appliedIDs())
+	pos, err = p.Adapter.GetCheckpoint(p.Ctx, view.Name())
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), pos)
+
+	// A requested cutoff in a settled gap excludes the next visible event.
+	partial := newE2EAsyncProjection("limited", nil)
+	require.NoError(t, r.RebuildAsync(p.Ctx, partial, mink.RebuildOptions{ToPosition: 2}))
+	require.Equal(t, []string{"first"}, partial.appliedIDs())
+}

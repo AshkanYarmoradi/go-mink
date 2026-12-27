@@ -766,3 +766,60 @@ func TestParallelRebuilder_RebuildAll_WithError(t *testing.T) {
 	err := pr.RebuildAll(ctx, []AsyncProjection{proj1, proj2})
 	assert.Error(t, err)
 }
+
+func TestRebuildRefusesIncompleteFeed(t *testing.T) {
+	ctx := t.Context()
+	store := New(withheldFeed{memory.NewAdapter()})
+	store.RegisterEvents(&OrderCreatedEvent{})
+	require.NoError(t, store.Append(ctx, "order", []interface{}{&OrderCreatedEvent{OrderID: "one"}}))
+	rebuilder := NewProjectionRebuilder(store, nil)
+	projection := newTestInlineProjection("blocked")
+	var completed bool
+	options := DefaultRebuildOptions()
+	options.ProgressCallback = func(progress RebuildProgress) { completed = progress.Completed }
+	require.ErrorIs(t, rebuilder.RebuildInline(ctx, projection, options), ErrIncompleteRebuild)
+	require.False(t, completed)
+	require.Empty(t, projection.Events())
+}
+
+type rebuildHeadError struct{ *memory.MemoryAdapter }
+
+func (rebuildHeadError) GetLastPosition(context.Context) (uint64, error) {
+	return 0, assert.AnError
+}
+
+type rebuildClearHook struct {
+	*testInlineProjection
+	clear func(context.Context) error
+}
+
+func (p rebuildClearHook) Clear(ctx context.Context) error { return p.clear(ctx) }
+
+func TestRebuildCapturesHeadBeforeReset(t *testing.T) {
+	ctx := t.Context()
+	checkpoints := newTestCheckpointStore()
+	view := newTestInlineProjection("head")
+	require.NoError(t, checkpoints.SetCheckpoint(ctx, view.Name(), 42))
+	failing := NewProjectionRebuilder(New(rebuildHeadError{memory.NewAdapter()}), checkpoints)
+	err := failing.RebuildInline(ctx, rebuildClearHook{view, func(context.Context) error {
+		t.Fatal("cleared the view without knowing the replay target")
+		return nil
+	}})
+	require.ErrorIs(t, err, assert.AnError)
+	pos, err := checkpoints.GetCheckpoint(ctx, view.Name())
+	require.NoError(t, err)
+	require.Equal(t, uint64(42), pos)
+
+	store := New(memory.NewAdapter())
+	store.RegisterEvents(&OrderCreatedEvent{})
+	appendOne := func(ctx context.Context) error {
+		return store.Append(ctx, "order", []interface{}{&OrderCreatedEvent{OrderID: "one"}})
+	}
+	require.NoError(t, appendOne(ctx))
+	rebuilder := NewProjectionRebuilder(store, checkpoints)
+	require.NoError(t, rebuilder.RebuildInline(ctx, rebuildClearHook{view, appendOne}))
+	require.Len(t, view.Events(), 1)
+	pos, err = checkpoints.GetCheckpoint(ctx, view.Name())
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), pos)
+}

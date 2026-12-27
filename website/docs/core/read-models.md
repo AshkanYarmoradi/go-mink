@@ -959,9 +959,16 @@ return sub.Err()
 ## Projection Rebuilding
 
 Use the standalone rebuilder while other writers to the view are stopped.
-Its feed starts strictly after `FromPosition` and includes `ToPosition`
-when set. Gaps in global positions can make the estimated total larger
-than the event count. Set the batch size on the rebuilder.
+Before resetting progress or clearing the view, the rebuilder captures the
+committed head. It processes events strictly after `FromPosition` through that
+head, capped by `ToPosition` when set. Later appends belong to catch-up.
+Gaps can make the estimated total larger than the event count.
+
+A feed can temporarily withhold events while a transaction is open. An empty
+page before the target returns `mink.ErrIncompleteRebuild`. The view may be
+partial. Keep consumers paused, allow the gap to settle and rebuild again.
+Resume from a saved position only when the view matches the checkpoint and
+both reset options are disabled. Set the batch size on the rebuilder.
 
 ```go
 rebuilder := mink.NewProjectionRebuilder(store, checkpointStore,
