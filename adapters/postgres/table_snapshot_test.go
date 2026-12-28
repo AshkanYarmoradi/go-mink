@@ -42,8 +42,13 @@ func TestSetLocalTimeouts(t *testing.T) {
 	for _, commit := range []bool{false, true} {
 		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		require.NoError(t, err)
-		require.NoError(t, SetLocalTimeouts(ctx, tx, LocalTimeouts{Lock: time.Second, Statement: 2 * time.Second}))
+		require.NoError(t, SetLocalTimeouts(ctx, tx, LocalTimeouts{Lock: math.MaxInt32 * time.Millisecond}))
+		require.NoError(t, SetLocalTimeouts(ctx, tx, LocalTimeouts{}))
 		var lock, stmt string
+		require.NoError(t, tx.QueryRowContext(ctx, settings).Scan(&lock, &stmt))
+		require.Equal(t, "2147483647ms", lock)
+		require.Equal(t, origStmt, stmt)
+		require.NoError(t, SetLocalTimeouts(ctx, tx, LocalTimeouts{Lock: time.Second, Statement: 2 * time.Second}))
 		require.NoError(t, tx.QueryRowContext(ctx, settings).Scan(&lock, &stmt))
 		require.Equal(t, "1s", lock)
 		require.Equal(t, "2s", stmt)
@@ -75,7 +80,9 @@ func TestCreateTableSnapshot(t *testing.T) {
 	_, err := db.ExecContext(ctx, "CREATE SCHEMA "+src)
 	require.NoError(t, err)
 	defer func() {
-		_, err := db.ExecContext(ctx, "DROP SCHEMA "+src+" CASCADE")
+		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, err := db.ExecContext(cleanup, "DROP SCHEMA "+src+" CASCADE")
 		require.NoError(t, err)
 	}()
 	_, err = db.ExecContext(ctx, "CREATE TABLE "+src+".orders (id integer); CREATE TABLE "+src+".items (price numeric(8,2))")
@@ -116,4 +123,57 @@ func TestCreateTableSnapshot(t *testing.T) {
 	var absent bool
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT to_regnamespace($1) IS NULL", dest).Scan(&absent))
 	require.True(t, absent)
+}
+
+func TestCreateTableSnapshotLocksAllSourcesBeforeFirstRead(t *testing.T) {
+	db := getTestDBWithCleanup(t)
+	db.SetMaxOpenConns(2)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	plan := TableSnapshot{
+		SourceSchema: createReadModelTestSchema(t, db), DestinationSchema: "copy_" + uuid.NewString(),
+		ManifestTable: "manifest", TimestampColumn: "captured_at",
+		Tables: []SnapshotTable{{Name: "first", CountColumn: "n1"}, {Name: "second", CountColumn: "n2"}},
+	}
+	src, dest := quoteIdentifier(plan.SourceSchema), quoteIdentifier(plan.DestinationSchema)
+	_, err := db.ExecContext(ctx, "CREATE TABLE "+src+".first (v int); CREATE TABLE "+src+".second (v int); "+
+		"INSERT INTO "+src+".first VALUES (1); INSERT INTO "+src+".second VALUES (1)")
+	require.NoError(t, err)
+	reader, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer func() { _ = reader.Close() }()
+	// Identify the connection before BEGIN. A SELECT inside the reader's
+	// transaction would itself freeze the snapshot.
+	var readerPID int
+	require.NoError(t, reader.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&readerPID))
+	writer := readTestTx(t, ctx, db)
+	_, err = writer.ExecContext(ctx, "UPDATE "+src+".first SET v=2; TRUNCATE "+src+".second; INSERT INTO "+src+".second VALUES (2)")
+	require.NoError(t, err)
+
+	opts := &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
+	timed, err := reader.BeginTx(ctx, opts)
+	require.NoError(t, err)
+	defer func() { _ = timed.Rollback() }()
+	require.NoError(t, SetLocalTimeouts(ctx, timed, LocalTimeouts{Lock: 100 * time.Millisecond}))
+	require.Equal(t, "55P03", sqlState(CreateTableSnapshot(ctx, timed, plan)))
+	require.NoError(t, timed.Rollback())
+
+	tx, err := reader.BeginTx(ctx, opts)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	require.NoError(t, SetLocalTimeouts(ctx, tx, LocalTimeouts{Lock: 10 * time.Second, Statement: 15 * time.Second}))
+	done := make(chan error, 1)
+	go func() { done <- CreateTableSnapshot(ctx, tx, plan) }()
+	awaitBlockedReader(t, ctx, writer, readerPID)
+	require.NoError(t, writer.Commit())
+	require.NoError(t, <-done)
+
+	// Starting the snapshot before locking the second table would yield the
+	// old first row and an empty second table after the TRUNCATE commits.
+	var first, second int
+	err = tx.QueryRowContext(ctx, "SELECT a.v, b.v FROM "+dest+".first a CROSS JOIN "+dest+".second b").Scan(&first, &second)
+	require.NoError(t, err)
+	require.Equal(t, 2, first)
+	require.Equal(t, 2, second)
+	require.NoError(t, tx.Rollback())
 }

@@ -472,7 +472,12 @@ still prevent the drop. `IfExists` suppresses only a missing database.
 
 These PostgreSQL-only Go operations run on a caller-owned transaction.
 Select repeatable read or serializable isolation so every source table uses
-the same snapshot. Use a new destination schema for each copy.
+the same snapshot. Start a fresh transaction and call `CreateTableSnapshot`
+before any query that establishes a snapshot. Setting local timeouts first
+is safe. The copy acquires an `ACCESS SHARE` lock on every source before
+taking the snapshot, so concurrent truncation or a table rewrite must wait
+or finish first. Locks last until the transaction ends. Use a new
+destination schema for each copy.
 
 ```go
 func copyTables(ctx context.Context, db *sql.DB, destination string) error {

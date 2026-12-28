@@ -126,10 +126,11 @@ func verifySchemaArchive(t *testing.T, ctx context.Context, maintenance, db *sql
 	_, err := db.ExecContext(ctx, "CREATE ROLE "+owner)
 	require.NoError(t, err)
 	defer func() {
-		_, err := db.ExecContext(ctx, "DROP TABLE IF EXISTS public.mink_dump_probe")
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "DROP ROLE "+owner)
-		require.NoError(t, err)
+		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, tableErr := db.ExecContext(cleanup, "DROP TABLE IF EXISTS public.mink_dump_probe")
+		_, roleErr := db.ExecContext(cleanup, "DROP ROLE "+owner)
+		require.NoError(t, errors.Join(tableErr, roleErr))
 	}()
 	// A maintenance session without ownership must fail before terminating
 	// active connections. Restrict SET ROLE to its own single-connection pool.
@@ -151,7 +152,9 @@ func verifySchemaArchive(t *testing.T, ctx context.Context, maintenance, db *sql
 		PUBLICATION mink_publication WITH (connect=false, slot_name=NONE)`)
 	require.NoError(t, err)
 	defer func() {
-		_, err := db.ExecContext(ctx, "DROP SUBSCRIPTION mink_subscription")
+		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, err := db.ExecContext(cleanup, "DROP SUBSCRIPTION mink_subscription")
 		require.NoError(t, err)
 	}()
 
@@ -170,7 +173,11 @@ func verifySchemaArchive(t *testing.T, ctx context.Context, maintenance, db *sql
 
 	name := "mink_restore_" + uuid.NewString()
 	require.NoError(t, CreateDatabase(ctx, maintenance, name))
-	defer func() { require.NoError(t, DropDatabase(ctx, maintenance, name, DropDatabaseOptions{Force: true})) }()
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		require.NoError(t, DropDatabase(cleanup, maintenance, name, DropDatabaseOptions{Force: true}))
+	}()
 	target.Path, target.RawPath = "/"+name, ""
 	env, cleanup, err := toolEnvironment(target.String())
 	require.NoError(t, err)

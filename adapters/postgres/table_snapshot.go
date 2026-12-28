@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+	"strings"
 
 	mink "go-mink.dev"
 )
@@ -28,9 +30,13 @@ type TableSnapshot struct {
 
 // CreateTableSnapshot copies the rows and column types visible to tx and
 // records the transaction timestamp and counts of the copies. It requires a
-// caller-owned repeatable read or serializable transaction. The caller must
-// roll back on error. Existing schemas are never reused. CREATE TABLE AS
-// does not copy indexes, defaults, constraints, or grants.
+// caller-owned repeatable read or serializable transaction. Call it before
+// any statement that establishes a snapshot, including SELECT. SetLocalTimeouts
+// may run first. PostgreSQL cannot make an earlier snapshot safe against a
+// concurrent TRUNCATE. All source tables are locked in ACCESS SHARE mode until
+// the caller ends tx. Ordinary writes can continue. Roll back on error.
+// Existing schemas are never reused. CREATE TABLE AS does not copy indexes,
+// defaults, constraints, or grants.
 func CreateTableSnapshot(ctx context.Context, tx *sql.Tx, plan TableSnapshot) error {
 	if err := plan.validate(); err != nil {
 		return err
@@ -41,6 +47,16 @@ func CreateTableSnapshot(ctx context.Context, tx *sql.Tx, plan TableSnapshot) er
 	}
 	if isolation != "repeatable read" && isolation != "serializable" {
 		return fmt.Errorf("%w: snapshot requires repeatable read or serializable isolation", mink.ErrInvalidQuery)
+	}
+	// SHOW and LOCK leave the transaction snapshot unset. Acquire the locks
+	// in a consistent order before CREATE SCHEMA can establish a snapshot.
+	sources := make([]string, len(plan.Tables))
+	for i, table := range plan.Tables {
+		sources[i] = quoteQualifiedTable(plan.SourceSchema, table.Name)
+	}
+	slices.Sort(sources)
+	if _, err := tx.ExecContext(ctx, "LOCK TABLE "+strings.Join(sources, ", ")+" IN ACCESS SHARE MODE"); err != nil {
+		return fmt.Errorf("lock snapshot sources: %w", err)
 	}
 	dest := plan.DestinationSchema
 	create := Privileged("admin.snapshot-schema", Command, InTx, "CREATE SCHEMA {{}}", Ident(dest))
