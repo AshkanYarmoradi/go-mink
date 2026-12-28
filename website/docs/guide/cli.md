@@ -696,6 +696,10 @@ Manage event projections.
 
 #### List Projections
 
+Listing is read-only. For older PostgreSQL stores, complete the
+[checkpoint upgrade](../core/event-store.md#upgrading-projection-checkpoints)
+before inspecting projections.
+
 ```bash
 $ mink projection list
 
@@ -975,6 +979,11 @@ tables. Check the target schema and table names before applying it. Event-store 
 `snapshots` even if the CLI has custom output names.
 
 #### Generate Schema
+
+PostgreSQL output includes the same [checkpoint upgrade](../core/event-store.md#upgrading-projection-checkpoints)
+as store initialization. Apply the script with the migration role and keep
+the `DO` block intact. Generation writes SQL only. Table existence checks
+in `mink schema validate` cannot confirm the pause column is ready.
 
 ```bash
 # Output to file

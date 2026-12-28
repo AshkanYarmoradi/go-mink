@@ -180,7 +180,10 @@ Register handlers before starting the engine. The example uses a memory
 checkpoint store for one process. A production worker needs a durable
 store across restarts. For async polling alone, `mink.WithCheckpointAdapter`
 accepts the two-method `adapters.CheckpointAdapter`. Use a full
-`mink.CheckpointStore` for rebuilds.
+`mink.CheckpointStore` for rebuilds. When PostgreSQL stores the checkpoints,
+complete the [checkpoint upgrade](event-store.md#upgrading-projection-checkpoints)
+before starting workers. A failed pause read stops the poll before any events
+are fetched.
 
 ```go
 checkpointStore := memory.NewCheckpointStore()
