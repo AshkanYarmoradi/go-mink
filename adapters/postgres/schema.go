@@ -2,13 +2,16 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/lib/pq"
 	"go-mink.dev/adapters"
 )
 
-// Migrate runs database migrations.
+// Migrate initializes the core schema and upgrades legacy projection checkpoints.
+// It returns an error if the pause column is incompatible.
 //
 // It creates the core event-store objects only: the schema plus the streams,
 // events, snapshots, and checkpoints tables. It deliberately does NOT create
@@ -27,7 +30,55 @@ func (a *PostgresAdapter) Migrate(ctx context.Context) error {
 		}
 	}
 
+	if _, err := a.db.ExecContext(ctx, checkpointStatusUpgrade(a.schema)); err != nil {
+		// A canceled query can surface as a driver error instead of ctx.Err().
+		if cause := ctx.Err(); cause != nil && !errors.Is(err, cause) {
+			err = errors.Join(err, cause)
+		}
+		return fmt.Errorf("mink/postgres: upgrade %s.status: %w", quoteQualifiedTable(a.schema, "checkpoints"), err)
+	}
 	return nil
+}
+
+// checkpointStatusUpgrade is a single, self-contained statement for startup
+// and generated scripts. Even ADD COLUMN IF NOT EXISTS requests an exclusive
+// table lock, so inspect the catalog first. A concurrent starter may add the
+// column while we wait for the lock. Check the winning definition either way.
+func checkpointStatusUpgrade(schema string) string {
+	table := quoteQualifiedTable(schema, "checkpoints")
+	name := pq.QuoteLiteral(table)
+	body := `
+DECLARE
+	target CONSTANT pg_catalog.regclass := ` + name + `::pg_catalog.regclass;
+BEGIN
+	IF NOT EXISTS (
+		SELECT FROM pg_catalog.pg_attribute
+		WHERE attrelid = target AND attname = 'status' AND NOT attisdropped
+	) THEN
+		ALTER TABLE ` + table + ` ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'active';
+	END IF;
+
+	-- Check the catalog expression without executing a user-supplied default.
+	-- A bounded varchar stores its width plus a four-byte header in atttypmod.
+	IF NOT EXISTS (
+		SELECT FROM pg_catalog.pg_attribute a
+		JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+		WHERE a.attrelid = target AND a.attname = 'status' AND NOT a.attisdropped
+		  AND NOT a.attnotnull AND a.attgenerated = ''
+		  AND (a.atttypid = 'pg_catalog.text'::pg_catalog.regtype OR
+		       (a.atttypid = 'pg_catalog.varchar'::pg_catalog.regtype AND
+		        (a.atttypmod = -1 OR a.atttypmod >= 50 + 4)))
+		  AND pg_catalog.pg_get_expr(d.adbin, d.adrelid) IN (
+		      '''active''::character varying', '''active''::text',
+		      '''active''::' || pg_catalog.format_type(a.atttypid, a.atttypmod))
+	) THEN
+		RAISE EXCEPTION 'incompatible %.status: expected nullable VARCHAR(50) with default ''active''', ` + name + `
+			USING ERRCODE = '42804';
+	END IF;
+END;`
+	// Quote both the regclass literal and the entire body. A quoted schema
+	// name can itself contain apostrophes, backslashes or dollar delimiters.
+	return "DO " + pq.QuoteLiteral(body)
 }
 
 func eventStoreSchemaStatements(schemaName, tableName, snapshotTableName string) []string {
@@ -314,6 +365,7 @@ func GenerateSchema(projectName, schemaName, tableName, snapshotTableName, outbo
 	)
 
 	appendSQLStatements(&b, eventStoreSchemaStatements(schemaName, tableName, snapshotTableName))
+	appendSQLStatements(&b, []string{checkpointStatusUpgrade(schemaName)})
 	appendSQLStatements(&b, outboxSchemaStatements(schemaName, outboxTableName))
 	appendSQLStatements(&b, migrationSchemaStatements(schemaName))
 	appendSQLStatements(&b, idempotencySchemaStatements(schemaName, "mink_idempotency"))

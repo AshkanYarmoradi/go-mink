@@ -187,8 +187,77 @@ share `eventStoreSchemaStatements` in `adapters/postgres/schema.go`.
 
 Initialize optional outbox, saga, idempotency, audit and standalone subject
 index stores separately. Use [schema inspection](../guide/schema-inspection.md)
-to check deployed objects. Creating missing tables does not reconcile existing
-columns with current definitions.
+to check deployed objects. Core initialization upgrades the checkpoint pause
+column. Review other schema differences separately.
+
+### Upgrading projection checkpoints
+
+Older PostgreSQL stores have a `checkpoints` table with only
+`projection_name` (primary key), `position` (`BIGINT`) and `updated_at`.
+Creating tables with `IF NOT EXISTS` alone leaves that table unchanged.
+Workers check for a stored pause before they fetch events, so the first poll
+can fail even when the event store accepts writes.
+
+1. Confirm the database, schema (including the case of `postgres.WithSchema`)
+   and recovery point. Record saved positions, intentional pauses and stream
+   head. Set a startup deadline and, if needed, a bounded `lock_timeout` on
+   the migration connection.
+2. Run `store.Initialize(ctx)` and check the returned error **before** starting
+   workers. It calls the PostgreSQL adapter's `Initialize` and `Migrate`.
+   All three paths check the configured table. Alternatively, apply the
+   generated schema as described below.
+3. After successful initialization, check pause state and observe each active
+   projection advance from its saved position to the captured head. Confirm
+   continued progress on new events. Leave intentional pauses in place.
+   Never set checkpoints to the head or force a rebuild for this upgrade.
+
+For a missing column the adapter adds nullable
+`status VARCHAR(50) DEFAULT 'active'`. Old rows and new rows that omit
+`status` read as active. Positions, timestamps, indexes and other columns
+stay intact. Advancing a checkpoint preserves its pause. Only `paused`
+blocks a worker. A missing row permits polling. Inspection displays a stored
+SQL `NULL` as active and leaves it unchanged.
+
+On a current table the adapter checks PostgreSQL's catalogs and skips the
+`ALTER TABLE` entirely. The one-time addition needs an `ACCESS EXCLUSIVE`
+lock, which can wait behind readers. Schedule it when transactions are short
+and commit promptly. Concurrent starters recheck the resulting definition.
+The adapter accepts nullable `text` or `varchar` (unbounded or at least 50
+characters) with a recognized constant `'active'` default. It leaves compatible
+definitions intact and rejects unexpected ones without evaluating custom defaults.
+
+#### Permissions and generated SQL
+
+Initialization runs DDL even on restarts. Allow database `CREATE` for
+`CREATE SCHEMA IF NOT EXISTS`, schema `USAGE` and `CREATE`, and owner
+rights on existing streams and events tables for index creation. The
+checkpoint check uses catalog access and `USAGE` on PL/pgSQL. Adding the
+column requires ownership of the checkpoint table or equivalent privileges.
+The check alone adds no checkpoint ownership requirement.
+
+For restricted workers, run initialization with a migration identity first,
+or generate SQL with `postgres.GenerateSchema`, the adapter's `GenerateSchema`
+or [`mink schema generate --output schema.sql`](../guide/cli.md#generate-schema).
+Use the same schema and table names. The full script also creates optional
+objects and writes comments, so allow ownership rights for those operations.
+Run it with a tool that preserves the entire `DO` block and stops on errors.
+Commit before starting workers. A data-only role can use the prepared schema
+with the necessary table and sequence grants. Keep the DDL step out of that
+role's startup path.
+
+#### If startup fails
+
+Stop startup and inspect the wrapped error for the qualified
+`checkpoints.status` operation. Check SQLSTATE `42501` for privileges,
+`55P03` for lock contention or `42804` for an incompatible definition.
+For cancellation or a deadline, check the context error. Inspect any
+conflicting definition and plan a data-preserving correction with the owner.
+Resolve the cause and retry initialization. Earlier core statements may
+already have committed. Keep the column and saved state on rollback.
+
+Projection reads never repair the schema. If a pause read or listing reports
+`42703` for `status`, verify the target schema and complete the upgrade
+before resuming workers.
 
 ## Serialization
 

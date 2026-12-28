@@ -15,13 +15,7 @@ import (
 	"go-mink.dev/adapters/postgres"
 )
 
-// newPGCLIStore provisions an isolated PostgreSQL schema for a CLI integration test: it
-// creates and initializes a postgres adapter, registers cleanup that closes it and drops
-// the schema, and writes a mink.yaml in a chdir'd temp dir pointing the CLI at that
-// schema. It returns a store for seeding events plus the context to seed with. It
-// self-skips under -short or without TEST_DATABASE_URL, so callers need no skip
-// boilerplate of their own. Shared by every `mink` PostgreSQL CLI test.
-func newPGCLIStore(t *testing.T, prefix string) (*mink.EventStore, context.Context) {
+func pgCLITestURL(t *testing.T) string {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping PostgreSQL CLI test in short mode")
@@ -30,6 +24,15 @@ func newPGCLIStore(t *testing.T, prefix string) (*mink.EventStore, context.Conte
 	if url == "" {
 		t.Skip("TEST_DATABASE_URL not set; skipping PostgreSQL CLI test")
 	}
+	return url
+}
+
+// newPGCLIStore initializes an isolated schema and writes a mink.yaml in a
+// temporary working directory. Upgrade tests use pgCLITestURL directly so
+// they can create their fixture before initialization.
+func newPGCLIStore(t *testing.T, prefix string) (*mink.EventStore, context.Context) {
+	t.Helper()
+	url := pgCLITestURL(t)
 	ctx := context.Background()
 	schema := fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
 
