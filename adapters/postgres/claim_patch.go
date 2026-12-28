@@ -137,11 +137,7 @@ func (r *PostgresRepository[T]) queuePatch(fields mink.LeaseFields, changes []mi
 		}
 		patch = append(patch, mink.Set(fields.Token, nil), mink.Set(fields.Until, nil))
 	}
-	for i, a := range changes {
-		if _, ok := a.Value.(clockValue); ok {
-			patch[i].Value = time.Time{}
-		}
-	}
+	maskClocks(patch)
 	set, err := mink.PrepareAssignments[T](keys[0], patch)
 	if err != nil {
 		return queuePatch{}, err
@@ -150,34 +146,57 @@ func (r *PostgresRepository[T]) queuePatch(fields mink.LeaseFields, changes []mi
 	if err := r.validateComputed(set); err != nil {
 		return queuePatch{}, err
 	}
-	for i, a := range changes {
-		if clock, ok := a.Value.(clockValue); ok {
-			set[i].Value = clock
-		}
-	}
+	restoreClocks(set, changes)
 	return queuePatch{keys: keys, lease: fields, changes: set}, nil
 }
 
 func (p queuePatch) render(model reflect.Type, alias string, bind func(any) string) ([]string, error) {
-	out := make([]string, len(p.changes))
-	for i, a := range p.changes {
-		column, index, err := modelField(model, a.Field)
-		if err != nil {
-			return nil, err
+	return renderPatch(p.changes, model, alias, bind)
+}
+
+// maskClocks lets the shared validator check field names, types and duplicate
+// assignments. renderPatch checks the PostgreSQL type and offset separately.
+func maskClocks(patch []mink.Assignment) {
+	for i, a := range patch {
+		if _, ok := a.Value.(clockValue); ok {
+			patch[i].Value = time.Time{}
+		}
+	}
+}
+
+func restoreClocks(set, original []mink.Assignment) {
+	for i, a := range original {
+		if clock, ok := a.Value.(clockValue); ok {
+			set[i].Value = clock
+		}
+	}
+}
+
+func renderPatch(changes []mink.Assignment, model reflect.Type, alias string, bind func(any) string) ([]string, error) {
+	out := make([]string, len(changes))
+	for i, a := range changes {
+		// Prepared assignments already carry canonical, unambiguous columns.
+		// Quoted physical names need not be valid unquoted identifiers.
+		if !catalogName(a.Field) {
+			return nil, fmt.Errorf("%w: invalid patch column %q", mink.ErrInvalidQuery, a.Field)
 		}
 		clock, ok := a.Value.(clockValue)
 		if !ok {
 			out[i] = renderAssignment(a, alias, bind)
 			continue
 		}
-		value, err := clock.sql(model.Field(index), bind)
+		field, ok := mappedColumnField(model, a.Field)
+		if !ok {
+			return nil, fmt.Errorf("%w: unknown clock column %q", mink.ErrInvalidQuery, a.Field)
+		}
+		value, err := clock.sql(field, bind)
 		if err != nil {
 			return nil, err
 		}
 		if a.IfNull {
-			value = "COALESCE(" + qualifiedColumn(alias, column) + ", " + value + ")"
+			value = "COALESCE(" + qualifiedColumn(alias, a.Field) + ", " + value + ")"
 		}
-		out[i] = quoteIdentifier(column) + " = " + value
+		out[i] = quoteIdentifier(a.Field) + " = " + value
 	}
 	return out, nil
 }

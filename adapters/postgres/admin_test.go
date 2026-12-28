@@ -123,6 +123,10 @@ func TestCreateDatabaseValidation(t *testing.T) {
 	defer func() { _ = db.Close() }()
 	for _, name := range []string{"", "a\x00b", strings.Repeat("ø", 32)} {
 		require.ErrorIs(t, CreateDatabase(t.Context(), db, name), mink.ErrInvalidQuery)
+		require.ErrorIs(t, DropDatabase(t.Context(), db, name, DropDatabaseOptions{}), mink.ErrInvalidQuery)
+	}
+	for _, name := range []string{" ", "postgres", "template0", "template1"} {
+		require.ErrorIs(t, DropDatabase(t.Context(), db, name, DropDatabaseOptions{Force: true, IfExists: true}), mink.ErrInvalidQuery)
 	}
 	require.Zero(t, db.Stats().OpenConnections)
 }
@@ -157,6 +161,10 @@ func TestAdminToolProcesses(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, DumpDatabase(t.Context(), dsn+"db", &buf, DumpOptions{SchemaOnly: true, CustomFormat: true}))
 	require.Equal(t, "--no-password --schema-only --format=custom", buf.String())
+	buf.Reset()
+	exclude := DumpExclusions{Owner: true, Privileges: true, Comments: true, SecurityLabels: true, Publications: true, Subscriptions: true}
+	require.NoError(t, DumpDatabaseWithExclusions(t.Context(), dsn+"db", &buf, DumpOptions{}, exclude))
+	require.Equal(t, "--no-password --no-owner --no-privileges --no-comments --no-security-labels --no-publications --no-subscriptions", buf.String())
 	require.ErrorIs(t, DumpDatabase(t.Context(), dsn+"db", failingDumpWriter{io.ErrClosedPipe}, DumpOptions{}), io.ErrClosedPipe)
 	require.ErrorIs(t, DumpDatabase(t.Context(), dsn+"db", failingDumpWriter{}, DumpOptions{}), io.ErrShortWrite)
 

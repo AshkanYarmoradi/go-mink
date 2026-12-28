@@ -411,6 +411,26 @@ access on Windows. On filesystems without hard links, use `--output -` to
 stream to stdout. Check the exit code before using streamed data, since a
 failed command can leave a partial stream.
 
+For a schema-only archive without grants, comments, security labels,
+publications or subscriptions, select the exclusions explicitly. Before
+restoring, verify the host, role and existing empty destination database.
+`pg_restore` uses its own connection settings. Keep the password in the
+libpq password file.
+
+```bash
+mink db dump --schema-only --format custom --output structure.dump \
+  --no-owner --no-privileges --no-comments --no-security-labels \
+  --no-publications --no-subscriptions
+pg_restore --list structure.dump
+pg_restore --no-owner --exit-on-error \
+  --dbname 'postgresql://operator@localhost:5432/empty_database' structure.dump
+```
+
+PostgreSQL honors `pg_dump --no-owner` for plain SQL. Custom archives still
+contain source owner names. Use [pg_restore --no-owner](https://www.postgresql.org/docs/17/app-pgrestore.html)
+to create objects under the restoring role. Review definitions before sharing
+the archive or restoring it into a trusted environment.
+
 #### Go API
 
 Use the `go-mink.dev/adapters/postgres` package with a caller-owned maintenance
@@ -437,6 +457,77 @@ the database in place. The dump uses its own connection and leaves the writer
 open. Discard its output on error. Use `errors.Is` with
 `postgres.ErrServerRejecting` or `postgres.ErrServerNoResponse` for probe
 failures, and `errors.As` with `*exec.ExitError` for tool exit codes.
+
+`postgres.DumpDatabaseWithExclusions` accepts the same arguments as
+`DumpDatabase` plus a `postgres.DumpExclusions` value. Each true field
+selects the corresponding CLI exclusion. For example, set `Privileges` and
+`Comments` to omit both grants and comments.
+
+For a disposable database only, use
+`postgres.DropDatabase(ctx, maintenance, name, postgres.DropDatabaseOptions{IfExists: true, Force: true})`.
+Confirm the server and target first. The pool must connect to a different
+database. This standalone operation cannot be rolled back. The adapter rejects
+blank names, `postgres`, `template0` and `template1`. PostgreSQL 13+ supports
+[forced disconnection](https://www.postgresql.org/docs/17/sql-dropdatabase.html).
+Prepared transactions, replication resources or insufficient permissions can
+still prevent the drop. `IfExists` suppresses only a missing database.
+
+PostgreSQL drops whichever database has that name when the command runs.
+Use a fresh, unique name for every disposable database. Keep exclusive
+control of the name from creation through removal. After an interrupted
+attempt, check the target again before retrying. Do not retry if another
+process could have reused the name.
+
+#### Consistent table copies
+
+These PostgreSQL-only Go operations run on a caller-owned transaction.
+Select repeatable read or serializable isolation so every source table uses
+the same snapshot. Start a fresh transaction and call `CreateTableSnapshot`
+before any query that establishes a snapshot. Setting local timeouts first
+is safe. The copy acquires an `ACCESS SHARE` lock on every source before
+taking the snapshot, so concurrent truncation or a table rewrite must wait
+or finish first. Locks last until the transaction ends. Use a new
+destination schema for each copy.
+
+```go
+func copyTables(ctx context.Context, db *sql.DB, destination string) error {
+    tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+    if err != nil {
+        return err
+    }
+    defer tx.Rollback()
+    limits := postgres.LocalTimeouts{Lock: 5 * time.Second, Statement: time.Minute}
+    if err := postgres.SetLocalTimeouts(ctx, tx, limits); err != nil {
+        return err
+    }
+    err = postgres.CreateTableSnapshot(ctx, tx, postgres.TableSnapshot{
+        SourceSchema: "sales", DestinationSchema: destination,
+        ManifestTable: "manifest", TimestampColumn: "captured_at",
+        Tables: []postgres.SnapshotTable{
+            {Name: "orders", CountColumn: "order_rows"},
+            {Name: "items", CountColumn: "item_rows"},
+        },
+    })
+    if err != nil {
+        return err
+    }
+    return tx.Commit()
+}
+```
+
+Each limit is an exact whole number of milliseconds from 1 through 2147483647.
+Zero preserves the current setting. The [timeouts](https://www.postgresql.org/docs/17/runtime-config-client.html)
+apply per statement or lock attempt until the transaction ends. Bound the
+entire transaction separately with the context. Invalid limits, names,
+duplicate columns and insufficient isolation return `mink.ErrInvalidQuery`.
+Database failures retain their driver cause, including SQLSTATE `42P06`
+when the destination already exists. Roll back on any failure.
+
+The adapter qualifies each table with its physical schema and copies visible
+rows and column types using `CREATE TABLE AS`. PostgreSQL takes ordinary read
+locks on the sources. The copy omits indexes, constraints, defaults and grants.
+The single-row manifest records the transaction start time as `timestamptz`
+and one `bigint` count per copied table in the declared order.
 
 ---
 

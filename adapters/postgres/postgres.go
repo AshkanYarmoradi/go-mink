@@ -32,6 +32,9 @@ func quoteIdentifier(name string) string {
 
 // quoteQualifiedTable returns a properly quoted schema.table identifier.
 func quoteQualifiedTable(schema, table string) string {
+	if schema == "" {
+		return quoteIdentifier(table)
+	}
 	return quoteIdentifier(schema) + "." + quoteIdentifier(table)
 }
 

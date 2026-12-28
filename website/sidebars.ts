@@ -47,6 +47,7 @@ const sidebars: SidebarsConfig = {
         "guide/relational-counts",
         "guide/transactional-reads",
         "guide/transactional-writes",
+        "guide/relational-plans",
         "guide/native-statements",
         "guide/aggregate-writes",
         "guide/verified-migrations",

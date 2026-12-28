@@ -182,14 +182,18 @@ func TestDBDumpStream(t *testing.T) {
 		opts   postgres.DumpOptions
 		err    error
 	}{
-		{"-", []string{"--format=custom", "--schema-only"}, postgres.DumpOptions{CustomFormat: true, SchemaOnly: true}, nil},
+		{"-", []string{"--format=custom", "--schema-only", "--no-owner", "--no-privileges", "--no-comments",
+			"--no-security-labels", "--no-publications", "--no-subscriptions"}, postgres.DumpOptions{CustomFormat: true, SchemaOnly: true}, nil},
 		{"schema.sql", []string{"--schema-only"}, postgres.DumpOptions{SchemaOnly: true}, nil},
 		{"failed.sql", nil, postgres.DumpOptions{}, failed},
 	} {
 		var stdout bytes.Buffer
-		cmd := newDBDumpCommand(func(ctx context.Context, url string, w io.Writer, opts postgres.DumpOptions) error {
+		cmd := newDBDumpCommand(func(ctx context.Context, url string, w io.Writer, opts postgres.DumpOptions, exclude postgres.DumpExclusions) error {
 			require.Equal(t, dbTestURL, url)
 			require.Equal(t, tt.opts, opts)
+			all := tt.output == "-"
+			require.Equal(t, postgres.DumpExclusions{Owner: all, Privileges: all, Comments: all, SecurityLabels: all,
+				Publications: all, Subscriptions: all}, exclude)
 			_, ok := ctx.Deadline()
 			require.True(t, ok)
 			_, err := w.Write(payload)

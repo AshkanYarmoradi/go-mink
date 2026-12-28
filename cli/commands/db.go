@@ -29,7 +29,7 @@ set DATABASE_URL to a PostgreSQL connection URL. No command initializes the even
 	})
 	cmd.AddCommand(newDBReadyCommand(postgres.ServerReady))
 	cmd.AddCommand(newDBCreateCommand(postgres.CreateDatabase))
-	cmd.AddCommand(newDBDumpCommand(postgres.DumpDatabase))
+	cmd.AddCommand(newDBDumpCommand(postgres.DumpDatabaseWithExclusions))
 	return cmd
 }
 
@@ -150,9 +150,10 @@ func databaseCreationError(err error) error {
 	return &dbCommandError{message, err}
 }
 
-func newDBDumpCommand(dump func(context.Context, string, io.Writer, postgres.DumpOptions) error) *cobra.Command {
+func newDBDumpCommand(dump func(context.Context, string, io.Writer, postgres.DumpOptions, postgres.DumpExclusions) error) *cobra.Command {
 	var output, format string
 	var schemaOnly bool
+	var exclude postgres.DumpExclusions
 	var timeout time.Duration
 	cmd := &cobra.Command{
 		Use:   "dump --output FILE|-",
@@ -169,7 +170,7 @@ File output is published only on success. Discard streamed output if the command
 			}
 			return withDatabase(cmd.Context(), timeout, func(ctx context.Context, url string) error {
 				opts := postgres.DumpOptions{SchemaOnly: schemaOnly, CustomFormat: format == "custom"}
-				write := func(w io.Writer) error { return dump(ctx, url, w, opts) }
+				write := func(w io.Writer) error { return dump(ctx, url, w, opts, exclude) }
 				if output == "-" {
 					return write(cmd.OutOrStdout())
 				}
@@ -180,6 +181,12 @@ File output is published only on success. Discard streamed output if the command
 	cmd.Flags().StringVarP(&output, "output", "o", "", "New output file or - for stdout (required)")
 	cmd.Flags().StringVar(&format, "format", "plain", "Dump format (plain or custom)")
 	cmd.Flags().BoolVar(&schemaOnly, "schema-only", false, "Dump definitions without table data")
+	cmd.Flags().BoolVar(&exclude.Owner, "no-owner", false, "Omit ownership commands in plain SQL (custom archives require pg_restore --no-owner)")
+	cmd.Flags().BoolVar(&exclude.Privileges, "no-privileges", false, "Omit grants and revocations")
+	cmd.Flags().BoolVar(&exclude.Comments, "no-comments", false, "Omit comments")
+	cmd.Flags().BoolVar(&exclude.SecurityLabels, "no-security-labels", false, "Omit security labels")
+	cmd.Flags().BoolVar(&exclude.Publications, "no-publications", false, "Omit logical replication publications")
+	cmd.Flags().BoolVar(&exclude.Subscriptions, "no-subscriptions", false, "Omit logical replication subscriptions")
 	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "Maximum time to run pg_dump")
 	return cmd
 }

@@ -13,8 +13,8 @@ need to retry the whole transaction.
 | Operation | PostgreSQL | Memory and other adapters |
 | --- | --- | --- |
 | `SelectForUpdate` | Caller-owned transaction | Unsupported |
-| `StreamSelect`, `AnyExists` | Pool or caller-owned transaction | Unsupported |
-| `EvidenceQuery` | Pool, pinned connection or caller-owned transaction | Unsupported |
+| `StreamSelect`, `StreamSelectPage`, `AnyExists` | Pool or caller-owned transaction | Unsupported |
+| `EvidenceQuery`, `StreamEvidence`, `EventReference`, `RedactEventData` | Pool, pinned connection or caller-owned transaction | Unsupported |
 
 ## Lock an order before changing it
 
@@ -136,6 +136,13 @@ the result. On early exit call `Close`, including before reusing a caller
 transaction. Repeated closes are safe. The eager `Select` continues to
 discard partial results on either kind of error.
 
+Use `postgres.StreamSelectPage[Payment](ctx, query, offset)` to page a
+stream. It requires an explicit `OrderBy`, a nonnegative offset and a
+nonnegative `query.Limit`. A page size of zero returns no rows. The
+database applies both bounds before scanning, so skipping a malformed
+row can leave a short page. Choose a unique tie-breaker. Use one
+repeatable-read transaction for a stable view across multiple calls.
+
 ## Read event evidence
 
 `EvidenceQuery` reads raw stored events visible to one statement. A higher
@@ -169,3 +176,92 @@ prefix across all types. A field names a single top-level key. PostgreSQL
 both match the text `123`. Missing keys and JSON null never match. Choose
 fields with a consistent stored type. The adapter binds keys and values
 as parameters. It performs no decryption, upcasting or access checks.
+
+## Inspect stream prefixes
+
+`StreamEvidence` uses the exact catalog schema name, including case.
+Pass literal stream prefixes once each. An empty prefix matches every
+stream. The same handle, visibility and error rules as `EvidenceQuery`
+apply. Each call issues one statement.
+
+```go
+scope := postgres.StreamEvidence{
+    Schema: "audit",
+    Prefixes: []string{"order-", "order-bulk-"},
+}
+page, err := scope.PayloadsAfter(ctx, tx, cursor, []string{"Posted"}, 100)
+```
+
+`PayloadsAfter` reads raw data strictly after the cursor in global order.
+Each matching event appears once. Zero limit returns no rows. Use
+`StreamsSince` for distinct IDs touched at or after a timestamp, without
+an ordering guarantee. `TypeCounts` groups and sorts by prefix and event
+type. `MissingCustomAfter` counts missing, JSON null and empty-string
+custom metadata values after an exclusive cursor. The grouped methods
+count a stream like `order-bulk-42` under both matching prefixes.
+
+## Find references for an audit
+
+```go
+ref := postgres.EventReference{
+    Schema: "audit", Value: "team_7%", TenantID: true,
+    CustomKeys: []string{"team"}, QuotedData: true,
+}
+matches, err := ref.AuditAfter(ctx, db, cursor, 100)
+```
+
+Use SQL identifier spelling for `Schema`. The enabled sources are
+alternatives. Tenant and custom metadata use text equality. Quoted data
+searches JSONB text for the literal JSON string PostgreSQL produces
+from `Value`. Percent signs and underscores have no wildcard meaning.
+It can also match object keys. Apply authorization separately. Add
+`StreamID` or `EventType` for exact filters. The result contains raw
+payloads and metadata after the exclusive cursor in ascending position
+order. Zero limit returns no rows. Any error discards the result.
+
+This audit includes only row versions whose transaction predates the
+snapshot's oldest active transaction. A committed rewrite can therefore
+temporarily hide an old position while later positions remain visible.
+Neither this audit nor a statement-visible evidence read provides a
+resumable checkpoint. Use the event feed for that guarantee.
+
+For long retention, run the audit on a pool or in a fresh read-only
+transaction. PostgreSQL can preserve a frozen row's original 32-bit
+transaction ID. A reader without an assigned transaction ID treats
+negative signed ages as historical. A writer must exclude those ages
+because its own child transactions can produce them. After a full ID
+cycle, a reused ID can match the active window. Use an independent
+durable audit log when complete history across ID reuse is required.
+
+## Redact stored data
+
+`postgres.RedactEventData(ctx, tx, schema, streamID, version, data)`
+replaces one stored JSONB payload in place, without appending an event.
+It preserves event identity, position, type, timestamp and metadata.
+Use SQL identifier spelling for the schema. PostgreSQL validates the
+JSON. A missing event returns zero affected rows and no error.
+
+Use `postgres.RedactEventDataIfMatch(ctx, tx, schema, streamID, version, expected, data)`
+when a replacement depends on data you read earlier. Pass the original raw
+payload as `expected` and the edited copy as `data`. PostgreSQL checks JSONB
+equality under the event's row lock in the same statement as the update.
+Whitespace and object key order do not matter. A missing event, changed
+payload or nil expectation returns zero and `postgres.ErrConcurrencyConflict`.
+Pass `[]byte("null")` for JSON null. On conflict, reload the current payload
+and reapply the intended removals so a retry preserves other redactions.
+Use `RedactEventData` only for deliberate replacement regardless of prior data.
+
+For field-encrypted events, start from the raw stored JSON object and
+change only unencrypted fields. Keep each encrypted value at its original
+path. A sealed parent already covers all its descendants. PostgreSQL
+locks the event before checking the encryption marker and payload.
+Replacing an encrypted object with a scalar or changing a sealed value
+returns `postgres.ErrEncryptedEventData` and leaves the row intact.
+This operation needs read access to the payload and metadata along with
+permission to update the payload. It never requests encryption keys.
+
+Restrict this operation to authorized maintenance code. Pass the same
+caller-owned transaction for a batch and roll back the entire transaction
+on any error. Passing a pool or pinned connection creates one transaction
+per call. Inspect wrapped database or cancellation errors with `errors.As`
+or `errors.Is`. No automatic retry occurs.

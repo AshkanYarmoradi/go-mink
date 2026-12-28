@@ -86,9 +86,9 @@ var (
 	// FilteredFeedAdapter (the filtered load-from-position read).
 	ErrFilteredFeedNotSupported = errors.New("mink: adapter does not support filtered feed reads")
 
-	// ErrRewriteNotSupported indicates the adapter does not implement
-	// adapters.EventRewriteAdapter (the in-place event data/metadata rewrite that
-	// ReEncryptStreamInPlace needs).
+	// ErrRewriteNotSupported indicates that the adapter lacks the in-place
+	// rewrite capability required by ReEncryptStreamInPlace, including a
+	// conditional rewrite when WithRequiredConditionalRewrites is set.
 	ErrRewriteNotSupported = errors.New("mink: adapter does not support in-place event rewrite")
 
 	// Command and handler related errors

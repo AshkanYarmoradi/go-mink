@@ -37,8 +37,7 @@ func TestPostgresAdmin(t *testing.T) {
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_, err := maintenance.ExecContext(cleanup, "DROP DATABASE "+quoteIdentifier(name))
-		require.NoError(t, err)
+		require.NoError(t, DropDatabase(cleanup, maintenance, name, DropDatabaseOptions{IfExists: true, Force: true}))
 	})
 	require.Equal(t, "42P04", sqlState(CreateDatabase(ctx, maintenance, name)))
 
@@ -97,7 +96,106 @@ func TestPostgresAdmin(t *testing.T) {
 			require.NoError(t, db.QueryRowContext(ctx, "SELECT message FROM public.mink_dump_probe").Scan(&got))
 			require.Equal(t, message, got)
 		})
+
+		t.Run("schema archive without metadata", func(t *testing.T) {
+			verifySchemaArchive(t, ctx, maintenance, db, *target)
+		})
 	})
+
+	t.Run("force drop", func(t *testing.T) {
+		session, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer func() { _ = session.Close() }()
+		require.NoError(t, session.PingContext(ctx))
+		require.NoError(t, DropDatabase(ctx, maintenance, name, DropDatabaseOptions{Force: true}))
+		require.Error(t, session.PingContext(ctx))
+		require.Equal(t, "3D000", sqlState(DropDatabase(ctx, maintenance, name, DropDatabaseOptions{})))
+		require.NoError(t, DropDatabase(ctx, maintenance, name, DropDatabaseOptions{IfExists: true}))
+	})
+}
+
+func verifySchemaArchive(t *testing.T, ctx context.Context, maintenance, db *sql.DB, target url.URL) {
+	t.Helper()
+	restorePath := requireAdminTool(t, "pg_restore")
+	var superuser bool
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user").Scan(&superuser))
+	if !superuser {
+		t.Skip("creating a subscription and a disposable role requires a superuser")
+	}
+	owner := quoteIdentifier("backup \"owner " + uuid.NewString())
+	_, err := db.ExecContext(ctx, "CREATE ROLE "+owner)
+	require.NoError(t, err)
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, tableErr := db.ExecContext(cleanup, "DROP TABLE IF EXISTS public.mink_dump_probe")
+		_, roleErr := db.ExecContext(cleanup, "DROP ROLE "+owner)
+		require.NoError(t, errors.Join(tableErr, roleErr))
+	}()
+	// A maintenance session without ownership must fail before terminating
+	// active connections. Restrict SET ROLE to its own single-connection pool.
+	limited := getTestDB(t)
+	defer func() { _ = limited.Close() }()
+	limited.SetMaxOpenConns(1)
+	_, err = limited.ExecContext(ctx, "SET ROLE "+owner)
+	require.NoError(t, err)
+	require.Equal(t, "42501", sqlState(DropDatabase(ctx, limited, target.Path[1:], DropDatabaseOptions{Force: true})))
+	_, err = db.ExecContext(ctx, "ALTER TABLE public.mink_dump_probe OWNER TO "+owner)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `
+		COMMENT ON TABLE public.mink_dump_probe IS 'private comment';
+		GRANT SELECT ON public.mink_dump_probe TO PUBLIC;
+		CREATE PUBLICATION mink_publication FOR TABLE public.mink_dump_probe`)
+	require.NoError(t, err)
+	// Do not connect to a publisher or allocate a replication slot.
+	_, err = db.ExecContext(ctx, `CREATE SUBSCRIPTION mink_subscription CONNECTION 'host=127.0.0.1'
+		PUBLICATION mink_publication WITH (connect=false, slot_name=NONE)`)
+	require.NoError(t, err)
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, err := db.ExecContext(cleanup, "DROP SUBSCRIPTION mink_subscription")
+		require.NoError(t, err)
+	}()
+
+	var archive bytes.Buffer
+	opts := DumpOptions{CustomFormat: true, SchemaOnly: true}
+	exclude := DumpExclusions{Owner: true, Privileges: true, Comments: true, SecurityLabels: true, Publications: true, Subscriptions: true}
+	require.NoError(t, DumpDatabaseWithExclusions(ctx, target.String(), &archive, opts, exclude))
+	list := exec.CommandContext(ctx, restorePath, "--list")
+	list.Stdin = bytes.NewReader(archive.Bytes())
+	toc, err := list.Output()
+	require.NoError(t, err)
+	require.Contains(t, string(toc), "TABLE public mink_dump_probe backup")
+	for _, entry := range []string{"TABLE DATA", "ACL", "COMMENT", "SECURITY LABEL", "PUBLICATION", "SUBSCRIPTION"} {
+		require.NotContains(t, string(toc), " "+entry+" ")
+	}
+
+	name := "mink_restore_" + uuid.NewString()
+	require.NoError(t, CreateDatabase(ctx, maintenance, name))
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		require.NoError(t, DropDatabase(cleanup, maintenance, name, DropDatabaseOptions{Force: true}))
+	}()
+	target.Path, target.RawPath = "/"+name, ""
+	env, cleanup, err := toolEnvironment(target.String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cleanup()) }()
+	restore := exec.CommandContext(ctx, restorePath, "--no-password", "--exit-on-error", "--no-owner", "--dbname", name)
+	restore.Env, restore.Stdin = env, &archive
+	require.NoError(t, restore.Run())
+	dest, err := sql.Open("pgx", target.String())
+	require.NoError(t, err)
+	defer func() { _ = dest.Close() }()
+	var rows int
+	require.NoError(t, dest.QueryRowContext(ctx, "SELECT count(message) FROM public.mink_dump_probe").Scan(&rows))
+	require.Zero(t, rows)
+	var correct bool
+	err = dest.QueryRowContext(ctx, `SELECT relowner = current_user::regrole AND relacl IS NULL
+		AND obj_description(oid, 'pg_class') IS NULL FROM pg_class WHERE oid = 'public.mink_dump_probe'::regclass`).Scan(&correct)
+	require.NoError(t, err)
+	require.True(t, correct)
 }
 
 func requireAdminTool(t *testing.T, name string) string {

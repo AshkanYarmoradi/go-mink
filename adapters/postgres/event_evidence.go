@@ -8,6 +8,13 @@ import (
 	mink "go-mink.dev"
 )
 
+const evidenceHandles = OnPool | InTx | OnSession
+
+func (args *parameters) part(value any) SQLPart {
+	*args = append(*args, value)
+	return Placeholder(len(*args))
+}
+
 // EvidenceQuery selects events visible to one PostgreSQL statement, including
 // the caller's own writes. It bypasses the feed transaction-age filter. Never
 // advance a subscription checkpoint from these results.
@@ -105,11 +112,8 @@ func (q EvidenceQuery) statement(id literal) (Statement, []any, error) {
 		len(q.EventTypes) > 65535 || len(q.Prefixes) > 65535 {
 		return Statement{}, nil, fmt.Errorf("%w: invalid event evidence filters", mink.ErrInvalidQuery)
 	}
-	var args []any
-	bind := func(value any) SQLPart {
-		args = append(args, value)
-		return Placeholder(len(args))
-	}
+	var args parameters
+	bind := args.part
 	var filters []SQLPart
 	if len(q.EventTypes) != 0 {
 		types := make([]SQLPart, len(q.EventTypes))
@@ -140,13 +144,12 @@ func (q EvidenceQuery) statement(id literal) (Statement, []any, error) {
 	if q.Limit > 0 {
 		limit = Fragment("LIMIT {{}}", bind(q.Limit))
 	}
-	const handles = OnPool | InTx | OnSession
 	switch id {
 	case "events.payloads":
-		return Native(id, Many, handles, "SELECT stream_id, data FROM {{}} ORDER BY global_position {{}}", source, limit), args, nil
+		return Native(id, Many, evidenceHandles, "SELECT stream_id, data FROM {{}} ORDER BY global_position {{}}", source, limit), args, nil
 	case "events.streams":
-		return Native(id, Many, handles, "SELECT DISTINCT stream_id FROM {{}} ORDER BY stream_id {{}}", source, limit), args, nil
+		return Native(id, Many, evidenceHandles, "SELECT DISTINCT stream_id FROM {{}} ORDER BY stream_id {{}}", source, limit), args, nil
 	default:
-		return Native(id, Many, handles, `SELECT {{}}, stream_id, MAX("timestamp") FROM {{}} GROUP BY 1, 2 ORDER BY 1, 2 {{}}`, field, source, limit), args, nil
+		return Native(id, Many, evidenceHandles, `SELECT {{}}, stream_id, MAX("timestamp") FROM {{}} GROUP BY 1, 2 ORDER BY 1, 2 {{}}`, field, source, limit), args, nil
 	}
 }

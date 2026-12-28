@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1008,11 +1009,18 @@ func TestSafeIndexName(t *testing.T) {
 			indexName: "idx_table_column",
 			wantLen:   63,
 		},
+		{
+			name:      "multibyte schema crosses suffix boundary",
+			schema:    strings.Repeat("😀", 15),
+			indexName: "idx_table_column",
+			wantLen:   63,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := safeIndexName(tt.schema, tt.indexName)
+			assert.True(t, utf8.ValidString(result))
 			if tt.wantExact != "" {
 				assert.Equal(t, tt.wantExact, result)
 			}
@@ -1030,6 +1038,28 @@ func TestSafeIndexName(t *testing.T) {
 		name2 := safeIndexName("test_readmodel_1768082982493819337", "idx_order_crud_test_order_id")
 		assert.NotEqual(t, name1, name2, "different index names should produce different results")
 	})
+}
+
+func TestReadModelIndexWithMultibyteSchema(t *testing.T) {
+	type indexedRow struct {
+		ID   string `mink:"id,pk"`
+		Name string `mink:"name,index"`
+	}
+	db := getTestDBWithCleanup(t)
+	ctx := t.Context()
+	schema := strings.Repeat("😀", 15)
+	_, err := db.ExecContext(ctx, "CREATE SCHEMA "+quoteIdentifier(schema))
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = db.Exec("DROP SCHEMA " + quoteIdentifier(schema) + " CASCADE") })
+
+	repo, err := NewPostgresRepositoryContext[indexedRow](ctx, db, WithSchemaSpelling(schema), WithTableName("items"))
+	require.NoError(t, err)
+	require.NoError(t, repo.Migrate(ctx))
+	tables, err := InspectSchema(ctx, db, schema, "items")
+	require.NoError(t, err)
+	index := tables["items"].Indexes[safeIndexName(schema, "idx_items_name")]
+	require.True(t, index.Valid)
+	require.Equal(t, []string{"name"}, index.KeyColumns)
 }
 
 func TestValidateSQLLiteral(t *testing.T) {
