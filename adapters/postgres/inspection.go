@@ -152,16 +152,14 @@ func (a *PostgresAdapter) GetEventStoreStats(ctx context.Context) (*adapters.Eve
 	return stats, nil
 }
 
-// ListProjections returns all registered projections.
+// ListProjections reads projection state without changing the schema.
+// Run Initialize or apply the generated schema before inspecting legacy stores.
 func (a *PostgresAdapter) ListProjections(ctx context.Context) ([]adapters.ProjectionInfo, error) {
 	if a.closed.Load() {
 		return nil, ErrAdapterClosed
 	}
 
 	schemaQ := a.schemaQ
-	// Ensure checkpoints table has status column
-	_, _ = a.db.ExecContext(ctx, `ALTER TABLE `+schemaQ+`.checkpoints ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'active'`)
-
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT projection_name, position, COALESCE(status, 'active'), updated_at
 		FROM `+schemaQ+`.checkpoints

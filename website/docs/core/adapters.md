@@ -229,8 +229,10 @@ borrower stops its health worker and keeps the pool available. Calls to
 `postgres.ErrAdapterClosed`. Repeated health options use the final interval,
 validated before worker startup.
 
-`Initialize` runs the core schema statements in sequence. It does not initialize
-sibling stores or run application migrations. The adapter's
+`Initialize` runs the core schema statements in sequence, including the
+[checkpoint upgrade](event-store.md#upgrading-projection-checkpoints).
+It does not initialize sibling stores or run application migrations.
+The adapter's
 [administration functions](../guide/cli.md#go-api) cover server readiness,
 standalone database creation and removal, and dumps. Transaction-local
 timeouts and [consistent table copies](../guide/cli.md#consistent-table-copies)
