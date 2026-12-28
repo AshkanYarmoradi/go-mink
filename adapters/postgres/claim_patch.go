@@ -175,23 +175,28 @@ func restoreClocks(set, original []mink.Assignment) {
 func renderPatch(changes []mink.Assignment, model reflect.Type, alias string, bind func(any) string) ([]string, error) {
 	out := make([]string, len(changes))
 	for i, a := range changes {
-		column, index, err := modelField(model, a.Field)
-		if err != nil {
-			return nil, err
+		// Prepared assignments already carry canonical, unambiguous columns.
+		// Quoted physical names need not be valid unquoted identifiers.
+		if !catalogName(a.Field) {
+			return nil, fmt.Errorf("%w: invalid patch column %q", mink.ErrInvalidQuery, a.Field)
 		}
 		clock, ok := a.Value.(clockValue)
 		if !ok {
 			out[i] = renderAssignment(a, alias, bind)
 			continue
 		}
-		value, err := clock.sql(model.Field(index), bind)
+		field, ok := mappedColumnField(model, a.Field)
+		if !ok {
+			return nil, fmt.Errorf("%w: unknown clock column %q", mink.ErrInvalidQuery, a.Field)
+		}
+		value, err := clock.sql(field, bind)
 		if err != nil {
 			return nil, err
 		}
 		if a.IfNull {
-			value = "COALESCE(" + qualifiedColumn(alias, column) + ", " + value + ")"
+			value = "COALESCE(" + qualifiedColumn(alias, a.Field) + ", " + value + ")"
 		}
-		out[i] = quoteIdentifier(column) + " = " + value
+		out[i] = quoteIdentifier(a.Field) + " = " + value
 	}
 	return out, nil
 }

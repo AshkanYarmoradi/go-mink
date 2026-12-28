@@ -13,6 +13,46 @@ type clockRow struct {
 	Marked *time.Time `mink:"marked"`
 }
 
+type quotedPatchRow struct {
+	ID          string     `mink:"id,pk"`
+	DisplayName string     `mink:"display-name"`
+	Marked      *time.Time `mink:"last-changed,nullable"`
+}
+
+func TestValidateUpdateQuotedColumns(t *testing.T) {
+	repo := configuredModel[quotedPatchRow](t, nil, "public", "profiles")
+	guard := mink.Where("ID", mink.FilterOpEq, "a")
+	name := mink.Set("DisplayName", "O'Brien")
+	require.NoError(t, repo.ValidateUpdate(guard, name))
+	require.ErrorIs(t, repo.ValidateUpdate(guard, name, mink.Set("display-name", "other")), mink.ErrInvalidQuery)
+	require.ErrorIs(t, repo.ValidateUpdate(guard, mink.Set("display-name", TransactionTime())), mink.ErrInvalidQuery)
+
+	clock := mink.SetIfNull("last-changed", TransactionTime())
+	require.NoError(t, repo.ValidateUpdate(guard, name, clock))
+	query, args, err := repo.buildUpdate(nil, guard, []mink.Assignment{name, clock})
+	require.NoError(t, err)
+	require.Contains(t, query, `"display-name" = $1, "last-changed" = COALESCE("last-changed", pg_catalog.transaction_timestamp())`)
+	require.Equal(t, []any{"O'Brien", "a"}, args)
+}
+
+func TestUpdateManyAndReturningQuotedColumns(t *testing.T) {
+	db := getTestDBWithCleanup(t)
+	ctx := t.Context()
+	repo, err := NewPostgresRepositoryContext[quotedPatchRow](ctx, db, WithReadModelSchema(createReadModelTestSchema(t, db)))
+	require.NoError(t, err)
+	require.NoError(t, repo.Insert(ctx, &quotedPatchRow{ID: "a", DisplayName: "old"}))
+	n, err := repo.UpdateMany(ctx, mink.Where("ID", mink.FilterOpEq, "a"),
+		mink.Set("display-name", "O'Brien"), mink.SetIfNull("Marked", TransactionTime()))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	row, err := repo.UpdateReturning(ctx, "a", mink.Where("display-name", mink.FilterOpEq, "O'Brien"),
+		mink.Set("DisplayName", "new"))
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.Equal(t, "new", row.DisplayName)
+	require.NotNil(t, row.Marked)
+}
+
 func TestUpdateManyClockValidation(t *testing.T) {
 	repo, err := NewPostgresRepository[clockRow](nil, WithTableName("marks"), WithIDField("Key"), WithAutoMigrate(false))
 	require.NoError(t, err)

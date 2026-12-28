@@ -13,6 +13,33 @@ import (
 	"go-mink.dev/adapters/postgres"
 )
 
+func TestBoundExpressions(t *testing.T) {
+	tests := []struct {
+		name string
+		expr Expr
+		sql  string
+		args []any
+	}{
+		{"decimal", Round(Numeric(Value("1.005")).Mul(Value(100))), "round((($1)::numeric * $2))", []any{"1.005", 100}},
+		{"greatest", Int64(Greatest(Null(), Value(0))), "(GREATEST(NULL, $1))::bigint", []any{0}},
+		{"coalesce", Coalesce(Null(), Value("雪_%'")), "COALESCE(NULL, $1)", []any{"雪_%'"}},
+		{"seconds", Seconds(0.0000015), "make_interval(secs => $1)", []any{0.0000015}},
+		{"array", Value("key").Any("{key,other}"), "($1 = ANY($2))", []any{"key", "{key,other}"}},
+		{"lower", Value(1).Ge(Value(0)), "($1 >= $2)", []any{1, 0}},
+		{"upper", Value(1).Le(Value(2)), "($1 <= $2)", []any{1, 2}},
+		{"strict", Value(1).Gt(Value(0)), "($1 > $2)", []any{1, 0}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := new(compiler)
+			got := c.expr(tt.expr)
+			require.NoError(t, c.err)
+			require.Equal(t, tt.sql, got)
+			require.Equal(t, tt.args, c.args)
+		})
+	}
+}
+
 func TestPlansBindValuesAndScopeAliases(t *testing.T) {
 	t1 := Table("Quoted.Schema", `Strange"Name`, "group")
 	t2 := Table("", "history", "h")

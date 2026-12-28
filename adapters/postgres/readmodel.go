@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	mink "go-mink.dev"
 	"go-mink.dev/internal/readmodel"
@@ -492,8 +493,6 @@ func (r *PostgresRepository[T]) Migrate(ctx context.Context) error {
 			return err
 		}
 
-		// Build full index name with truncation if needed
-		// PostgreSQL has a 63 character limit for identifiers
 		fullIdxName := safeIndexName(r.config.schema, idx.Name)
 
 		uniqueStr := ""
@@ -1215,21 +1214,25 @@ func parseScanErrorColumn(msg string) string {
 // type for error messages. Cold path (scan-error only), so it re-derives the
 // mapping by reflection rather than caching. Empty strings if unresolved.
 func (r *PostgresRepository[T]) fieldForColumn(colName string) (field, goType string) {
-	typ := r.modelType
-	for i := 0; i < typ.NumField(); i++ {
+	if f, ok := mappedColumnField(r.modelType, colName); ok {
+		return f.Name, f.Type.String()
+	}
+	return "", ""
+}
+
+// mappedColumnField looks up an exact physical column, including names that
+// require quoting. The caller has already resolved any Go field aliases.
+func mappedColumnField(typ reflect.Type, column string) (reflect.StructField, bool) {
+	for i := range typ.NumField() {
 		f := typ.Field(i)
 		if !f.IsExported() {
 			continue
 		}
-		name, skip := readmodel.ColumnName(f)
-		if skip {
-			continue
-		}
-		if name == colName {
-			return f.Name, f.Type.String()
+		if name, skip := readmodel.ColumnName(f); !skip && name == column {
+			return f, true
 		}
 	}
-	return "", ""
+	return reflect.StructField{}, false
 }
 
 // Helper functions
@@ -1239,8 +1242,7 @@ func toSnakeCase(s string) string {
 	return readmodel.SnakeCase(s)
 }
 
-// safeIndexName creates a PostgreSQL-safe index name that respects the 63-character limit.
-// If the combined schema_indexName exceeds 63 chars, it truncates and adds a hash suffix.
+// safeIndexName keeps the generated identifier within PostgreSQL's 63-byte limit.
 func safeIndexName(schema, indexName string) string {
 	const maxLen = 63
 	const hashLen = 8 // short hash suffix for uniqueness
@@ -1254,12 +1256,15 @@ func safeIndexName(schema, indexName string) string {
 	hash := sha256.Sum256([]byte(fullName))
 	hashSuffix := hex.EncodeToString(hash[:])[:hashLen]
 
-	// Truncate and append hash: leave room for "_" + hash
+	// Reserve room for the suffix without splitting a UTF-8 code point.
 	truncateLen := maxLen - hashLen - 1
+	for truncateLen > 0 && !utf8.RuneStart(fullName[truncateLen]) {
+		truncateLen--
+	}
 	truncated := fullName[:truncateLen]
 
 	// Avoid ending with underscore or partial word if possible
-	if lastUnderscore := strings.LastIndex(truncated, "_"); lastUnderscore > truncateLen-15 {
+	if lastUnderscore := strings.LastIndex(truncated, "_"); lastUnderscore >= 0 && lastUnderscore > truncateLen-15 {
 		truncated = truncated[:lastUnderscore]
 	}
 
