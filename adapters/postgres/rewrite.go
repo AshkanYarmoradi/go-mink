@@ -67,11 +67,29 @@ func (a *PostgresAdapter) rewriteEventData(ctx context.Context, streamID string,
 // zero affected rows without an error. PostgreSQL validates the new JSON.
 // Field-encrypted rows require an object with the original sealed fields
 // intact. An incompatible replacement returns ErrEncryptedEventData.
+// This operation does not compare the previous payload. Use
+// RedactEventDataIfMatch for a replacement derived from a prior read.
 //
 // Schema is one SQL identifier spelling. A PostgreSQL *sql.Tx remains caller
 // owned. Pass the same transaction for every item in an atomic batch and
 // roll it back on any error. A *sql.DB or *sql.Conn runs one standalone write.
 func RedactEventData(ctx context.Context, handle any, schema, streamID string, version int64, data []byte) (int64, error) {
+	return redactEventData(ctx, handle, schema, streamID, version, nil, data)
+}
+
+// RedactEventDataIfMatch performs the same payload-only replacement as
+// RedactEventData, conditional on JSONB equality with the observed raw
+// payload. The comparison and envelope checks run under the same row lock.
+// A stale or missing row, or nil expected data, returns zero affected rows
+// and ErrConcurrencyConflict. Use []byte("null") to match a JSON null.
+func RedactEventDataIfMatch(ctx context.Context, handle any, schema, streamID string, version int64, expected, data []byte) (int64, error) {
+	if expected == nil {
+		return 0, ErrConcurrencyConflict
+	}
+	return redactEventData(ctx, handle, schema, streamID, version, expected, data)
+}
+
+func redactEventData(ctx context.Context, handle any, schema, streamID string, version int64, expected, data []byte) (n int64, err error) {
 	// Lock before inspecting the encryption marker. A concurrent backfill
 	// may have installed the envelope since the statement snapshot. Sealing
 	// a parent hides every child, so only visible paths can be compared.
@@ -98,17 +116,15 @@ func RedactEventData(ctx context.Context, handle any, schema, streamID string, v
 						)
 					)
 				)
-			END AS blocked FROM target
+			END AS blocked FROM target WHERE NOT $4 OR data = $5::jsonb
 		), changed AS (
 			UPDATE {{}}.events SET data = $1::jsonb
 			WHERE stream_id = $2 AND version = $3 AND NOT (SELECT blocked FROM checked)
 			RETURNING 1
 		)
 		SELECT (SELECT count(*) FROM changed), EXISTS (SELECT 1 FROM checked WHERE blocked)`, name, name)
-	return redactEventData(ctx, handle, stmt, data, streamID, version)
-}
-
-func redactEventData(ctx context.Context, handle any, stmt Statement, args ...any) (n int64, err error) {
+	conditional := expected != nil
+	args := []any{data, streamID, version, conditional, expected}
 	e := stmt.start(ctx)
 	defer func() { e.finish(err); err = e.wrap(err) }()
 	db, binding, err := statementHandle(handle)
@@ -125,6 +141,9 @@ func redactEventData(ctx context.Context, handle any, stmt Statement, args ...an
 		}
 		if blocked {
 			return ErrEncryptedEventData
+		}
+		if conditional && n == 0 {
+			return ErrConcurrencyConflict
 		}
 		return nil
 	})

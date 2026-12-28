@@ -241,6 +241,16 @@ It preserves event identity, position, type, timestamp and metadata.
 Use SQL identifier spelling for the schema. PostgreSQL validates the
 JSON. A missing event returns zero affected rows and no error.
 
+Use `postgres.RedactEventDataIfMatch(ctx, tx, schema, streamID, version, expected, data)`
+when a replacement depends on data you read earlier. Pass the original raw
+payload as `expected` and the edited copy as `data`. PostgreSQL checks JSONB
+equality under the event's row lock in the same statement as the update.
+Whitespace and object key order do not matter. A missing event, changed
+payload or nil expectation returns zero and `postgres.ErrConcurrencyConflict`.
+Pass `[]byte("null")` for JSON null. On conflict, reload the current payload
+and reapply the intended removals so a retry preserves other redactions.
+Use `RedactEventData` only for deliberate replacement regardless of prior data.
+
 For field-encrypted events, start from the raw stored JSON object and
 change only unencrypted fields. Keep each encrypted value at its original
 path. A sealed parent already covers all its descendants. PostgreSQL
