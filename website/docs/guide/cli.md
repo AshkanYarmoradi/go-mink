@@ -412,14 +412,18 @@ stream to stdout. Check the exit code before using streamed data, since a
 failed command can leave a partial stream.
 
 For a schema-only archive without grants, comments, security labels,
-publications or subscriptions, select the exclusions explicitly.
+publications or subscriptions, select the exclusions explicitly. Before
+restoring, verify the host, role and existing empty destination database.
+`pg_restore` uses its own connection settings. Keep the password in the
+libpq password file.
 
 ```bash
 mink db dump --schema-only --format custom --output structure.dump \
   --no-owner --no-privileges --no-comments --no-security-labels \
   --no-publications --no-subscriptions
 pg_restore --list structure.dump
-pg_restore --no-owner --exit-on-error --dbname empty_database structure.dump
+pg_restore --no-owner --exit-on-error \
+  --dbname 'postgresql://operator@localhost:5432/empty_database' structure.dump
 ```
 
 PostgreSQL honors `pg_dump --no-owner` for plain SQL. Custom archives still
@@ -467,6 +471,12 @@ blank names, `postgres`, `template0` and `template1`. PostgreSQL 13+ supports
 [forced disconnection](https://www.postgresql.org/docs/17/sql-dropdatabase.html).
 Prepared transactions, replication resources or insufficient permissions can
 still prevent the drop. `IfExists` suppresses only a missing database.
+
+PostgreSQL drops whichever database has that name when the command runs.
+Use a fresh, unique name for every disposable database. Keep exclusive
+control of the name from creation through removal. After an interrupted
+attempt, check the target again before retrying. Do not retry if another
+process could have reused the name.
 
 #### Consistent table copies
 

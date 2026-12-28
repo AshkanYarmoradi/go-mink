@@ -71,6 +71,8 @@ type DropDatabaseOptions struct {
 // pool connected to a different database. It rejects blank names and the
 // standard postgres, template0 and template1 databases. Callers must verify
 // the server and target are disposable before using this operation.
+// PostgreSQL resolves the name at execution. Use a unique name and prevent
+// reuse through completion, including after an interrupted attempt.
 func DropDatabase(ctx context.Context, db *sql.DB, name string, opts DropDatabaseOptions) error {
 	if strings.TrimSpace(name) == "" || name == "postgres" || name == "template0" || name == "template1" {
 		return fmt.Errorf("%w: cannot drop a blank or system database name", mink.ErrInvalidQuery)
