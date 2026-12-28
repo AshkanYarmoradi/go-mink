@@ -74,6 +74,10 @@ func eventStoreSchemaStatements(schemaName, tableName, snapshotTableName string)
 			status          VARCHAR(50) DEFAULT 'active',
 			updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
+		// Legacy checkpoints predate the pause flag. CREATE TABLE IF NOT EXISTS
+		// does not add columns to an existing table; upgrade it without touching
+		// the checkpoint position, timestamp, or any existing status.
+		`ALTER TABLE ` + checkpointsTable + ` ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'active'`,
 	}
 }
 
