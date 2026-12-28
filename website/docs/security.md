@@ -471,6 +471,22 @@ guessing the input, so call `Validate()` at startup — `NewAnonymizer` itself n
   n, keyIDs, err := store.ReEncryptStreamInPlace(ctx, "user-"+userID)
   ```
 
+  The PostgreSQL and memory adapters also implement
+  `adapters.ConditionalEventRewriteAdapter`. Each backfill write checks the
+  payload it read. A concurrent redaction that changes the payload stops
+  the backfill with `mink.ErrConcurrencyConflict`, preserving the redaction.
+  The returned count and key IDs cover successful rewrites before the
+  conflict. Run the backfill again to read the latest values. Coordinate
+  metadata-only changes separately.
+
+  If redaction and encryption can overlap, set
+  `mink.WithRequiredConditionalRewrites()` on the store that runs backfills.
+  An adapter or policy wrapper that exposes only `EventRewriteAdapter`
+  then returns `mink.ErrRewriteNotSupported` before the backfill reads
+  any events. Without the option, legacy adapters require exclusive
+  access during backfills. Both bundled adapters check the payload
+  automatically when the capability is visible to the store.
+
   `store.EncryptStoredEvent(ctx, stored)` is the underlying encode primitive (the
   counterpart to `DecryptStoredEvent`) if you need to seal a `StoredEvent` yourself.
 

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
 	mink "go-mink.dev"
@@ -56,6 +57,37 @@ func CreateDatabase(ctx context.Context, db *sql.DB, name string) error {
 	return err
 }
 
+// DropDatabaseOptions selects the behavior of a standalone DROP DATABASE.
+type DropDatabaseOptions struct {
+	// IfExists suppresses the undefined-database error for a missing name.
+	IfExists bool
+	// Force asks PostgreSQL 13+ to terminate sessions using the target.
+	// Insufficient privileges, prepared transactions and active replication
+	// resources can still prevent the drop.
+	Force bool
+}
+
+// DropDatabase permanently removes a database via a caller-owned maintenance
+// pool connected to a different database. It rejects blank names and the
+// standard postgres, template0 and template1 databases. Callers must verify
+// the server and target are disposable before using this operation.
+// PostgreSQL resolves the name at execution. Use a unique name and prevent
+// reuse through completion, including after an interrupted attempt.
+func DropDatabase(ctx context.Context, db *sql.DB, name string, opts DropDatabaseOptions) error {
+	if strings.TrimSpace(name) == "" || name == "postgres" || name == "template0" || name == "template1" {
+		return fmt.Errorf("%w: cannot drop a blank or system database name", mink.ErrInvalidQuery)
+	}
+	target := Ident(name)
+	if opts.IfExists {
+		target = Fragment("IF EXISTS {{}}", target)
+	}
+	if opts.Force {
+		target = Fragment("{{}} WITH (FORCE)", target)
+	}
+	_, err := Native("admin.drop-database", Command, OnPool, "DROP DATABASE {{}}", target).Exec(ctx, db)
+	return err
+}
+
 // DumpOptions selects the contents and encoding of a single-database dump.
 // The zero value writes schema and data as plain SQL.
 type DumpOptions struct {
@@ -69,6 +101,24 @@ type DumpOptions struct {
 // For writers other than *os.File, cancellation must also unblock any
 // outstanding Write call before DumpDatabase can return.
 func DumpDatabase(ctx context.Context, databaseURL string, out io.Writer, opts DumpOptions) error {
+	return DumpDatabaseWithExclusions(ctx, databaseURL, out, opts, DumpExclusions{})
+}
+
+// DumpExclusions selects the pg_dump metadata switches. Owner suppresses
+// ownership commands in plain SQL only. Custom archives retain owners and
+// require pg_restore --no-owner when restoring under a different role.
+type DumpExclusions struct {
+	Owner          bool
+	Privileges     bool
+	Comments       bool
+	SecurityLabels bool
+	Publications   bool
+	Subscriptions  bool
+}
+
+// DumpDatabaseWithExclusions streams a dump with the selected metadata
+// exclusions. The writer, error and cancellation contracts match DumpDatabase.
+func DumpDatabaseWithExclusions(ctx context.Context, databaseURL string, out io.Writer, opts DumpOptions, exclude DumpExclusions) error {
 	if v := reflect.ValueOf(out); out == nil || (v.Kind() == reflect.Pointer && v.IsNil()) {
 		return fmt.Errorf("%w: a dump writer is required", mink.ErrInvalidQuery)
 	}
@@ -78,6 +128,21 @@ func DumpDatabase(ctx context.Context, databaseURL string, out io.Writer, opts D
 	}
 	if opts.CustomFormat {
 		args = append(args, "--format=custom")
+	}
+	for _, flag := range []struct {
+		enabled bool
+		name    string
+	}{
+		{exclude.Owner, "--no-owner"},
+		{exclude.Privileges, "--no-privileges"},
+		{exclude.Comments, "--no-comments"},
+		{exclude.SecurityLabels, "--no-security-labels"},
+		{exclude.Publications, "--no-publications"},
+		{exclude.Subscriptions, "--no-subscriptions"},
+	} {
+		if flag.enabled {
+			args = append(args, flag.name)
+		}
 	}
 	// Pass file descriptors directly to pg_dump. Otherwise os/exec waits
 	// for its copying goroutine even if a stalled pipe outlives the child.

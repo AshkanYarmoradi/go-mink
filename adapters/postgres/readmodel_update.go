@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	mink "go-mink.dev"
@@ -60,6 +61,7 @@ func (r *PostgresRepository[T]) updateWhere(ctx context.Context, exec dbExecutor
 }
 
 // UpdateMany atomically patches all matching rows and returns the affected count.
+// Set and SetIfNull accept TransactionTime and WallTime on timestamptz fields.
 func (r *PostgresRepository[T]) UpdateMany(ctx context.Context, guard mink.Predicate, changes ...mink.Assignment) (int64, error) {
 	return r.updateMatching(ctx, r.db, nil, guard, changes)
 }
@@ -71,15 +73,8 @@ func (tr *TxRepository[T]) UpdateMany(ctx context.Context, guard mink.Predicate,
 
 // ValidateUpdate checks a predicate and its assignments without executing SQL.
 func (r *PostgresRepository[T]) ValidateUpdate(guard mink.Predicate, changes ...mink.Assignment) error {
-	key, err := r.singleKey()
-	if err != nil {
-		return err
-	}
-	_, set, err := mink.PreparePredicateUpdate[T](key, guard, changes)
-	if err != nil {
-		return err
-	}
-	return r.validateComputed(set)
+	_, _, err := r.buildUpdate(nil, guard, changes)
+	return err
 }
 
 // ValidateUpdate checks a proposed update without using the transaction.
@@ -92,7 +87,9 @@ func (r *PostgresRepository[T]) buildUpdate(id *string, guard mink.Predicate, ch
 	if err != nil {
 		return "", nil, err
 	}
-	where, set, err := mink.PreparePredicateUpdate[T](key, guard, changes)
+	patch := slices.Clone(changes)
+	maskClocks(patch)
+	where, set, err := mink.PreparePredicateUpdate[T](key, guard, patch)
 	if err != nil {
 		return "", nil, err
 	}
@@ -101,7 +98,11 @@ func (r *PostgresRepository[T]) buildUpdate(id *string, guard mink.Predicate, ch
 	}
 	args := make(parameters, 0, len(set)+2)
 	bind := args.bind
-	assignments := renderAssignments(set, "", bind)
+	restoreClocks(set, changes)
+	assignments, err := renderPatch(set, r.modelType, "", bind)
+	if err != nil {
+		return "", nil, err
+	}
 	var condition string
 	if id != nil {
 		condition = quoteIdentifier(key) + " = " + bind(*id) + " AND "
@@ -112,14 +113,6 @@ func (r *PostgresRepository[T]) buildUpdate(id *string, guard mink.Predicate, ch
 		quoteQualifiedTable(r.config.schema, r.config.tableName),
 		strings.Join(assignments, ", "), condition)
 	return query, args, nil
-}
-
-func renderAssignments(set []mink.Assignment, qualifier string, bind func(any) string) []string {
-	assignments := make([]string, len(set))
-	for i, a := range set {
-		assignments[i] = renderAssignment(a, qualifier, bind)
-	}
-	return assignments
 }
 
 func renderAssignment(a mink.Assignment, qualifier string, bind func(any) string) string {

@@ -186,26 +186,34 @@ func (s Statement) Exec(ctx context.Context, handle any, args ...any) (result sq
 	if !s.privileged {
 		return db.ExecContext(ctx, s.query.text, args...)
 	}
-	tx, supplied := db.(*sql.Tx)
-	if !supplied {
-		tx, err = db.(beginner).BeginTx(ctx, nil)
-		if err != nil {
-			return nil, err
+	err = withPrivilegedTx(ctx, db, func(tx *sql.Tx) error {
+		if shape == Script {
+			return executeMigrationSQL(ctx, tx, s.query.text)
 		}
-		defer func() { _ = tx.Rollback() }()
-	}
-	if shape == Script {
-		err = executeMigrationSQL(ctx, tx, s.query.text)
-	} else {
 		result, err = tx.ExecContext(ctx, s.query.text, args...)
-	}
-	if err == nil && !supplied {
-		err = Commit(tx)
-	}
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
 	return result, nil
+}
+
+// db must come from statementHandle. Leave a caller's transaction open even
+// on failure, and commit standalone operations only after checking results.
+func withPrivilegedTx(ctx context.Context, db dbExecutor, run func(*sql.Tx) error) error {
+	if tx, supplied := db.(*sql.Tx); supplied {
+		return run(tx)
+	}
+	tx, err := db.(beginner).BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := run(tx); err != nil {
+		return err
+	}
+	return Commit(tx)
 }
 
 // Row holds the first result of a One statement. Always call Scan.

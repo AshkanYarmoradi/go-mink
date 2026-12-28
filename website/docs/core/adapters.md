@@ -37,6 +37,7 @@ final value. It follows the built-in metrics and tracing wrappers.
 | `mink.CheckpointStore` for the projection engine | Implemented directly | Use `memory.NewCheckpointStore()` separately |
 | `EventInventoryAdapter` | Repeatable-read snapshot with optional writer exclusion | Uses the subscription fallback in the core |
 | `EventRewriteAdapter` | Updates a stored event by stream and version | Replaces the stored payload and metadata |
+| `ConditionalEventRewriteAdapter` | Checks JSONB payload equality during the update | Compares payload bytes under the write lock |
 | `JSONDataAdapter` | Requires JSON | Accepts raw bytes |
 | `OutboxAppender` | One transaction with a PostgreSQL outbox | In-process synchronization |
 | `TransactionalAdapter` | Unimplemented | Unimplemented |
@@ -229,9 +230,11 @@ borrower stops its health worker and keeps the pool available. Calls to
 validated before worker startup.
 
 `Initialize` runs the core schema statements in sequence. It does not initialize
-sibling stores or run application migrations. The adapter's `ServerReady`,
-`CreateDatabase` and `DumpDatabase` package functions are PostgreSQL
-administration tools outside the event-store contract.
+sibling stores or run application migrations. The adapter's
+[administration functions](../guide/cli.md#go-api) cover server readiness,
+standalone database creation and removal, and dumps. Transaction-local
+timeouts and [consistent table copies](../guide/cli.md#consistent-table-copies)
+also belong to PostgreSQL. These functions are outside the event-store contract.
 
 ## MongoDB Adapter
 

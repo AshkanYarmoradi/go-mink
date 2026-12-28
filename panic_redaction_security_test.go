@@ -35,6 +35,25 @@ type redactionRuntimeError struct{ payload string }
 func (e redactionRuntimeError) Error() string { return "custom runtime error: " + e.payload }
 func (e redactionRuntimeError) RuntimeError() {}
 
+// causeRuntimePanic raises a real runtime.Error without user data. On
+// Windows a deliberate access violation can terminate the test process
+// before Go can recover it. Closing a nil channel stays inside the runtime.
+func causeRuntimePanic() string {
+	if runtime.GOOS == "windows" {
+		var ch chan struct{}
+		close(ch)
+	}
+	var o *redactionOrder
+	return o.Card
+}
+
+func runtimePanicMessage() string {
+	if runtime.GOOS == "windows" {
+		return "close of nil channel"
+	}
+	return "invalid memory address or nil pointer dereference"
+}
+
 // triggerRuntimePanic performs fn and returns the recovered runtime panic value.
 func triggerRuntimePanic(t *testing.T, fn func()) (recovered interface{}) {
 	t.Helper()
@@ -91,10 +110,7 @@ func (l *panicArgsLogger) has(msg string) bool {
 // =============================================================================
 
 func TestPanicValueSummary(t *testing.T) {
-	nilDeref := triggerRuntimePanic(t, func() {
-		var o *redactionOrder
-		_ = o.Card
-	})
+	fault := triggerRuntimePanic(t, func() { causeRuntimePanic() })
 	outOfRange := triggerRuntimePanic(t, func() {
 		s := []string{redactionSecret}
 		i := len(s)
@@ -153,9 +169,9 @@ func TestPanicValueSummary(t *testing.T) {
 			notContains: []string{redactionSecret, "custom runtime error"},
 		},
 		{
-			name:     "nil dereference keeps type and message",
-			value:    nilDeref,
-			contains: []string{"runtime.", "invalid memory address or nil pointer dereference"},
+			name:     "runtime panic keeps type and message",
+			value:    fault,
+			contains: []string{"runtime.", runtimePanicMessage()},
 		},
 		{
 			name:        "index out of range keeps type and message",
@@ -209,11 +225,8 @@ func TestPanicValueSummary(t *testing.T) {
 }
 
 func TestIsRuntimePackageType(t *testing.T) {
-	nilDeref := triggerRuntimePanic(t, func() {
-		var o *redactionOrder
-		_ = o.Card
-	})
-	re, ok := nilDeref.(error)
+	fault := triggerRuntimePanic(t, func() { causeRuntimePanic() })
+	re, ok := fault.(error)
 	require.True(t, ok)
 
 	assert.Contains(t, PanicValueSummary(re), re.Error(), "a runtime package error keeps its message")
@@ -291,10 +304,7 @@ func TestPanicValueSummary_NeverPanics(t *testing.T) {
 // =============================================================================
 
 func TestPanicError_Error_NeverPrintsMoreThanSummary(t *testing.T) {
-	nilDeref := triggerRuntimePanic(t, func() {
-		var o *redactionOrder
-		_ = o.Card
-	})
+	fault := triggerRuntimePanic(t, func() { causeRuntimePanic() })
 
 	tests := []struct {
 		name        string
@@ -321,8 +331,8 @@ func TestPanicError_Error_NeverPrintsMoreThanSummary(t *testing.T) {
 		},
 		{
 			name:     "runtime error keeps its message",
-			err:      NewPanicError("CreateOrder", nilDeref, ""),
-			contains: []string{"nil pointer dereference"},
+			err:      NewPanicError("CreateOrder", fault, ""),
+			contains: []string{runtimePanicMessage()},
 		},
 		{
 			name:        "retained summary wins over a raw string value",
@@ -412,8 +422,7 @@ func TestRecoveryMiddleware_DefaultValue_StringPanicIsRedacted(t *testing.T) {
 
 func TestRecoveryMiddleware_DefaultValue_RuntimeErrorKeepsMessage(t *testing.T) {
 	handler := func(ctx context.Context, cmd Command) (CommandResult, error) {
-		var o *redactionOrder
-		return NewSuccessResult(o.ID, 0), nil // nil dereference
+		return NewSuccessResult(causeRuntimePanic(), 0), nil
 	}
 
 	result, err := RecoveryMiddleware()(handler)(context.Background(), middlewareTestCommand{Value: redactionSecret})
@@ -424,9 +433,9 @@ func TestRecoveryMiddleware_DefaultValue_RuntimeErrorKeepsMessage(t *testing.T) 
 
 	value, ok := panicErr.Value.(string)
 	require.True(t, ok, "a runtime error is still recorded as its summary string")
-	assert.Contains(t, value, "invalid memory address or nil pointer dereference")
+	assert.Contains(t, value, runtimePanicMessage())
 	assert.Contains(t, value, "runtime.")
-	assert.Contains(t, err.Error(), "invalid memory address or nil pointer dereference",
+	assert.Contains(t, err.Error(), runtimePanicMessage(),
 		"runtime error messages carry no user data and stay in the error")
 	assert.NotContains(t, err.Error(), redactionSecret)
 }
@@ -502,8 +511,7 @@ func TestRecoveryMiddleware_WithPanicValueCapture_StringPanic(t *testing.T) {
 
 func TestRecoveryMiddleware_WithPanicValueCapture_RuntimeError(t *testing.T) {
 	handler := func(ctx context.Context, cmd Command) (CommandResult, error) {
-		var o *redactionOrder
-		return NewSuccessResult(o.ID, 0), nil
+		return NewSuccessResult(causeRuntimePanic(), 0), nil
 	}
 
 	_, err := RecoveryMiddlewareWithOptions(WithPanicValueCapture())(handler)(context.Background(), middlewareTestCommand{})
@@ -512,8 +520,8 @@ func TestRecoveryMiddleware_WithPanicValueCapture_RuntimeError(t *testing.T) {
 
 	re, ok := panicErr.Value.(error)
 	require.True(t, ok, "the raw runtime.Error is kept, got %T", panicErr.Value)
-	assert.Contains(t, re.Error(), "nil pointer dereference")
-	assert.Contains(t, err.Error(), "nil pointer dereference")
+	assert.Contains(t, re.Error(), runtimePanicMessage())
+	assert.Contains(t, err.Error(), runtimePanicMessage())
 }
 
 func TestRecoveryMiddleware_WithPanicValueCapture_AndCommandCapture(t *testing.T) {
@@ -613,10 +621,9 @@ func TestProjectionEngine_applyInline_PanicValueRedacted(t *testing.T) {
 		{
 			name: "runtime error keeps its message",
 			panicWith: func(e StoredEvent) interface{} {
-				var o *redactionOrder
-				return o.Card
+				return causeRuntimePanic()
 			},
-			wantInErr: "invalid memory address or nil pointer dereference",
+			wantInErr: runtimePanicMessage(),
 		},
 	}
 	for _, tt := range tests {
@@ -742,7 +749,7 @@ func TestProjectionEngine_deliverLiveEvent_RuntimeErrorKeepsMessage(t *testing.T
 	logger := &panicArgsLogger{}
 	engine.logger = logger
 
-	projection := &nilDerefLiveProjection{LiveProjectionBase: NewLiveProjectionBase("LiveNilDeref", true, "ProjectionTestEvent")}
+	projection := &runtimeFaultLiveProjection{LiveProjectionBase: NewLiveProjectionBase("LiveRuntimeFault", true, "ProjectionTestEvent")}
 	worker := &liveProjectionWorker{projection: projection}
 
 	require.NotPanics(t, func() {
@@ -750,17 +757,16 @@ func TestProjectionEngine_deliverLiveEvent_RuntimeErrorKeepsMessage(t *testing.T
 	})
 	logs := logger.all()
 	assert.Contains(t, logs, "Live projection panicked")
-	assert.Contains(t, logs, "invalid memory address or nil pointer dereference")
+	assert.Contains(t, logs, runtimePanicMessage())
 	assert.NotContains(t, logs, redactionSecret)
 }
 
-type nilDerefLiveProjection struct {
+type runtimeFaultLiveProjection struct {
 	LiveProjectionBase
 }
 
-func (p *nilDerefLiveProjection) OnEvent(_ context.Context, _ StoredEvent) {
-	var o *redactionOrder
-	_ = o.Card
+func (p *runtimeFaultLiveProjection) OnEvent(_ context.Context, _ StoredEvent) {
+	causeRuntimePanic()
 }
 
 // =============================================================================

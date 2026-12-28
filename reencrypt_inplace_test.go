@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go-mink.dev/adapters"
 	"go-mink.dev/adapters/memory"
 	"go-mink.dev/encryption/local"
 )
@@ -43,6 +44,32 @@ func reencConfig(p *local.Provider) *FieldEncryptionConfig {
 		WithDefaultKeyID("k"),
 		WithEncryptedFields("reencEvent", "name"),
 	)
+}
+
+func TestReEncryptStreamInPlace_LegacyAdapter(t *testing.T) {
+	ctx := t.Context()
+	adapter := memory.NewAdapter()
+	legacy := struct {
+		adapters.EventStoreAdapter
+		adapters.EventRewriteAdapter
+	}{adapter, adapter}
+	const stream = "User-legacy"
+	plain := New(legacy)
+	plain.RegisterEvents(reencEvent{})
+	require.NoError(t, plain.Append(ctx, stream, []any{reencEvent{UserID: "u", Name: "legacy"}}))
+	config := WithFieldEncryption(reencConfig(newReencProvider(t)))
+	strict := New(legacy, config, WithRequiredConditionalRewrites())
+	count, keys, err := strict.ReEncryptStreamInPlace(ctx, stream)
+	require.ErrorIs(t, err, ErrRewriteNotSupported)
+	require.Zero(t, count)
+	require.Empty(t, keys)
+
+	// A caller that excludes other writers can still use the legacy path.
+	enc := New(legacy, config)
+	count, keys, err = enc.ReEncryptStreamInPlace(ctx, stream)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+	require.Equal(t, []string{"k"}, keys)
 }
 
 func TestReEncryptStreamInPlace(t *testing.T) {

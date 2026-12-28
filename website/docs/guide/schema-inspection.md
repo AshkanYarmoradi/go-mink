@@ -68,7 +68,40 @@ commit, rollback and retry responsibility. Treat a query or decoding error
 as a failed verification. Wrapped driver errors remain available through
 `errors.As`.
 
-## Interpret the result
+## Inspect role-visible columns and other PostgreSQL relations
+
+`postgres.InspectCatalog` resolves physical names in one statement on the
+supplied pool, connection, transaction or verifier handle. It includes views,
+sequences and indexes. Missing relations are omitted. Use `Kind` to check the
+PostgreSQL `pg_class.relkind` code when the kind matters.
+
+```go
+catalog, err := postgres.InspectCatalog(ctx, tx, "catalog", "items", "by_label")
+if err != nil {
+    return err
+}
+items := catalog["items"]
+label, visible := items.VisibleColumns["label"]
+idx := catalog["by_label"]
+if !visible || !label.Nullable || !items.Constraints["label_format"] ||
+    idx.Kind != "i" || !slices.Equal(idx.KeyNames, []string{"lower", "id"}) {
+    return fmt.Errorf("incomplete item catalog")
+}
+```
+
+`VisibleColumns` follows `information_schema.columns`, including the current
+role's privileges. `Constraints` maps each name to its validation state.
+`KeyNames` reports the index's own ordered attribute names, including
+expression labels and excluding `INCLUDE` columns. An expression label alone
+cannot establish the expression's meaning. Use `InspectSchema` for base
+column names, uniqueness, partial-index flags and validity.
+
+For a single existence check, `postgres.RelationExists(ctx, tx, name)`
+binds a PostgreSQL relation spelling to `to_regclass`. Unqualified names
+follow the connection's `search_path`. Any relation kind counts. A missing
+relation returns `false, nil`. Malformed names can return a server error.
+
+## Interpret the InspectSchema result
 
 - Supply the exact schema and at least one table name separately. Names are
   bound as data and do not resolve through `search_path` or `WithSchema`.
