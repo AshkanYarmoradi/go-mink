@@ -149,6 +149,38 @@ func TestBudgetAndLockScope(t *testing.T) {
 	require.ElementsMatch(t, []int{2, 3, 4}, successes)
 }
 
+func TestGroupedParameters(t *testing.T) {
+	ctx, db, schema := fixture(t)
+	_, err := db.ExecContext(ctx, "CREATE TABLE "+schema+`.items(data jsonb, at timestamptz);
+		INSERT INTO `+schema+`.items VALUES
+		('{"kind":"a"}', '2020-01-01 10:03Z'),
+		('{"kind":"a"}', '2020-01-01 10:25Z'),
+		('{"kind":"b"}', '2020-01-01 10:42Z')`)
+	require.NoError(t, err)
+	items := Table(schema, "items", "i")
+	kind := items.Col("data").JSONText("kind")
+	hour := DateBin(3600, items.Col("at"), time.Unix(0, 0).UTC())
+	q := Query{
+		From: items, Columns: []Expr{Coalesce(kind, Value("unknown")), hour, Count()},
+		GroupBy: []Expr{kind, hour}, Order: []Order{Asc(kind), Desc(hour)},
+	}
+	rows, err := q.Rows(ctx, db)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	for i, want := range []string{"a", "b"} {
+		require.True(t, rows.Next())
+		var label string
+		var at time.Time
+		var count int
+		require.NoError(t, rows.Scan(&label, &at, &count))
+		require.Equal(t, want, label)
+		require.Equal(t, 2-i, count)
+		require.Equal(t, time.Date(2020, 1, 1, 10, 0, 0, 0, time.UTC), at.UTC())
+	}
+	require.False(t, rows.Next())
+	require.NoError(t, rows.Err())
+}
+
 func TestOrderedProjection(t *testing.T) {
 	ctx, db, _ := fixture(t)
 	input := OrderedText("items", []string{"雪_%", "two", "雪_%"})

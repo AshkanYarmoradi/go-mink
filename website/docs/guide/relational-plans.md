@@ -116,6 +116,19 @@ resolves physical fields, constraints, operand types, nulls and
 overflow. Bind data through `Value`. Keep plan inputs unchanged during
 execution.
 
+For a parameterized group key, build the expression once and reuse it in
+`Columns`, `GroupBy` and `Order`. PostgreSQL compares parameter positions
+when checking a grouped projection. Constructing another expression with
+the same input value creates a separate parameter.
+
+```go
+kind := items.Col("data").JSONText("kind")
+byKind := rel.Query{
+    From: items, Columns: []rel.Expr{kind, rel.Count()},
+    GroupBy: []rel.Expr{kind}, Order: []rel.Order{rel.Asc(kind)},
+}
+```
+
 Invalid plans match `mink.ErrInvalidQuery`. Unsupported handles match
 `postgres.ErrStatementHandle`. Check driver errors with `errors.As`
 and cancellation with `errors.Is`. Use the adapter package directly

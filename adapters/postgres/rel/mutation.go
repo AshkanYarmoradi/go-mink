@@ -61,12 +61,12 @@ func (m Mutation) OnConflict(keys []string, guard Expr, sets ...Assignment) Muta
 
 // Excluded references the proposed row in a conflict update.
 func Excluded(name string) Expr {
-	return Expr{func(c *compiler) string {
+	return newExpr(func(c *compiler) string {
 		if c.conflict == nil {
 			return c.invalid("excluded outside conflict update")
 		}
 		return "EXCLUDED." + c.name(name)
-	}}
+	})
 }
 
 // Returning selects the persisted columns of the affected rows in order.
@@ -114,7 +114,7 @@ func (c *compiler) onConflict(f *conflict, target *source) string {
 	}
 	sql := " ON CONFLICT (" + c.names(f.keys) + ") DO "
 	if len(f.sets) == 0 {
-		if f.guard.build != nil {
+		if f.guard.node != nil {
 			return c.invalid("guard without conflict update")
 		}
 		return sql + "NOTHING"
@@ -122,7 +122,7 @@ func (c *compiler) onConflict(f *conflict, target *source) string {
 	c.conflict = target
 	defer func() { c.conflict = nil }()
 	sql += "UPDATE" + c.assignments(f.sets)
-	if f.guard.build != nil {
+	if f.guard.node != nil {
 		sql += " WHERE " + c.expr(f.guard)
 	}
 	return sql

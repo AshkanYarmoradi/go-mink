@@ -28,12 +28,12 @@ func Table(schema, name, alias string) Source {
 
 // Col references one exact column of this source.
 func (s Source) Col(name string) Expr {
-	return Expr{func(c *compiler) string {
+	return newExpr(func(c *compiler) string {
 		if s.data == nil || c.scope[s.data.alias] != s.data || (s.data.names != nil && !slices.Contains(s.data.names, name)) {
 			return c.invalid("unknown column source")
 		}
 		return c.name(s.data.alias) + "." + c.name(name)
-	}}
+	})
 }
 
 // Columns returns references in scan order.
@@ -101,17 +101,19 @@ func (c *compiler) order(orders []Order) string {
 // RowNumber ranks rows within each partition. Include a tie-breaker in order.
 func RowNumber(partition Expr, order ...Order) Expr {
 	order = slices.Clone(order)
-	return Expr{func(c *compiler) string {
+	return newExpr(func(c *compiler) string {
 		if c.locking {
 			return c.invalid("cannot lock a window projection")
 		}
 		return "row_number() OVER (PARTITION BY " + c.expr(partition) + c.order(order) + ")"
-	}}
+	})
 }
 
 // Query projects explicit columns in one statement. Limit zero means unbounded.
 // ForUpdate locks only the base table and requires a transaction on reads.
 // SkipLocked excludes unavailable rows from that selection.
+// Reuse the same Expr in GroupBy, Columns and Order for parameterized
+// group keys so that PostgreSQL sees identical parameter references.
 type Query struct {
 	From                  Source
 	Columns               []Expr
@@ -125,12 +127,12 @@ type Query struct {
 
 // Scalar embeds one column as a subquery. PostgreSQL reports multiple rows.
 func Scalar(q Query) Expr {
-	return Expr{func(c *compiler) string {
+	return newExpr(func(c *compiler) string {
 		if len(q.Columns) != 1 {
 			return c.invalid("expected one projected column")
 		}
 		return "(" + c.selectQuery(q, nil) + ")"
-	}}
+	})
 }
 
 // Exists tests a correlated query without multiplying outer rows.
@@ -138,7 +140,7 @@ func Exists(q Query) Expr {
 	if len(q.Columns) == 0 {
 		q.Columns = []Expr{fixed("1")}
 	}
-	return Expr{func(c *compiler) string { return "EXISTS (" + c.selectQuery(q, nil) + ")" }}
+	return newExpr(func(c *compiler) string { return "EXISTS (" + c.selectQuery(q, nil) + ")" })
 }
 
 func (c *compiler) enter(s Source) string {
@@ -203,13 +205,13 @@ func (c *compiler) selectQuery(q Query, change *source) string {
 	if c.err != nil {
 		return ""
 	}
-	if c.depth >= 96 {
+	if c.depth >= maxPlanDepth {
 		return c.invalid("plan nesting exceeds limit")
 	}
 	c.depth++
-	locked := c.locking
-	c.locking = q.ForUpdate
-	defer func() { c.locking = locked }()
+	locked, groups := c.locking, c.groups
+	c.locking, c.groups = q.ForUpdate, nil
+	defer func() { c.locking, c.groups = locked, groups }()
 	prev := c.scope
 	c.scope = maps.Clone(prev)
 	if c.scope == nil {
@@ -230,9 +232,15 @@ func (c *compiler) selectQuery(q Query, change *source) string {
 		from.WriteString(j.kind + c.from(j.table, j.kind == " LEFT JOIN LATERAL ", nil))
 		from.WriteString(" ON " + c.expr(j.on))
 	}
+	if len(q.GroupBy) > 0 {
+		c.groups = make(map[Expr]groupKey, len(q.GroupBy))
+		for _, key := range q.GroupBy {
+			c.groups[key] = groupKey{}
+		}
+	}
 	var b strings.Builder
 	b.WriteString("SELECT " + c.list(q.Columns, ", ") + from.String())
-	if q.Where.build != nil {
+	if q.Where.node != nil {
 		b.WriteString(" WHERE " + c.expr(q.Where))
 	}
 	if len(q.GroupBy) > 0 {

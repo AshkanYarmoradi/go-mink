@@ -59,6 +59,52 @@ func TestPlansBindValuesAndScopeAliases(t *testing.T) {
 	require.Equal(t, []any{1, literal, literal, "x", "y", 10}, c.args)
 }
 
+func TestGroupKeyBindingsAreLocalToEachSelect(t *testing.T) {
+	items := Table("", "items", "i")
+	key := items.Col("data").JSONText("kind")
+	other := Value("kind")
+	q := Query{
+		From:    items,
+		Columns: []Expr{key, Scalar(Query{Columns: []Expr{key}}), Count()},
+		Where:   key.Ne(other), GroupBy: []Expr{key}, Order: []Order{Desc(key)},
+	}
+	c := new(compiler)
+	query := c.selectQuery(q, nil)
+	require.NoError(t, c.err)
+	require.Equal(t, []any{"kind", "kind", "kind"}, c.args)
+	require.Equal(t, 4, strings.Count(query, "$1::text"))
+	require.Contains(t, query, `(SELECT ("i"."data" ->> $2::text))`)
+	require.Contains(t, query, "<> $3")
+	require.Nil(t, c.groups)
+
+	// A non-lateral derived table cannot borrow a cached outer reference.
+	d := Derived("d", Query{Columns: []Expr{key}}, "label")
+	q.Columns[1] = Scalar(Query{From: d, Columns: d.Columns("label")})
+	c = new(compiler)
+	c.selectQuery(q, nil)
+	require.ErrorIs(t, c.err, mink.ErrInvalidQuery)
+}
+
+func TestGroupKeysRespectExpressionBudget(t *testing.T) {
+	key := Value(1).Add(Value(2))
+	q := Query{Columns: []Expr{key}, GroupBy: []Expr{key}}
+	c := compiler{nodes: 131072 - 5}
+	c.selectQuery(q, nil)
+	require.ErrorIs(t, c.err, mink.ErrInvalidQuery)
+}
+
+func TestGroupKeysRespectDepthLimit(t *testing.T) {
+	key := Value(true)
+	q := Query{Columns: []Expr{Count()}}
+	for range maxPlanDepth {
+		q.GroupBy = append(q.GroupBy, key)
+		key = Not(key)
+	}
+	c := new(compiler)
+	c.selectQuery(q, nil)
+	require.ErrorIs(t, c.err, mink.ErrInvalidQuery)
+}
+
 func TestRejectMalformedPlansBeforeExecution(t *testing.T) {
 	a := Table("", "one", "a")
 	b := Table("", "two", "b")

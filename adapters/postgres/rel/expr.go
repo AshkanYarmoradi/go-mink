@@ -15,15 +15,33 @@ import (
 )
 
 // Expr is an opaque scalar expression. Its zero value omits an optional filter.
-type Expr struct{ build func(*compiler) string }
+type Expr struct{ node *expression }
+
+type expression struct{ build func(*compiler) string }
+
+func newExpr(build func(*compiler) string) Expr {
+	return Expr{node: &expression{build: build}}
+}
+
+const maxPlanDepth = 96
+
+// A grouped expression must use the same parameter numbers wherever it
+// appears in this SELECT. Keep its expansion cost in the plan budget.
+type groupKey struct {
+	sql      string
+	children int
+	height   int // deepest descendant relative to the group key
+}
 
 type compiler struct {
 	args     []any
+	groups   map[Expr]groupKey
 	err      error
 	scope    map[string]*source
 	conflict *source
 	locked   bool
 	depth    int
+	deepest  int
 	nodes    int
 	locking  bool
 	ctes     map[string]bool
@@ -70,19 +88,32 @@ func (c *compiler) expr(e Expr) string {
 		return ""
 	}
 	// Bound shared subexpressions as well as cyclic plans.
-	c.nodes++
+	key, grouped := c.groups[e]
+	c.nodes += 1 + key.children
 	if c.nodes > 131072 {
 		return c.invalid("expression budget exceeded")
 	}
-	if e.build == nil {
+	if e.node == nil {
 		return c.invalid("missing expression")
 	}
-	if c.depth >= 96 {
+	if c.depth+key.height >= maxPlanDepth {
 		return c.invalid("plan nesting exceeds limit")
 	}
+	c.deepest = max(c.deepest, c.depth+key.height)
+	if key.sql != "" {
+		return key.sql
+	}
+	before, outer := c.nodes, c.deepest
+	if grouped {
+		c.deepest = c.depth
+	}
 	c.depth++
-	text := e.build(c)
+	text := e.node.build(c)
 	c.depth--
+	if grouped {
+		c.groups[e] = groupKey{sql: text, children: c.nodes - before, height: c.deepest - c.depth}
+		c.deepest = max(c.deepest, outer)
+	}
 	return text
 }
 
@@ -97,17 +128,17 @@ func (c *compiler) list(exprs []Expr, sep string) string {
 	return strings.Join(parts, sep)
 }
 
-func fixed(s string) Expr { return Expr{func(*compiler) string { return s }} }
+func fixed(s string) Expr { return newExpr(func(*compiler) string { return s }) }
 func wrap(before string, e Expr, after string) Expr {
-	return Expr{func(c *compiler) string { return before + c.expr(e) + after }}
+	return newExpr(func(c *compiler) string { return before + c.expr(e) + after })
 }
 func combine(before, sep, after string, values ...Expr) Expr {
 	values = slices.Clone(values)
-	return Expr{func(c *compiler) string { return before + c.list(values, sep) + after }}
+	return newExpr(func(c *compiler) string { return before + c.list(values, sep) + after })
 }
 
 // Value binds data as a driver parameter. Use IsNull to test SQL nulls.
-func Value(data any) Expr { return Expr{func(c *compiler) string { return c.bind(data) }} }
+func Value(data any) Expr { return newExpr(func(c *compiler) string { return c.bind(data) }) }
 
 // Null is the SQL null literal.
 func Null() Expr { return fixed("NULL") }
@@ -205,22 +236,22 @@ func CalendarDays(days int) Expr { return wrap("make_interval(days => ", Value(d
 
 // DateBin aligns a timestamp to a fixed number of seconds from origin.
 func DateBin(seconds int, at Expr, origin time.Time) Expr {
-	return Expr{func(c *compiler) string {
+	return newExpr(func(c *compiler) string {
 		if seconds <= 0 {
 			return c.invalid("nonpositive window")
 		}
 		return c.expr(combine("date_bin(", ", ", ")", Seconds(float64(seconds)), at, Timestamp(Value(origin))))
-	}}
+	})
 }
 
 // Computed sets and ranks have no lockable base row in this query.
 func unlocked(e Expr) Expr {
-	return Expr{func(c *compiler) string {
+	return newExpr(func(c *compiler) string {
 		if c.locking {
 			return c.invalid("cannot lock an aggregate or window projection")
 		}
 		return c.expr(e)
-	}}
+	})
 }
 
 // Count counts all input rows.
@@ -247,7 +278,7 @@ type Branch struct{ When, Then Expr }
 // Case evaluates branches in order and returns otherwise when none match.
 func Case(otherwise Expr, branches ...Branch) Expr {
 	branches = slices.Clone(branches)
-	return Expr{func(c *compiler) string {
+	return newExpr(func(c *compiler) string {
 		if len(branches) == 0 {
 			return c.invalid("empty case")
 		}
@@ -257,5 +288,5 @@ func Case(otherwise Expr, branches ...Branch) Expr {
 			b.WriteString(" WHEN " + c.expr(br.When) + " THEN " + c.expr(br.Then))
 		}
 		return b.String() + " ELSE " + c.expr(otherwise) + " END"
-	}}
+	})
 }
