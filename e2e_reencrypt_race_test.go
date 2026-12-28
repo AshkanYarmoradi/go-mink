@@ -56,7 +56,7 @@ func TestReEncryptStreamInPlace_PostgresConcurrentRedaction(t *testing.T) {
 		mink.WithEncryptedFields("Registered", "name.first", "name"),
 	))
 	adapter := &pausedBackfill{pg.Adapter, make(chan struct{}), make(chan struct{})}
-	store := mink.New(adapter, encryption)
+	store := mink.New(adapter, encryption, mink.WithRequiredConditionalRewrites())
 	type outcome struct {
 		count int
 		keys  []string

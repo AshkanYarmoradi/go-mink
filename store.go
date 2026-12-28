@@ -26,6 +26,8 @@ type EventStore struct {
 	subjectTagger SubjectTagger          // nil by default — zero overhead when unused
 	subjectIndex  SubjectIndexWriter     // nil by default — zero overhead when unused
 
+	requireConditionalRewrites bool
+
 	// callerSubjectTags (WithCallerSubjectTags) merges caller-supplied $subjects tags
 	// with the tagger's output instead of letting the tagger's output replace them.
 	// Only consulted when a SubjectTagger is configured.
@@ -115,6 +117,13 @@ func WithFieldEncryption(config *FieldEncryptionConfig) Option {
 	return func(es *EventStore) {
 		es.encryption = config
 	}
+}
+
+// WithRequiredConditionalRewrites makes ReEncryptStreamInPlace reject a
+// backfill with ErrRewriteNotSupported if the configured adapter cannot
+// atomically guard the payload. Use it when other writers may redact events.
+func WithRequiredConditionalRewrites() Option {
+	return func(es *EventStore) { es.requireConditionalRewrites = true }
 }
 
 // WithSubjectTagger configures a tagger that records, at append time, which data
@@ -828,7 +837,8 @@ func (s *EventStore) EncryptStoredEvent(ctx context.Context, stored StoredEvent)
 // candidate stream in the index, which readers recheck against stored tags.
 // With a ConditionalEventRewriteAdapter a concurrent payload change stops
 // the backfill with ErrConcurrencyConflict. Rerun to reload the current data.
-// Serialize other in-place writers externally on adapters without that guard.
+// Use WithRequiredConditionalRewrites to reject adapters without that guard.
+// Otherwise serialize in-place writers externally on those adapters.
 // Returns the number of events re-encrypted and the distinct wrapping key ids used.
 // Requires an adapter implementing adapters.EventRewriteAdapter (else
 // ErrRewriteNotSupported); a no-op with zero overhead when no encryption is
@@ -841,11 +851,14 @@ func (s *EventStore) ReEncryptStreamInPlace(ctx context.Context, streamID string
 	if s.encryption == nil {
 		return 0, nil, nil
 	}
+	conditional, guarded := adapters.Resolve[adapters.ConditionalEventRewriteAdapter](s.adapter)
+	if s.requireConditionalRewrites && !guarded {
+		return 0, nil, fmt.Errorf("%w: conditional payload comparison required", ErrRewriteNotSupported)
+	}
 	events, err := s.LoadRaw(ctx, streamID, 0)
 	if err != nil {
 		return 0, nil, err
 	}
-	conditional, guarded := adapters.Resolve[adapters.ConditionalEventRewriteAdapter](s.adapter)
 	keySet := make(map[string]struct{})
 	n := 0
 	for _, ev := range events {
