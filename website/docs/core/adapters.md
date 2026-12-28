@@ -37,6 +37,7 @@ final value. It follows the built-in metrics and tracing wrappers.
 | `mink.CheckpointStore` for the projection engine | Implemented directly | Use `memory.NewCheckpointStore()` separately |
 | `EventInventoryAdapter` | Repeatable-read snapshot with optional writer exclusion | Uses the subscription fallback in the core |
 | `EventRewriteAdapter` | Updates a stored event by stream and version | Replaces the stored payload and metadata |
+| `ConditionalEventRewriteAdapter` | Checks JSONB payload equality during the update | Compares payload bytes under the write lock |
 | `JSONDataAdapter` | Requires JSON | Accepts raw bytes |
 | `OutboxAppender` | One transaction with a PostgreSQL outbox | In-process synchronization |
 | `TransactionalAdapter` | Unimplemented | Unimplemented |

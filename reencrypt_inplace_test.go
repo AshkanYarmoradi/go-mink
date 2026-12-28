@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go-mink.dev/adapters"
 	"go-mink.dev/adapters/memory"
 	"go-mink.dev/encryption/local"
 )
@@ -43,6 +44,24 @@ func reencConfig(p *local.Provider) *FieldEncryptionConfig {
 		WithDefaultKeyID("k"),
 		WithEncryptedFields("reencEvent", "name"),
 	)
+}
+
+func TestReEncryptStreamInPlace_LegacyAdapter(t *testing.T) {
+	ctx := t.Context()
+	adapter := memory.NewAdapter()
+	legacy := struct {
+		adapters.EventStoreAdapter
+		adapters.EventRewriteAdapter
+	}{adapter, adapter}
+	const stream = "User-legacy"
+	plain := New(legacy)
+	plain.RegisterEvents(reencEvent{})
+	require.NoError(t, plain.Append(ctx, stream, []any{reencEvent{UserID: "u", Name: "legacy"}}))
+	enc := New(legacy, WithFieldEncryption(reencConfig(newReencProvider(t))))
+	count, keys, err := enc.ReEncryptStreamInPlace(ctx, stream)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+	require.Equal(t, []string{"k"}, keys)
 }
 
 func TestReEncryptStreamInPlace(t *testing.T) {

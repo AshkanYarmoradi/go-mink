@@ -290,6 +290,19 @@ type EventRewriteAdapter interface {
 	RewriteEventData(ctx context.Context, streamID string, version int64, data []byte, metadata Metadata) error
 }
 
+// ConditionalEventRewriteAdapter protects in-place backfills from racing
+// payload changes. Adapters implementing only EventRewriteAdapter require
+// external coordination with redactions and other in-place writers.
+type ConditionalEventRewriteAdapter interface {
+	EventRewriteAdapter
+
+	// RewriteEventDataIfMatch atomically replaces data and metadata only
+	// while the stored payload still matches expectedData from Load. A
+	// missing or changed payload returns ErrConcurrencyConflict. Metadata
+	// alone is not part of this comparison.
+	RewriteEventDataIfMatch(ctx context.Context, streamID string, version int64, expectedData, data []byte, metadata Metadata) error
+}
+
 // SnapshotAdapter stores aggregate snapshots for faster loading.
 type SnapshotAdapter interface {
 	// SaveSnapshot stores a snapshot for the given stream.

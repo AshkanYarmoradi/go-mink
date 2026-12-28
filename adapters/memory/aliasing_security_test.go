@@ -178,6 +178,25 @@ func TestMemoryAdapter_SubscribeAll_LiveDeliveryIsDetachedPerSubscriber(t *testi
 	assert.Equal(t, aliasingOriginalSubject, e2.Metadata.Custom["$subjects"])
 }
 
+func TestMemoryAdapter_RewriteEventDataIfMatch(t *testing.T) {
+	adapter := NewAdapter()
+	appendAliasingFixture(t, adapter, "User-1")
+	ctx := t.Context()
+	expected := []byte(aliasingOriginalData)
+	redacted := []byte(`{}`)
+	require.NoError(t, adapter.RewriteEventDataIfMatch(ctx, "User-1", 1, expected, redacted, adapters.Metadata{}))
+	for _, stream := range []string{"User-1", "absent"} {
+		err := adapter.RewriteEventDataIfMatch(ctx, stream, 1, expected, expected, adapters.Metadata{})
+		require.ErrorIs(t, err, adapters.ErrConcurrencyConflict)
+	}
+	events, err := adapter.Load(ctx, "User-1", 0)
+	require.NoError(t, err)
+	require.Equal(t, redacted, events[0].Data)
+	global, err := adapter.LoadFromPosition(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, events, global)
+}
+
 func TestMemoryAdapter_RewriteEventData_DoesNotRetainCallerBuffers(t *testing.T) {
 	adapter := NewAdapter()
 	appendAliasingFixture(t, adapter, "User-1")

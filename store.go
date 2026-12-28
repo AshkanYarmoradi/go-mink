@@ -826,6 +826,9 @@ func (s *EventStore) EncryptStoredEvent(ctx context.Context, stored StoredEvent)
 // subject index is updated before each rewrite and repaired on already encrypted
 // events. Index failures stop the rewrite. A failed rewrite can leave an extra
 // candidate stream in the index, which readers recheck against stored tags.
+// With a ConditionalEventRewriteAdapter a concurrent payload change stops
+// the backfill with ErrConcurrencyConflict. Rerun to reload the current data.
+// Serialize other in-place writers externally on adapters without that guard.
 // Returns the number of events re-encrypted and the distinct wrapping key ids used.
 // Requires an adapter implementing adapters.EventRewriteAdapter (else
 // ErrRewriteNotSupported); a no-op with zero overhead when no encryption is
@@ -842,6 +845,7 @@ func (s *EventStore) ReEncryptStreamInPlace(ctx context.Context, streamID string
 	if err != nil {
 		return 0, nil, err
 	}
+	conditional, guarded := adapters.Resolve[adapters.ConditionalEventRewriteAdapter](s.adapter)
 	keySet := make(map[string]struct{})
 	n := 0
 	for _, ev := range events {
@@ -866,7 +870,13 @@ func (s *EventStore) ReEncryptStreamInPlace(ctx context.Context, streamID string
 		if err := s.indexRewrite(ctx, streamID, enc.Metadata); err != nil {
 			return n, sortedSet(keySet), err
 		}
-		if err := rw.RewriteEventData(ctx, streamID, ev.Version, enc.Data, convertMetadataToAdapter(enc.Metadata)); err != nil {
+		md := convertMetadataToAdapter(enc.Metadata)
+		if guarded {
+			err = conditional.RewriteEventDataIfMatch(ctx, streamID, ev.Version, ev.Data, enc.Data, md)
+		} else {
+			err = rw.RewriteEventData(ctx, streamID, ev.Version, enc.Data, md)
+		}
+		if err != nil {
 			return n, sortedSet(keySet), err
 		}
 		if k := GetEncryptionKeyID(enc.Metadata); k != "" {
