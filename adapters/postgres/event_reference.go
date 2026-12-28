@@ -42,6 +42,9 @@ type ReferencedEvent struct {
 // exclusive cursor. Zero limit returns no results. Only row versions older
 // than the current snapshot's xmin qualify. A concurrent rewrite may hide
 // even a low position, so these rows cannot advance a feed checkpoint.
+// Use a fresh read-only transaction for long-retained events. Once this
+// transaction has an XID, a negative age can also mean a child transaction
+// and is conservatively excluded. A reused 32-bit XID is ambiguous.
 //
 // Pass a PostgreSQL *sql.DB, *sql.Conn or caller-owned *sql.Tx. Any error
 // discards the result.
@@ -59,12 +62,19 @@ func (q EventReference) AuditAfter(ctx context.Context, handle any, after uint64
 	return events, nil
 }
 
+// A frozen tuple can retain an xmin more than 2^31 transactions old. In a
+// reader without an assigned XID, a visible tuple cannot be from the future,
+// so negative signed ages are historical. Convert xid8 directly to xid to
+// keep the low 32 bits after the first epoch.
+const auditHorizon = `(age(xmin) > age(pg_snapshot_xmin(pg_current_snapshot())::xid)
+        OR (pg_current_xact_id_if_assigned() IS NULL AND age(xmin) < 0))`
+
 func (q EventReference) statement(after uint64, limit int) (Statement, []any, error) {
 	if limit < 0 || (!q.TenantID && len(q.CustomKeys) == 0 && !q.QuotedData) || len(q.CustomKeys) > 65535 {
 		return Statement{}, nil, fmt.Errorf("%w: invalid event reference filters", mink.ErrInvalidQuery)
 	}
 	args := parameters{after}
-	filters := []SQLPart{Fragment("global_position > $1"), Fragment("age(xmin) > age(pg_snapshot_xmin(pg_current_snapshot())::text::xid)")}
+	filters := []SQLPart{Fragment("global_position > $1"), Fragment(auditHorizon)}
 	if q.EventType != "" {
 		filters = append(filters, Fragment("event_type = {{}}", args.part(q.EventType)))
 	}

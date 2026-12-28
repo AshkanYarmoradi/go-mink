@@ -38,6 +38,37 @@ func TestEventReferenceBindings(t *testing.T) {
 	require.ErrorIs(t, stmt.validate(Many, OnPool, len(args)), mink.ErrInvalidQuery)
 }
 
+func TestAuditHorizonAcrossEpochs(t *testing.T) {
+	db := getTestDBWithCleanup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	var low string
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT '4294967299'::xid8::xid::text").Scan(&low))
+	require.Equal(t, "3", low)
+	err := db.QueryRowContext(ctx, "SELECT '4294967299'::xid8::text::xid::text").Scan(&low)
+	require.Equal(t, "22003", pgErrorCode(err))
+
+	// A retained tuple's raw xmin looks like a future XID after half a cycle.
+	// Supply that raw value without advancing the cluster's transaction counter.
+	var age int64
+	var included bool
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT age(xmin), `+auditHorizon+`
+		FROM (SELECT ((pg_snapshot_xmax(pg_current_snapshot())::text::bigint
+			+ 1000000000) % 4294967296)::text::xid AS xmin) historical`).Scan(&age, &included))
+	require.Negative(t, age)
+	require.True(t, included)
+
+	// In a writing transaction a negative age can also be a real child XID.
+	tx := readTestTx(t, ctx, db)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `CREATE TEMP TABLE audit_child (n int);
+		SAVEPOINT child; INSERT INTO audit_child VALUES (1)`)
+	require.NoError(t, err)
+	require.NoError(t, tx.QueryRowContext(ctx, "SELECT age(xmin), "+auditHorizon+" FROM audit_child").Scan(&age, &included))
+	require.Negative(t, age)
+	require.False(t, included)
+}
+
 func TestEventReferenceMatchesAndRedaction(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
