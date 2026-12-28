@@ -25,13 +25,13 @@ func TestEventReferenceBindings(t *testing.T) {
 	stmt, args, err := q.statement(7, 25)
 	require.NoError(t, err)
 	require.NoError(t, stmt.validate(Many, OnPool, len(args)))
-	require.Equal(t, []any{uint64(7), q.EventType, q.StreamID, q.Value, q.CustomKeys[0], `%"a\_\%"%`, 25}, args)
-	for _, arg := range args[1:6] {
+	require.Equal(t, []any{uint64(7), q.EventType, q.StreamID, q.Value, q.CustomKeys[0], 25}, args)
+	for _, arg := range args[1:5] {
 		require.NotContains(t, stmt.query.text, arg)
 	}
 	require.Contains(t, stmt.query.text, "metadata->>'tenantId' = $4")
 	require.Contains(t, stmt.query.text, "metadata->'custom'->>($5::text) = $4")
-	require.Contains(t, stmt.query.text, "data::text LIKE $6")
+	require.Contains(t, stmt.query.text, "strpos(data::text, to_jsonb($4::text)::text) > 0")
 	q.Schema = "public; SELECT 1"
 	stmt, args, err = q.statement(7, 25)
 	require.NoError(t, err)
@@ -87,6 +87,7 @@ func TestEventReferenceMatchesAndRedaction(t *testing.T) {
         ('s',6,'T','{"format":"aXYZ"}','{"custom":{"other":"a_%"}}'),
         ('s',7,'T','{"format":"a_%plus"}','{}'),
         ('s',8,'U','{"format":"a_%"}','{}'),
+        ('s',9,'T','{"nested":["\u000b\u200b\"\\_%"]}','{}'),
         ('other',1,'T','{"format":"a_%"}','{}')`)
 	require.NoError(t, err)
 	ref := EventReference{Schema: strings.ToUpper(s), EventType: "T", StreamID: "s", Value: "a_%", TenantID: true, CustomKeys: []string{"first", "second"}, QuotedData: true}
@@ -113,6 +114,11 @@ func TestEventReferenceMatchesAndRedaction(t *testing.T) {
 		require.Equal(t, int64(i+1), ev.Version)
 	}
 	require.JSONEq(t, `{"custom":{"first":"a_%","extra":3}}`, string(original[1].Metadata))
+	literal := EventReference{Schema: s, Value: "\v\u200b\"\\_%", QuotedData: true}
+	unusual, err := literal.AuditAfter(ctx, db, 0, 20)
+	require.NoError(t, err)
+	require.Len(t, unusual, 1)
+	require.Equal(t, int64(9), unusual[0].Version)
 	page, err := ref.AuditAfter(ctx, db, original[0].GlobalPosition, 2)
 	require.NoError(t, err)
 	require.Equal(t, original[1:3], page)

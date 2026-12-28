@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"time"
 
 	mink "go-mink.dev"
@@ -13,7 +12,7 @@ import (
 // stored events. Schema is one SQL identifier spelling. Empty EventType
 // and StreamID impose no restriction. TenantID checks metadata.tenantId.
 // CustomKeys checks individual metadata.custom values as text. QuotedData
-// looks for the Go-quoted value anywhere in PostgreSQL's JSONB text, even
+// looks for the JSONB-quoted value anywhere in PostgreSQL's JSONB text, even
 // in object keys. This is advisory attribution, never authorization.
 type EventReference struct {
 	Schema     string
@@ -82,18 +81,17 @@ func (q EventReference) statement(after uint64, limit int) (Statement, []any, er
 		filters = append(filters, Fragment("stream_id = {{}}", args.part(q.StreamID)))
 	}
 	var matches []SQLPart
-	if q.TenantID || len(q.CustomKeys) > 0 {
-		value := args.part(q.Value)
-		if q.TenantID {
-			matches = append(matches, Fragment("metadata->>'tenantId' = {{}}", value))
-		}
-		for _, k := range q.CustomKeys {
-			matches = append(matches, Fragment("metadata->'custom'->>({{}}::text) = {{}}", args.part(k), value))
-		}
+	value := args.part(q.Value)
+	if q.TenantID {
+		matches = append(matches, Fragment("metadata->>'tenantId' = {{}}", value))
+	}
+	for _, k := range q.CustomKeys {
+		matches = append(matches, Fragment("metadata->'custom'->>({{}}::text) = {{}}", args.part(k), value))
 	}
 	if q.QuotedData {
-		pattern := "%" + escapeLikePattern(strconv.Quote(q.Value)) + "%"
-		matches = append(matches, Fragment("data::text LIKE {{}}", args.part(pattern)))
+		// Use PostgreSQL's JSONB escaping on both sides, including control
+		// characters. Literal substring matching needs no wildcard escaping.
+		matches = append(matches, Fragment("strpos(data::text, to_jsonb({{}}::text)::text) > 0", value))
 	}
 	filters = append(filters, Fragment("({{}})", JoinSQL(" OR ", matches...)))
 	stmt := Native("events.audit-references", Many, evidenceHandles, `SELECT event_id, stream_id, version, event_type, data, metadata, global_position, timestamp
