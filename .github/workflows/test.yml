@@ -103,6 +103,8 @@ jobs:
         run: docker compose -f docker-compose.test.yml down
 
       - name: Collect coverage for GitHub review checks
+        # SonarQube still runs when the Go tests or coverage gate fail.
+        if: ${{ !cancelled() }}
         run: |
           node --test --experimental-test-coverage \
             --test-reporter=spec --test-reporter-destination=stdout \
@@ -166,6 +168,24 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Test branch rejection diagnostics
+        shell: bash
+        run: |
+          yq -er '.jobs.check-source-branch.steps[] | select(.id == "reject") | .run' \
+            .github/workflows/branch-protection.yml > "$RUNNER_TEMP/reject.sh"
+          export TARGET_REPO=owner/go-mink
+          check_rejection() {
+            local status=0
+            SOURCE_REPO="$1" SOURCE_BRANCH="$2" bash -e "$RUNNER_TEMP/reject.sh" \
+              > "$RUNNER_TEMP/branch.out" 2> "$RUNNER_TEMP/branch.err" || status=$?
+            test "$status" -eq 1
+            test ! -s "$RUNNER_TEMP/branch.out"
+            grep -Fq "must originate from the 'develop' branch of '$TARGET_REPO'" "$RUNNER_TEMP/branch.err"
+            grep -Fq "Current source is '$1' @ '$2'." "$RUNNER_TEMP/branch.err"
+          }
+          check_rejection fork/go-mink develop
+          check_rejection owner/go-mink feature/fix
 
       - name: Check code formatting
         run: |
