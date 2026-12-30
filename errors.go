@@ -380,9 +380,17 @@ func PanicValueSummary(v interface{}) string {
 	return fmt.Sprintf("redacted panic value of type %T", v)
 }
 
-// safeErrorMessage returns err.Error(), or ok == false if that call panicked,
-// so a misbehaving Error method can never escape a recovery path.
+// safeErrorMessage returns the message when err can be formatted safely.
 func safeErrorMessage(err error) (msg string, ok bool) {
+	// On Windows a hardware fault can terminate the process before recover
+	// runs. Avoid nil receivers and the missing type descriptors of a
+	// zero TypeAssertionError. Real failed assertions still carry a message.
+	if isNilValue(err) {
+		return "", false
+	}
+	if assertion, ok := err.(*runtime.TypeAssertionError); ok && *assertion == (runtime.TypeAssertionError{}) {
+		return "", false
+	}
 	defer func() {
 		if recover() != nil {
 			msg, ok = "", false
