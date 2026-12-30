@@ -24,11 +24,15 @@ function latestRun(api, head) {
     .sort((a, b) => b.id - a.id)[0];
 }
 
-function coversPR(api, pr, body) {
+function reviewedRange(body) {
   const range = /^Reviewing files that changed from the base of the PR and between ([0-9a-f]{40}) and ([0-9a-f]{40})\.$/gm;
   const matches = [...(body ?? '').matchAll(range)];
-  if (matches.length !== 1 || matches[0][2] !== pr.head.sha) return false;
-  const start = matches[0][1];
+  if (matches.length === 1) return matches[0];
+}
+
+function coversPR(api, pr, match) {
+  if (!match || match[2] !== pr.head.sha) return false;
+  const start = match[1];
   if (start === pr.base.sha) return true;
   // The target may have advanced since the PR branched.
   return start === api('/compare/' + pr.base.sha +
@@ -83,26 +87,34 @@ function reviewedWalkthrough(api, pr, run, comment) {
   return coversPR(api, pr, scope);
 }
 
+const progressStart = '<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->';
+const progressEnd = '<!-- end of auto-generated comment: review in progress by coderabbit.ai -->';
+
+function progressRange(body, identifier) {
+  const sections = body.split(progressStart);
+  if (sections.length !== 2) return;
+  const block = sections[1].split(progressEnd);
+  if (block.length === 2 && block[0].split('\n').includes(identifier)) return reviewedRange(block[0]);
+}
+
 function verifiedScope(run, revisions, bot, target, coverage) {
   // The range can be published before GitHub creates the check. Bind it
   // by review ID and require the subsequent completion during this check.
-  const start = '<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->';
-  const end = '<!-- end of auto-generated comment: review in progress by coderabbit.ai -->';
   const identifier = '- **Run ID**: `' + target.id + '`';
-  const progress = revisions.filter(edit => edit.diff?.includes(start) && edit.diff.includes(identifier));
+  const progress = revisions.filter(edit => edit.diff?.includes(progressStart) && edit.diff.includes(identifier));
   console.log('CodeRabbit check ' + run.id + ' has ' + progress.length +
     ' matching progress reports in ' + revisions.length + ' walkthrough revisions');
-  if (progress.length !== 1) return;
-  const [scope] = progress;
-  if (scope.editor?.id !== bot || !revisions.some(edit =>
-    edit.editor?.id === bot && edit.editedAt > scope.editedAt &&
+  if (!progress.length || progress.some(edit => edit.editor?.id !== bot)) return;
+  // Status refreshes are safe only if every report has the same exact range.
+  const ranges = progress.map(edit => progressRange(edit.diff, identifier));
+  const [scope] = ranges;
+  if (!scope || ranges.some(range => range?.[0] !== scope[0])) return;
+  const lastReport = Math.max(...progress.map(edit => Date.parse(edit.editedAt)));
+  if (revisions.some(edit =>
+    edit.editor?.id === bot && Date.parse(edit.editedAt) > lastReport &&
     Date.parse(edit.editedAt) >= Date.parse(run.started_at) &&
     Date.parse(edit.editedAt) <= Date.parse(run.completed_at) &&
-    edit.diff?.includes(coverage) && edit.diff.split('\n').includes(target.line))) return;
-  const sections = scope.diff.split(start);
-  if (sections.length !== 2) return;
-  const block = sections[1].split(end);
-  if (block.length === 2 && block[0].split('\n').includes(identifier)) return block[0];
+    edit.diff?.includes(coverage) && edit.diff.split('\n').includes(target.line))) return scope;
 }
 
 function matchesPullRequest(api, pr, run) {
@@ -122,7 +134,7 @@ function hasFullReview(api, pr, run) {
       r.user.type === 'Bot' && r.commit_id === pr.head.sha);
   // Never override a submitted, dismissed or incremental review with a walkthrough.
   if (reviews.length) return reviews.some(r =>
-    ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED'].includes(r.state) && coversPR(api, pr, r.body));
+    ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED'].includes(r.state) && coversPR(api, pr, reviewedRange(r.body)));
 
   if (!run.output?.summary?.startsWith('Result: Success - Review completed\n') ||
       !matchesPullRequest(api, pr, run)) return false;

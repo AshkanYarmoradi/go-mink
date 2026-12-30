@@ -116,6 +116,9 @@ function clean({runs = [completed], reviews = [], comment = {}, current = {}, ev
     current: {body: final.diff, editor: bot, userContentEdits: {nodes: edits}, ...current}});
 }
 test('checks the exact in-progress range and subsequent completion of a clean review', () => clean());
+const refresh = {...progress, editedAt: '2026-12-30T01:59:00Z', diff: progress.diff + '\nStatus updated'};
+test('accepts bot status refreshes with identical ranges regardless of edit order', () =>
+  clean({edits: [refresh, final, progress]}));
 test('links the scope by review ID when the check starts after the progress edit', () =>
   clean({edits: [final, {...progress, editedAt: '2026-12-30T01:57:33Z'}]}));
 test('checks the merge base for a clean review when the base advanced', () =>
@@ -143,7 +146,9 @@ for (const [name, params] of [
   ['missing target', {comment: {body: final.diff.split('<!-- final_review_risk_target')[0]}}],
   ['stale completion', {runs: [{...completed, started_at: '2026-12-30T02:02:18Z'}]}],
   ['late completion', {edits: [{...final, editedAt: '2026-12-30T02:03:00Z'}, progress]}],
-  ['ambiguous scopes', {edits: [final, progress, progress]}],
+  ['conflicting refresh', {edits: [final, progress, {...refresh, diff: refresh.diff.replace(base, other)}]}],
+  ['untrusted refresh', {edits: [final, progress, {...refresh, editor: null}]}],
+  ['late refresh', {edits: [final, progress, {...refresh, editedAt: '2026-12-30T02:02:19Z'}]}],
   ['ambiguous markers', {edits: [final, {...progress, diff: progress.diff.repeat(2)}]}],
   ['missing scope', {edits: [final]}],
   ['missing proof of completion', {edits: [progress]}],
