@@ -9,7 +9,7 @@ const {verify} = require('./coderabbit-review.cjs');
 const base = '8790372331138478389017c5e319b060dd3ddd16';
 const head = 'c49e66ef6dac53a476cc62752e8d033dba4cfb59';
 const other = 'a'.repeat(40);
-const pr = {number: 351, base: {sha: base, repo: {full_name: 'owner/repo'}}, head: {sha: head}};
+const pr = {number: 351, base: {sha: base, repo: {id: 1, full_name: 'owner/repo'}}, head: {sha: head, repo: {id: 1}}};
 const run = {
   id: 2, app: {id: 347564}, name: 'CodeRabbit', head_sha: head,
   status: 'completed', conclusion: 'success',
@@ -20,11 +20,12 @@ const review = {
     '8790372331138478389017c5e319b060dd3ddd16 and c49e66ef6dac53a476cc62752e8d033dba4cfb59.',
 };
 
-function check({runs = [run], reviews = [review], mergeBase = base, comments, current} = {}) {
+function check({runs = [run], reviews = [review], mergeBase = base, comments, current, event = pr, livePR} = {}) {
   function api(path, ...flags) {
     if (path.startsWith('/commits/' + head + '/check-runs?')) {
       return JSON.stringify({check_runs: typeof runs === 'function' ? runs() : runs});
     }
+    if (path === '/pulls/351') return JSON.stringify(livePR);
     if (path === '/pulls/351/reviews?per_page=100') {
       assert.deepEqual(flags, ['--paginate', '--slurp']);
       return JSON.stringify([[], reviews]);
@@ -42,7 +43,7 @@ function check({runs = [run], reviews = [review], mergeBase = base, comments, cu
     assert.deepEqual(flags, ['--jq', '.merge_base_commit.sha']);
     return mergeBase;
   }
-  return verify(pr, api, async () => {});
+  return verify(event, api, async () => {});
 }
 
 test('uses the packaged GitHub CLI for both API calls', async t => {
@@ -91,30 +92,43 @@ const completed = {
     'CodeRabbit Review: [Open CodeRabbit Review](https://app.coderabbit.ai/change-stack/owner/repo/pull/351?scope=test)'},
 };
 const stamp = '<!-- coderabbit-ai-generated:v1 -->\n';
+const reviewID = 'a6af4142-7ead-4a39-b9de-56c0b7ac7315';
 const progress = {
   editor: bot, editedAt: '2026-12-30T01:57:45Z',
   diff: stamp + '<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n' +
+    '- **Run ID**: `' + reviewID + '`\n' +
     review.body + '\n<!-- end of auto-generated comment: review in progress by coderabbit.ai -->',
 };
 const final = {
   editor: bot, editedAt: '2026-12-30T02:02:15Z',
   diff: stamp + '<!-- final_review_risk_coverage:{"sourceCommitId":"' + head +
-    '","coveredCommitId":"' + head + '","kind":"reviewed"} -->',
+    '","coveredCommitId":"' + head + '","kind":"reviewed"} -->\n' +
+    '<!-- final_review_risk_target https://app.coderabbit.ai/change-stack/owner/repo/pull/351/commits/' +
+    head + '/runs/' + reviewID + '/overview?scope=test&cs_focus=risk -->',
 };
 const walkthrough = {
   node_id: 'walkthrough', user: {...review.user, node_id: bot.id},
   performed_via_github_app: run.app, body: final.diff,
 };
-function clean({runs = [completed], reviews = [], comment = {}, current = {},
+function clean({runs = [completed], reviews = [], comment = {}, current = {}, event, livePR,
   edits = [final, progress], mergeBase} = {}) {
-  return check({runs, reviews, mergeBase, comments: [{...walkthrough, ...comment}],
+  return check({runs, reviews, mergeBase, event, livePR, comments: [{...walkthrough, ...comment}],
     current: {body: final.diff, editor: bot, userContentEdits: {nodes: edits}, ...current}});
 }
 test('checks the exact in-progress range and subsequent completion of a clean review', () => clean());
+test('links the scope by review ID when the check starts after the progress edit', () =>
+  clean({edits: [final, {...progress, editedAt: '2026-12-30T01:57:33Z'}]}));
 test('checks the merge base for a clean review when the base advanced', () =>
   clean({mergeBase: other, edits: [final, {...progress, diff: progress.diff.replace(base, other)}]}));
 
+const forkPR = {...pr, head: {sha: head, repo: {id: 2}}};
+const forkRun = {runs: [{...completed, pull_requests: []}], event: forkPR, livePR: forkPR};
+test('confirms an unassociated fork check against the live PR', () => clean(forkRun));
 for (const [name, params] of [
+  ['different fork', {...forkRun, livePR: pr}],
+  ['updated fork', {...forkRun, livePR: {...forkPR, head: {...forkPR.head, sha: other}}}],
+  ['unassociated same-repo check', {...forkRun, event: pr}],
+  ['absent PR metadata', {runs: [{...completed, pull_requests: null}]}],
   ['different PR', {runs: [{...completed, pull_requests: [{...pr, number: 350}]}]}],
   ['different PR link', {runs: [{...completed, output: {summary: completed.output.summary.replace('351', '3510')}}]}],
   ['different app', {comment: {performed_via_github_app: {id: 1}}}],
@@ -123,7 +137,11 @@ for (const [name, params] of [
   ['changed comment', {current: {body: 'updated'}}],
   ['different scope editor', {edits: [final, {...progress, editor: null}]}],
   ['different coverage', {comment: {body: final.diff.replace(head, other)}}],
-  ['old scope', {edits: [final, {...progress, editedAt: '2026-12-30T01:56:00Z'}]}],
+  ['different run', {edits: [final, {...progress, diff: progress.diff.replace(reviewID, 'other')}]}],
+  ['different completion scope', {edits: [{...final, diff: final.diff.replace('scope=test', 'scope=other')}, progress]}],
+  ['different scope key', {runs: [{...completed, output: {summary: completed.output.summary.replace('test', 'other')}}]}],
+  ['missing target', {comment: {body: final.diff.split('<!-- final_review_risk_target')[0]}}],
+  ['stale completion', {runs: [{...completed, started_at: '2026-12-30T02:02:18Z'}]}],
   ['late completion', {edits: [{...final, editedAt: '2026-12-30T02:03:00Z'}, progress]}],
   ['ambiguous scopes', {edits: [final, progress, progress]}],
   ['ambiguous markers', {edits: [final, {...progress, diff: progress.diff.repeat(2)}]}],
@@ -152,6 +170,7 @@ test('stops waiting for an unfinished review', () =>
 
 for (const [name, changes] of [
   ['missing range', {body: ''}],
+  ['conflicting ranges', {body: review.body + '\n' + review.body.replace(base, other)}],
   ['unknown format', {body: review.body.replace('Reviewing files', 'Reviewed files')}],
   ['incremental', {body: review.body.replace(base, other)}],
   ['wrong end', {body: review.body.replace(head, other)}],

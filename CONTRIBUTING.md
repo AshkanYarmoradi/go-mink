@@ -129,10 +129,11 @@ merge base through the latest commit. Missing, skipped, neutral, and
 incremental-only results block merging.
 
 When CodeRabbit finishes without submitting a review, the verifier checks the
-bot's walkthrough edit history on this PR. It requires the same full range in
-the in-progress section and a later reviewed marker for this head, both from
-the bot during the successful check. A summary or completion marker alone
-cannot pass. A submitted review on this head takes precedence.
+bot's walkthrough edit history on this PR. The bot must publish the same full
+range in the in-progress section, then mark the head as reviewed during the
+successful check. The review ID and scope link must connect those edits to
+the app result. A summary or completion marker alone cannot pass. A submitted
+review on this head takes precedence.
 
 If the check timed out, re-run the failed job after the review finishes. If
 the bot omits or changes its range format, the check blocks until a maintainer
