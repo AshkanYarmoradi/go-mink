@@ -10,7 +10,8 @@ const botID = 136622811;
 
 function get(path, ...flags) {
   const endpoint = 'repos/' + process.env.GITHUB_REPOSITORY + path;
-  return execFileSync('gh', ['api', endpoint, ...flags], {
+  // Use the Ubuntu runner's packaged CLI so PATH cannot redirect the token-bearing call.
+  return execFileSync('/usr/bin/gh', ['api', endpoint, ...flags], {
     encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
   }).trim();
 }
@@ -46,15 +47,15 @@ async function verify(pr, api = get, wait = sleep) {
   for (let attempt = 0; attempt < 72; attempt++) {
     const run = latestRun(api, head);
     if (run?.status === 'completed') {
-      if (run.conclusion !== 'success') throw Error('CodeRabbit result was ' + run.conclusion);
-      if (!hasFullReview(api, pr)) throw Error('No full review range for this PR and commit');
+      if (run.conclusion !== 'success') throw new Error('CodeRabbit result was ' + run.conclusion);
+      if (!hasFullReview(api, pr)) throw new Error('No full review range for this PR and commit');
       console.log('Verified CodeRabbit full review for ' + head);
       return;
     }
-    if (!run && attempt >= 6) throw Error('No CodeRabbit check for ' + head);
+    if (!run && attempt >= 6) throw new Error('No CodeRabbit check for ' + head);
     await wait(15000);
   }
-  throw Error('Timed out waiting for CodeRabbit');
+  throw new Error('Timed out waiting for CodeRabbit');
 }
 
 if (require.main === module) {
