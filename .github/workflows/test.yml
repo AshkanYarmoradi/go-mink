@@ -147,6 +147,12 @@ jobs:
         # Scan still runs (without coverage) if the test job produced no report.
         continue-on-error: true
 
+      - name: Verify downloaded coverage reports
+        if: needs.test.result == 'success'
+        run: |
+          test -s coverage.out
+          grep -Eq '^SF:.*\.github/scripts/coderabbit-review\.cjs$' coverage.lcov
+
       - name: SonarQube Cloud Scan
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         env:
@@ -176,13 +182,15 @@ jobs:
             .github/workflows/branch-protection.yml > "$RUNNER_TEMP/reject.sh"
           export TARGET_REPO=owner/go-mink
           check_rejection() {
+            local repo="$1"
+            local branch="$2"
             local status=0
-            SOURCE_REPO="$1" SOURCE_BRANCH="$2" bash -e "$RUNNER_TEMP/reject.sh" \
+            SOURCE_REPO="$repo" SOURCE_BRANCH="$branch" bash -e "$RUNNER_TEMP/reject.sh" \
               > "$RUNNER_TEMP/branch.out" 2> "$RUNNER_TEMP/branch.err" || status=$?
             test "$status" -eq 1
             test ! -s "$RUNNER_TEMP/branch.out"
             grep -Fq "must originate from the 'develop' branch of '$TARGET_REPO'" "$RUNNER_TEMP/branch.err"
-            grep -Fq "Current source is '$1' @ '$2'." "$RUNNER_TEMP/branch.err"
+            grep -Fq "Current source is '$repo' @ '$branch'." "$RUNNER_TEMP/branch.err"
           }
           check_rejection fork/go-mink develop
           check_rejection owner/go-mink feature/fix
