@@ -124,11 +124,19 @@ If CodeRabbit reports a quota limit, wait for the time in its comment and then
 request the full review. The shorter `@coderabbitai review` can be incremental.
 
 For `develop` and `main`, the [CodeRabbit full review check](.github/workflows/coderabbit.yml)
-requires a successful app check and a review from the bot covering the PR range
-through the latest commit. Missing, skipped, neutral, and incremental-only results
-block merging. If the check timed out, re-run the failed job after the review
-finishes. If the bot omits or changes its commit range format, the check blocks
-until a maintainer verifies the review and updates the workflow.
+requires a successful app check and the bot's exact range from the PR base or
+merge base through the latest commit. Missing, skipped, neutral, and
+incremental-only results block merging.
+
+When CodeRabbit finishes without submitting a review, the verifier checks the
+bot's walkthrough edit history on this PR. It requires the same full range in
+the in-progress section and a later reviewed marker for this head, both from
+the bot during the successful check. A summary or completion marker alone
+cannot pass. A submitted review on this head takes precedence.
+
+If the check timed out, re-run the failed job after the review finishes. If
+the bot omits or changes its range format, the check blocks until a maintainer
+verifies the review and updates the workflow.
 
 ## Styleguides
 

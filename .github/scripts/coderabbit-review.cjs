@@ -9,7 +9,7 @@ const appID = 347564;
 const botID = 136622811;
 
 function get(path, ...flags) {
-  const endpoint = 'repos/' + process.env.GITHUB_REPOSITORY + path;
+  const endpoint = path === 'graphql' ? path : 'repos/' + process.env.GITHUB_REPOSITORY + path;
   // Use the Ubuntu runner's packaged CLI so PATH cannot redirect the token-bearing call.
   return childProcess.execFileSync('/usr/bin/gh', ['api', endpoint, ...flags], {
     encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
@@ -24,22 +24,80 @@ function latestRun(api, head) {
     .sort((a, b) => b.id - a.id)[0];
 }
 
-function hasFullReview(api, pr) {
-  // The app check also succeeds on incremental reviews. Match the bot's own
-  // report for this PR and commit. Missing or unfamiliar formats fail closed.
-  const reviews = JSON.parse(api('/pulls/' + pr.number + '/reviews?per_page=100',
-    '--paginate', '--slurp')).flat();
+function coversPR(api, pr, body) {
   const range = /^Reviewing files that changed from the base of the PR and between ([0-9a-f]{40}) and ([0-9a-f]{40})\.$/m;
-  const starts = reviews
-    .filter(r => r.user?.id === botID && r.user.type === 'Bot' &&
-      r.commit_id === pr.head.sha && ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED'].includes(r.state))
-    .map(r => r.body?.match(range))
-    .filter(m => m && m[2] === pr.head.sha)
-    .map(m => m[1]);
-  if (starts.includes(pr.base.sha)) return true;
+  const match = body?.match(range);
+  if (!match || match[2] !== pr.head.sha) return false;
+  if (match[1] === pr.base.sha) return true;
   // The target may have advanced since the PR branched.
-  return starts.length > 0 && starts.includes(api('/compare/' + pr.base.sha +
-    '...' + pr.head.sha, '--jq', '.merge_base_commit.sha'));
+  return match[1] === api('/compare/' + pr.base.sha +
+    '...' + pr.head.sha, '--jq', '.merge_base_commit.sha');
+}
+
+// CodeRabbit replaces the in-progress range with a coverage marker on clean
+// reviews. Read the bot's own revisions, never a range quoted in the summary.
+const history = `query($id: ID!) {
+  node(id: $id) {
+    ... on IssueComment {
+      body
+      editor { ... on Bot { id } }
+      userContentEdits(first: 100) {
+        nodes { editedAt editor { ... on Bot { id } } diff }
+      }
+    }
+  }
+}`;
+
+function reviewedWalkthrough(api, pr, run, comment) {
+  const bot = comment.user?.node_id;
+  if (!bot || comment.user.id !== botID || comment.user.type !== 'Bot' ||
+      comment.performed_via_github_app?.id !== appID) return false;
+  const head = pr.head.sha;
+  const coverage = '<!-- final_review_risk_coverage:{"sourceCommitId":"' + head +
+    '","coveredCommitId":"' + head + '","kind":"reviewed"} -->';
+  if (!comment.body.startsWith('<!-- coderabbit-ai-generated:v1 -->') ||
+      !comment.body.includes(coverage)) return false;
+
+  const {data} = JSON.parse(api('graphql', '-f', 'query=' + history, '-f', 'id=' + comment.node_id));
+  const current = data.node;
+  if (current.editor?.id !== bot || current.body !== comment.body) return false;
+  return verifiedScope(api, pr, run, current.userContentEdits.nodes, bot, coverage);
+}
+
+function verifiedScope(api, pr, run, revisions, bot, coverage) {
+  const edits = revisions.filter(edit =>
+    Date.parse(edit.editedAt) >= Date.parse(run.started_at) &&
+    Date.parse(edit.editedAt) <= Date.parse(run.completed_at));
+  const start = '<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->';
+  const end = '<!-- end of auto-generated comment: review in progress by coderabbit.ai -->';
+  const progress = edits.filter(edit => edit.diff?.includes(start));
+  console.log('CodeRabbit walkthrough revisions during check ' + run.id + ': ' +
+    edits.length + ', in progress: ' + progress.length);
+  if (progress.length !== 1 || edits.some(edit => edit.editor?.id !== bot)) return false;
+  const [scope] = progress;
+  if (!edits.some(edit => edit.editedAt > scope.editedAt && edit.diff?.includes(coverage))) return false;
+  const sections = scope.diff.split(start);
+  if (sections.length !== 2) return false;
+  const block = sections[1].split(end);
+  return block.length === 2 && coversPR(api, pr, block[0]);
+}
+
+function hasFullReview(api, pr, run) {
+  const reviews = JSON.parse(api('/pulls/' + pr.number + '/reviews?per_page=100',
+    '--paginate', '--slurp')).flat().filter(r => r.user?.id === botID &&
+      r.user.type === 'Bot' && r.commit_id === pr.head.sha);
+  // Never override a submitted, dismissed or incremental review with a walkthrough.
+  if (reviews.length) return reviews.some(r =>
+    ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED'].includes(r.state) && coversPR(api, pr, r.body));
+
+  const link = 'https://app.coderabbit.ai/change-stack/' + pr.base.repo?.full_name + '/pull/' + pr.number;
+  if (!run.output?.summary?.startsWith('Result: Success - Review completed\n') ||
+      !run.output.summary.includes('[Open CodeRabbit Review](' + link + '?') ||
+      !run.pull_requests?.some(p => p.number === pr.number && p.head.sha === pr.head.sha &&
+        p.base.sha === pr.base.sha)) return false;
+  const comments = JSON.parse(api('/issues/' + pr.number + '/comments?per_page=100',
+    '--paginate', '--slurp')).flat();
+  return comments.some(comment => reviewedWalkthrough(api, pr, run, comment));
 }
 
 async function verify(pr, api = get, wait = sleep) {
@@ -48,7 +106,7 @@ async function verify(pr, api = get, wait = sleep) {
     const run = latestRun(api, head);
     if (run?.status === 'completed') {
       if (run.conclusion !== 'success') throw new Error('CodeRabbit result was ' + run.conclusion);
-      if (!hasFullReview(api, pr)) throw new Error('No full review range for this PR and commit');
+      if (!hasFullReview(api, pr, run)) throw new Error('No full review range for this PR and commit');
       console.log('Verified CodeRabbit full review for ' + head);
       return;
     }

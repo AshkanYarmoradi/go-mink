@@ -9,7 +9,7 @@ const {verify} = require('./coderabbit-review.cjs');
 const base = '8790372331138478389017c5e319b060dd3ddd16';
 const head = 'c49e66ef6dac53a476cc62752e8d033dba4cfb59';
 const other = 'a'.repeat(40);
-const pr = {number: 351, base: {sha: base}, head: {sha: head}};
+const pr = {number: 351, base: {sha: base, repo: {full_name: 'owner/repo'}}, head: {sha: head}};
 const run = {
   id: 2, app: {id: 347564}, name: 'CodeRabbit', head_sha: head,
   status: 'completed', conclusion: 'success',
@@ -20,7 +20,7 @@ const review = {
     '8790372331138478389017c5e319b060dd3ddd16 and c49e66ef6dac53a476cc62752e8d033dba4cfb59.',
 };
 
-function check({runs = [run], reviews = [review], mergeBase = base} = {}) {
+function check({runs = [run], reviews = [review], mergeBase = base, comments, current} = {}) {
   function api(path, ...flags) {
     if (path.startsWith('/commits/' + head + '/check-runs?')) {
       return JSON.stringify({check_runs: typeof runs === 'function' ? runs() : runs});
@@ -28,6 +28,15 @@ function check({runs = [run], reviews = [review], mergeBase = base} = {}) {
     if (path === '/pulls/351/reviews?per_page=100') {
       assert.deepEqual(flags, ['--paginate', '--slurp']);
       return JSON.stringify([[], reviews]);
+    }
+    if (path === '/issues/351/comments?per_page=100') {
+      assert.deepEqual(flags, ['--paginate', '--slurp']);
+      return JSON.stringify([[], comments]);
+    }
+    if (path === 'graphql') {
+      assert.match(flags[1], /userContentEdits/);
+      assert.deepEqual(flags.slice(2), ['-f', 'id=walkthrough']);
+      return JSON.stringify({data: {node: current}});
     }
     assert.equal(path, '/compare/' + base + '...' + head);
     assert.deepEqual(flags, ['--jq', '.merge_base_commit.sha']);
@@ -64,7 +73,7 @@ test('waits for a delayed check and then for review completion', async () => {
 });
 test('accepts a successful retry after a quota reset', () =>
   check({runs: [{...run, id: 1, conclusion: 'neutral'}, run]}));
-test('requires a submitted review even if the check succeeded', () =>
+test('rejects a successful check without any review evidence', () =>
   assert.rejects(check({reviews: []}), /No full review range/));
 test('accepts the PR merge base if the base branch advanced', () =>
   check({mergeBase: other, reviews: [{...review, body: review.body.replace(base, other)}]}));
@@ -72,6 +81,61 @@ test('accepts the PR merge base if the base branch advanced', () =>
 for (const conclusion of ['neutral', 'skipped', 'failure', 'cancelled']) {
   test('rejects ' + conclusion + ' even after earlier success', () =>
     assert.rejects(check({runs: [run, {...run, id: 3, conclusion}]}), /result was/));
+}
+
+// CodeRabbit removes the review info block from the walkthrough on completion.
+const bot = {id: 'bot-node'};
+const completed = {
+  ...run, started_at: '2026-12-30T01:57:35Z', completed_at: '2026-12-30T02:02:20Z',
+  pull_requests: [pr], output: {summary: 'Result: Success - Review completed\n' +
+    'CodeRabbit Review: [Open CodeRabbit Review](https://app.coderabbit.ai/change-stack/owner/repo/pull/351?scope=test)'},
+};
+const stamp = '<!-- coderabbit-ai-generated:v1 -->\n';
+const progress = {
+  editor: bot, editedAt: '2026-12-30T01:57:45Z',
+  diff: stamp + '<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n' +
+    review.body + '\n<!-- end of auto-generated comment: review in progress by coderabbit.ai -->',
+};
+const final = {
+  editor: bot, editedAt: '2026-12-30T02:02:15Z',
+  diff: stamp + '<!-- final_review_risk_coverage:{"sourceCommitId":"' + head +
+    '","coveredCommitId":"' + head + '","kind":"reviewed"} -->',
+};
+const walkthrough = {
+  node_id: 'walkthrough', user: {...review.user, node_id: bot.id},
+  performed_via_github_app: run.app, body: final.diff,
+};
+function clean({runs = [completed], reviews = [], comment = {}, current = {},
+  edits = [final, progress], mergeBase} = {}) {
+  return check({runs, reviews, mergeBase, comments: [{...walkthrough, ...comment}],
+    current: {body: final.diff, editor: bot, userContentEdits: {nodes: edits}, ...current}});
+}
+test('checks the exact in-progress range and subsequent completion of a clean review', () => clean());
+test('checks the merge base for a clean review when the base advanced', () =>
+  clean({mergeBase: other, edits: [final, {...progress, diff: progress.diff.replace(base, other)}]}));
+
+for (const [name, params] of [
+  ['different PR', {runs: [{...completed, pull_requests: [{...pr, number: 350}]}]}],
+  ['different PR link', {runs: [{...completed, output: {summary: completed.output.summary.replace('351', '3510')}}]}],
+  ['different app', {comment: {performed_via_github_app: {id: 1}}}],
+  ['different author', {comment: {user: {...walkthrough.user, id: 1}}}],
+  ['different editor', {current: {editor: {id: 'someone'}}}],
+  ['changed comment', {current: {body: 'updated'}}],
+  ['different scope editor', {edits: [final, {...progress, editor: null}]}],
+  ['different coverage', {comment: {body: final.diff.replace(head, other)}}],
+  ['old scope', {edits: [final, {...progress, editedAt: '2026-12-30T01:56:00Z'}]}],
+  ['late completion', {edits: [{...final, editedAt: '2026-12-30T02:03:00Z'}, progress]}],
+  ['ambiguous scopes', {edits: [final, progress, progress]}],
+  ['ambiguous markers', {edits: [final, {...progress, diff: progress.diff.repeat(2)}]}],
+  ['missing scope', {edits: [final]}],
+  ['missing proof of completion', {edits: [progress]}],
+  ['range in summary only', {edits: [final, {...progress, diff: progress.diff.replace(review.body, '') + '\n' + review.body}]}],
+  ['incremental', {edits: [final, {...progress, diff: progress.diff.replace(base, other)}]}],
+  ['wrong end', {edits: [final, {...progress, diff: progress.diff.replace(head, other)}]}],
+  ['dismissed review', {reviews: [{...review, state: 'DISMISSED'}]}],
+  ['incremental submission', {reviews: [{...review, body: review.body.replace(base, other)}]}],
+]) {
+  test('rejects walkthrough - ' + name, () => assert.rejects(clean(params), /No full review range/));
 }
 
 for (const [name, runs] of [
