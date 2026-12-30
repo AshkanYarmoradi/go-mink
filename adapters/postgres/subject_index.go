@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
 
 	"go-mink.dev"
 )
@@ -88,35 +87,23 @@ func (s *SubjectIndex) Initialize(ctx context.Context) error {
 	return nil
 }
 
-// IndexSubjects records that streamID contains events for each subject. It is idempotent
-// (ON CONFLICT DO NOTHING). Implements mink.SubjectIndexWriter.
+// IndexSubjects records each distinct, non-empty subject for streamID in one
+// idempotent statement. An empty stream ID is a no-op.
 func (s *SubjectIndex) IndexSubjects(ctx context.Context, streamID string, subjectIDs []string) error {
-	if streamID == "" || len(subjectIDs) == 0 {
+	if streamID == "" {
 		return nil
 	}
-	tableQ := s.fullTableName()
-
-	args := make([]interface{}, 0, len(subjectIDs)*2)
-	var b strings.Builder
-	b.WriteString(`INSERT INTO ` + tableQ + ` (subject_id, stream_id) VALUES `)
-	n := 0
-	for _, sub := range subjectIDs {
-		if sub == "" {
-			continue
-		}
-		if n > 0 {
-			b.WriteString(",")
-		}
-		fmt.Fprintf(&b, "($%d,$%d)", n*2+1, n*2+2)
-		args = append(args, sub, streamID)
-		n++
-	}
-	if n == 0 {
+	ids := dedupeIDs(subjectIDs)
+	if len(ids) == 0 {
 		return nil
 	}
-	b.WriteString(` ON CONFLICT (subject_id, stream_id) DO NOTHING`)
 
-	if _, err := s.db.ExecContext(ctx, b.String(), args...); err != nil {
+	// Bind two parameters regardless of batch size, avoiding per-row placeholder
+	// arithmetic and PostgreSQL's parameter limit.
+	_, err := s.db.ExecContext(ctx, `INSERT INTO `+s.fullTableName()+` (subject_id, stream_id)
+		SELECT subject_id, $2 FROM pg_catalog.unnest($1::pg_catalog.text[]) AS subjects(subject_id)
+		ON CONFLICT (subject_id, stream_id) DO NOTHING`, textArrayLiteral(ids), streamID)
+	if err != nil {
 		return fmt.Errorf("mink/postgres/subjectindex: failed to index subjects for stream %q: %w", streamID, err)
 	}
 	return nil

@@ -3,12 +3,52 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go-mink.dev"
 )
+
+func TestSubjectIndex_IndexSubjects_NoOpAndCancellation(t *testing.T) {
+	db, err := sql.Open("pgx", "postgres://localhost:1/none")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	idx := NewSubjectIndex(db)
+	ctx := pgCanceledContext()
+
+	require.NoError(t, idx.IndexSubjects(ctx, "", []string{"u1"}))
+	for _, ids := range pgEmptyIDInputs {
+		require.NoError(t, idx.IndexSubjects(ctx, "stream", ids))
+	}
+	require.ErrorIs(t, idx.IndexSubjects(ctx, "stream", []string{"u1"}), context.Canceled)
+}
+
+func TestSubjectIndex_IndexSubjects_LargeBatch(t *testing.T) {
+	idx, cleanup := setupSubjectIndex(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Two parameters per subject would exceed PostgreSQL's 65,535 parameter limit.
+	const count = 32_768
+	ids := make([]string, count)
+	for i := range ids {
+		ids[i] = strconv.Itoa(i)
+	}
+	ids[0], ids[count-1] = hostileID, "NULL"
+	ids = append(ids, "", hostileID)
+	require.NoError(t, idx.IndexSubjects(ctx, "stream", ids))
+
+	var rows int
+	require.NoError(t, idx.db.QueryRowContext(ctx, "SELECT count(*) FROM "+idx.fullTableName()).Scan(&rows))
+	assert.Equal(t, count, rows)
+	for _, id := range []string{hostileID, "1", "NULL"} {
+		got, err := idx.StreamsBySubject(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"stream"}, got)
+	}
+}
 
 func TestSubjectIndex_DeleteSubject(t *testing.T) {
 	idx, cleanup := setupSubjectIndex(t)
