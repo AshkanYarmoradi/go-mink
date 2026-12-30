@@ -102,12 +102,21 @@ jobs:
         if: always()
         run: docker compose -f docker-compose.test.yml down
 
-      - name: Upload coverage report
+      - name: Collect coverage for GitHub review checks
+        run: |
+          node --test --experimental-test-coverage \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination=coverage.lcov \
+            .github/scripts/coderabbit-review.test.cjs
+
+      - name: Upload coverage reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: coverage-report
-          path: coverage.out
+          path: |
+            coverage.out
+            coverage.lcov
           retention-days: 7
           # coverage.out is absent only when the test step already failed loudly, so don't
           # add a redundant artifact warning on top of that failure.
@@ -129,7 +138,7 @@ jobs:
           # Full history lets SonarQube Cloud attribute new code and blame accurately.
           fetch-depth: 0
 
-      - name: Download coverage report
+      - name: Download coverage reports
         uses: actions/download-artifact@v8
         with:
           name: coverage-report

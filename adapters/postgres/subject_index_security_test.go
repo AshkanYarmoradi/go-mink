@@ -22,7 +22,9 @@ func TestSubjectIndex_IndexSubjects_NoOpAndCancellation(t *testing.T) {
 	for _, ids := range pgEmptyIDInputs {
 		require.NoError(t, idx.IndexSubjects(ctx, "stream", ids))
 	}
-	require.ErrorIs(t, idx.IndexSubjects(ctx, "stream", []string{"u1"}), context.Canceled)
+	err = idx.IndexSubjects(ctx, "stream", []string{"u1"})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.ErrorContains(t, err, `mink/postgres/subjectindex: failed to index subjects for stream "stream"`)
 }
 
 func TestSubjectIndex_IndexSubjects_LargeBatch(t *testing.T) {

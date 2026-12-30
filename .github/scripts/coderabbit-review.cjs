@@ -1,6 +1,6 @@
 'use strict';
 
-const {execFileSync} = require('node:child_process');
+const childProcess = require('node:child_process');
 const {readFileSync} = require('node:fs');
 const {setTimeout: sleep} = require('node:timers/promises');
 
@@ -11,7 +11,7 @@ const botID = 136622811;
 function get(path, ...flags) {
   const endpoint = 'repos/' + process.env.GITHUB_REPOSITORY + path;
   // Use the Ubuntu runner's packaged CLI so PATH cannot redirect the token-bearing call.
-  return execFileSync('/usr/bin/gh', ['api', endpoint, ...flags], {
+  return childProcess.execFileSync('/usr/bin/gh', ['api', endpoint, ...flags], {
     encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
   }).trim();
 }

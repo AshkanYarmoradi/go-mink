@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const childProcess = require('node:child_process');
 const test = require('node:test');
 const {verify} = require('./coderabbit-review.cjs');
 
@@ -34,6 +35,22 @@ function check({runs = [run], reviews = [review], mergeBase = base} = {}) {
   }
   return verify(pr, api, async () => {});
 }
+
+test('uses the packaged GitHub CLI for both API calls', async t => {
+  const exec = t.mock.method(childProcess, 'execFileSync', (file, [command, endpoint, ...flags]) => {
+    assert.equal(file, '/usr/bin/gh');
+    assert.equal(command, 'api');
+    if (endpoint.includes('/commits/' + head + '/check-runs?')) {
+      assert.deepEqual(flags, []);
+      return JSON.stringify({check_runs: [run]});
+    }
+    assert.ok(endpoint.endsWith('/pulls/351/reviews?per_page=100'));
+    assert.deepEqual(flags, ['--paginate', '--slurp']);
+    return JSON.stringify([[review]]);
+  });
+  await verify(pr);
+  assert.equal(exec.mock.callCount(), 2);
+});
 
 test('accepts a full review on a later page', () => check());
 for (const state of ['APPROVED', 'CHANGES_REQUESTED']) {
