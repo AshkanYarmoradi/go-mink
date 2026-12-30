@@ -66,7 +66,9 @@ function walkthroughHistory(api, comment, bot) {
     if (edits.pageInfo?.hasNextPage !== (index < pages.length - 1)) return [];
     revisions.push(...edits.nodes);
   }
-  // A truncated response or a moving page boundary could hide a conflicting scope.
+  // A deleted revision, truncated response or moving page boundary could
+  // hide a conflicting scope even if another revision has the full range.
+  if (revisions.some(edit => !edit?.id || typeof edit.diff !== 'string' || !edit.diff.trim())) return [];
   const unique = new Set(revisions.map(edit => edit.id));
   if (unique.size !== revisions.length ||
       pages.some(page => page.data.node.userContentEdits.totalCount !== revisions.length)) return [];
@@ -118,7 +120,7 @@ function verifiedScope(run, revisions, bot, target, coverage) {
   // The range can be published before GitHub creates the check. Bind it
   // by review ID and require the subsequent completion during this check.
   const identifier = '- **Run ID**: `' + target.id + '`';
-  const progress = revisions.filter(edit => edit.diff?.includes(progressStart) && edit.diff.includes(identifier));
+  const progress = revisions.filter(edit => edit.diff.includes(progressStart) && edit.diff.includes(identifier));
   console.log('CodeRabbit check ' + run.id + ' has ' + progress.length +
     ' matching progress reports in ' + revisions.length + ' walkthrough revisions');
   if (!progress.length || progress.some(edit => edit.editor?.id !== bot)) return;
@@ -135,7 +137,7 @@ function verifiedScope(run, revisions, bot, target, coverage) {
     const time = Date.parse(edit.editedAt);
     return edit.editor?.id === bot && time > first && time >= last &&
       time >= Date.parse(run.started_at) && time <= Date.parse(run.completed_at) &&
-      edit.diff?.includes(coverage) && !edit.diff.includes(progressStart) &&
+      edit.diff.includes(coverage) && !edit.diff.includes(progressStart) &&
       edit.diff.split('\n').includes(target.line);
   });
   if (completed) return scope;
