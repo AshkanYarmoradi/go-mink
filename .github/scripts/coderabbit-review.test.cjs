@@ -110,6 +110,36 @@ const walkthrough = {
   node_id: 'walkthrough', user: {...review.user, node_id: bot.id},
   performed_via_github_app: run.app, body: final.diff,
 };
+
+test('uses repository REST paths and the global GraphQL endpoint for a clean review', async t => {
+  const repo = 'repos/' + process.env.GITHUB_REPOSITORY;
+  const exec = t.mock.method(childProcess, 'execFileSync', (file, [command, endpoint, ...flags]) => {
+    assert.equal(file, '/usr/bin/gh');
+    assert.equal(command, 'api');
+    if (endpoint.startsWith(repo + '/commits/' + head + '/check-runs?')) {
+      assert.deepEqual(flags, []);
+      return JSON.stringify({check_runs: [completed]});
+    }
+    if (endpoint === repo + '/pulls/351/reviews?per_page=100') {
+      assert.deepEqual(flags, ['--paginate', '--slurp']);
+      return '[[]]';
+    }
+    if (endpoint === repo + '/issues/351/comments?per_page=100') {
+      assert.deepEqual(flags, ['--paginate', '--slurp']);
+      return JSON.stringify([[], [walkthrough]]);
+    }
+    assert.equal(endpoint, 'graphql');
+    assert.deepEqual(flags, ['-f', flags[1], '-f', 'id=walkthrough']);
+    assert.match(flags[1], /^query=query\(\$id: ID!\)/);
+    assert.match(flags[1], /node\(id: \$id\)/);
+    assert.match(flags[1], /userContentEdits/);
+    const node = {body: final.diff, editor: bot, userContentEdits: {nodes: [final, progress]}};
+    return JSON.stringify({data: {node}});
+  });
+  await verify(pr);
+  assert.equal(exec.mock.callCount(), 4);
+});
+
 function clean({runs = [completed], reviews = [], comment = {}, current = {}, event, livePR,
   edits = [final, progress], mergeBase} = {}) {
   return check({runs, reviews, mergeBase, event, livePR, comments: [{...walkthrough, ...comment}],
