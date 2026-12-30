@@ -149,6 +149,8 @@ test('checks the exact in-progress range and subsequent completion of a clean re
 const refresh = {...progress, editedAt: '2026-12-30T01:59:00Z', diff: progress.diff + '\nStatus updated'};
 test('accepts bot status refreshes with identical ranges regardless of edit order', () =>
   clean({edits: [refresh, final, progress]}));
+test('allows a refresh in the same second as a distinct completion after the original scope', () =>
+  clean({edits: [{...refresh, editedAt: final.editedAt}, final, progress]}));
 test('links the scope by review ID when the check starts after the progress edit', () =>
   clean({edits: [final, {...progress, editedAt: '2026-12-30T01:57:33Z'}]}));
 test('checks the merge base for a clean review when the base advanced', () =>
@@ -191,6 +193,8 @@ for (const [name, params] of [
   ['conflicting refresh', {edits: [final, progress, {...refresh, diff: refresh.diff.replace(base, other)}]}],
   ['untrusted refresh', {edits: [final, progress, {...refresh, editor: null}]}],
   ['late refresh', {edits: [final, progress, {...refresh, editedAt: '2026-12-30T02:02:19Z'}]}],
+  ['no earlier scope', {edits: [final, {...progress, editedAt: final.editedAt}]}],
+  ['progress carrying completion markers', {edits: [progress, {...final, diff: refresh.diff + '\n' + final.diff}]}],
   ['ambiguous markers', {edits: [final, {...progress, diff: progress.diff.repeat(2)}]}],
   ['missing scope', {edits: [final]}],
   ['missing proof of completion', {edits: [progress]}],

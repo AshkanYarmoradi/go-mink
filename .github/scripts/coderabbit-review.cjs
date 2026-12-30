@@ -109,12 +109,19 @@ function verifiedScope(run, revisions, bot, target, coverage) {
   const ranges = progress.map(edit => progressRange(edit.diff, identifier));
   const [scope] = ranges;
   if (!scope || ranges.some(range => range?.[0] !== scope[0])) return;
-  const lastReport = Math.max(...progress.map(edit => Date.parse(edit.editedAt)));
-  if (revisions.some(edit =>
-    edit.editor?.id === bot && Date.parse(edit.editedAt) > lastReport &&
-    Date.parse(edit.editedAt) >= Date.parse(run.started_at) &&
-    Date.parse(edit.editedAt) <= Date.parse(run.completed_at) &&
-    edit.diff?.includes(coverage) && edit.diff.split('\n').includes(target.line))) return scope;
+  // A refresh and completion can share a second. Still require an earlier
+  // scope declaration and a distinct final revision with no progress block.
+  const times = progress.map(edit => Date.parse(edit.editedAt));
+  const first = Math.min(...times);
+  const last = Math.max(...times);
+  const completed = revisions.some(edit => {
+    const time = Date.parse(edit.editedAt);
+    return edit.editor?.id === bot && time > first && time >= last &&
+      time >= Date.parse(run.started_at) && time <= Date.parse(run.completed_at) &&
+      edit.diff?.includes(coverage) && !edit.diff.includes(progressStart) &&
+      edit.diff.split('\n').includes(target.line);
+  });
+  if (completed) return scope;
 }
 
 function matchesPullRequest(api, pr, run) {
