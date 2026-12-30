@@ -143,7 +143,7 @@ test('uses repository REST paths and the global GraphQL endpoint for a clean rev
 function clean({runs = [completed], reviews = [], comment = {}, current = {}, event, livePR,
   edits = [final, progress], mergeBase} = {}) {
   return check({runs, reviews, mergeBase, event, livePR, comments: [{...walkthrough, ...comment}],
-    current: {body: final.diff, editor: bot, userContentEdits: {nodes: edits}, ...current}});
+    current: {body: comment.body ?? final.diff, editor: bot, userContentEdits: {nodes: edits}, ...current}});
 }
 test('checks the exact in-progress range and subsequent completion of a clean review', () => clean());
 const refresh = {...progress, editedAt: '2026-12-30T01:59:00Z', diff: progress.diff + '\nStatus updated'};
@@ -162,13 +162,25 @@ for (const [name, params] of [
   ['updated fork', {...forkRun, livePR: {...forkPR, head: {...forkPR.head, sha: other}}}],
   ['unassociated same-repo check', {...forkRun, event: pr}],
   ['absent PR metadata', {runs: [{...completed, pull_requests: null}]}],
+  ['missing output', {runs: [{...completed, output: null}]}],
+  ['incomplete result', {runs: [{...completed, output: {
+    summary: completed.output.summary.replace('Review completed', 'Review in progress'),
+  }}]}],
   ['different PR', {runs: [{...completed, pull_requests: [{...pr, number: 350}]}]}],
+  ['different PR base', {runs: [{...completed, pull_requests: [{...pr, base: {...pr.base, sha: other}}]}]}],
+  ['different PR head', {runs: [{...completed, pull_requests: [{...pr, head: {...pr.head, sha: other}}]}]}],
   ['different PR link', {runs: [{...completed, output: {summary: completed.output.summary.replace('351', '3510')}}]}],
   ['different app', {comment: {performed_via_github_app: {id: 1}}}],
   ['different author', {comment: {user: {...walkthrough.user, id: 1}}}],
+  ['non-bot author', {comment: {user: {...walkthrough.user, type: 'User'}}}],
+  ['missing bot identity', {comment: {user: review.user}}],
+  ['missing generated prefix', {comment: {body: final.diff.slice(stamp.length)}}],
+  ['missing reviewed marker', {comment: {body: final.diff.replace('"reviewed"', '"pending"')}}],
   ['different editor', {current: {editor: {id: 'someone'}}}],
   ['changed comment', {current: {body: 'updated'}}],
   ['different scope editor', {edits: [final, {...progress, editor: null}]}],
+  ['untrusted completion', {edits: [{...final, editor: null}, progress]}],
+  ['deleted progress edit', {edits: [final, {...progress, diff: null}]}],
   ['different coverage', {comment: {body: final.diff.replace(head, other)}}],
   ['different run', {edits: [final, {...progress, diff: progress.diff.replace(reviewID, 'other')}]}],
   ['different completion scope', {edits: [{...final, diff: final.diff.replace('scope=test', 'scope=other')}, progress]}],
