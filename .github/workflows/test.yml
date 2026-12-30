@@ -103,6 +103,7 @@ jobs:
         run: docker compose -f docker-compose.test.yml down
 
       - name: Collect coverage for GitHub review checks
+        id: node_coverage
         # SonarQube still runs when the Go tests or coverage gate fail.
         if: ${{ !cancelled() }}
         run: |
@@ -148,6 +149,7 @@ jobs:
         continue-on-error: true
 
       - name: Verify downloaded coverage reports
+        id: verify_coverage
         if: needs.test.result == 'success'
         run: |
           test -s coverage.out
@@ -174,6 +176,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Test coverage reporting
+        run: bash .github/scripts/test-coverage.sh
 
       - name: Test branch rejection diagnostics
         shell: bash
