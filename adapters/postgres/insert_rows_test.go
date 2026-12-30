@@ -136,13 +136,16 @@ func TestInsertRowsDefaultsAndConflict(t *testing.T) {
 	check(0)
 	start := make(chan struct{})
 	done := make(chan error, 4)
-	for range cap(done) {
+	for i := range cap(done) {
 		tx, err := db.BeginTx(ctx, nil)
 		require.NoError(t, err)
+		// Race only on the conflict target (id). Reusing the same payload
+		// can also violate the separate unique constraint tested above.
+		attempt := plan("concurrent", []byte(fmt.Sprintf("payload-%d", i)))
 		go func() {
 			defer func() { _ = tx.Rollback() }()
 			<-start
-			n, err := repo.WithTx(tx).InsertRows(ctx, p)
+			n, err := repo.WithTx(tx).InsertRows(ctx, attempt)
 			if err == nil && n == 1 {
 				_, err = tx.ExecContext(ctx, "INSERT INTO "+audit+" VALUES ('concurrent')")
 			}
