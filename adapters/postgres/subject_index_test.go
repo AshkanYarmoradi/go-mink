@@ -16,10 +16,7 @@ import (
 
 func setupSubjectIndex(t *testing.T) (*SubjectIndex, func()) {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("Skipping PostgreSQL integration test in short mode")
-	}
-	url := getTestDatabaseURL(t)
+	url := requireIntegration(t)
 	db, err := sql.Open("pgx", url)
 	require.NoError(t, err)
 	if err := db.Ping(); err != nil {
@@ -41,10 +38,7 @@ func setupSubjectIndex(t *testing.T) (*SubjectIndex, func()) {
 }
 
 func TestSubjectIndex_LongTableNameInitializes(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping PostgreSQL integration test in short mode")
-	}
-	url := getTestDatabaseURL(t)
+	url := requireIntegration(t)
 	db, err := sql.Open("pgx", url)
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()

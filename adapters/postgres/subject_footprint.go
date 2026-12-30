@@ -25,6 +25,10 @@ var (
 	_ adapters.SagaCorrelationTypeFinder         = (*SagaStore)(nil)
 )
 
+// Bound initial allocations even for large batches of duplicate or empty IDs.
+// The buffers grow as needed for distinct IDs.
+const maxInitialIDs = 1024
+
 // dedupeIDs returns ids with empty strings dropped and duplicates removed,
 // preserving first-seen order. It returns nil when nothing remains, so callers
 // can short-circuit with (0, nil) without touching the database.
@@ -32,8 +36,9 @@ func dedupeIDs(ids []string) []string {
 	if len(ids) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(ids))
-	out := make([]string, 0, len(ids))
+	hint := min(len(ids), maxInitialIDs)
+	seen := make(map[string]struct{}, hint)
+	out := make([]string, 0, hint)
 	for _, id := range ids {
 		if id == "" {
 			continue
@@ -51,7 +56,7 @@ func dedupeIDs(ids []string) []string {
 }
 
 // textArrayLiteral renders ids as a PostgreSQL array literal ({"a","b"}) for use
-// as a single bound parameter in `col = ANY($n::text[])`.
+// as a single bound parameter with an explicit text[] cast.
 //
 // The literal form is used rather than a driver-native []string because the
 // stores accept any *sql.DB: pgx encodes a Go string into any text-format type
@@ -62,7 +67,7 @@ func dedupeIDs(ids []string) []string {
 // the word NULL are matched literally.
 func textArrayLiteral(ids []string) string {
 	var b strings.Builder
-	b.Grow(len(ids) * 16)
+	b.Grow(min(len(ids), maxInitialIDs) * 16)
 	b.WriteByte('{')
 	for i, id := range ids {
 		if i > 0 {

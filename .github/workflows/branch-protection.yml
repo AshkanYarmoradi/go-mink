@@ -14,6 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Verify PR comes from this repository's develop branch
+        id: reject
         # Both conditions are required. github.head_ref alone is bypassable: a fork can
         # name any branch "develop", so the head must also live in this repository
         # (github.event.pull_request.head.repo.full_name == github.repository).
@@ -26,7 +27,7 @@ jobs:
           SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           TARGET_REPO: ${{ github.repository }}
         run: |
-          echo "❌ ERROR: Pull requests to 'main' must originate from the 'develop' branch of '${TARGET_REPO}' (not a fork)."
+          echo "❌ ERROR: Pull requests to 'main' must originate from the 'develop' branch of '${TARGET_REPO}' (not a fork)." >&2
           # Safely reference the environment variables using standard shell syntax
-          echo "Current source is '${SOURCE_REPO}' @ '${SOURCE_BRANCH}'."
+          echo "Current source is '${SOURCE_REPO}' @ '${SOURCE_BRANCH}'." >&2
           exit 1

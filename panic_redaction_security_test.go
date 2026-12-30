@@ -259,8 +259,23 @@ func TestSafeErrorMessage(t *testing.T) {
 			wantOK: false,
 		},
 		{
-			name:   "typed nil receiver that dereferences itself is contained",
+			name:   "nil error has no message",
+			err:    nil,
+			wantOK: false,
+		},
+		{
+			name:   "typed nil receiver is rejected even when Error would return a message",
+			err:    (*runtime.PanicNilError)(nil),
+			wantOK: false,
+		},
+		{
+			name:   "typed nil type assertion error has no message",
 			err:    (*runtime.TypeAssertionError)(nil),
+			wantOK: false,
+		},
+		{
+			name:   "uninitialized type assertion error has no message",
+			err:    &runtime.TypeAssertionError{},
 			wantOK: false,
 		},
 	}
@@ -275,11 +290,8 @@ func TestSafeErrorMessage(t *testing.T) {
 	}
 }
 
-// TestPanicValueSummary_NeverPanics pins that the summary is safe to call from
-// inside a deferred recover for runtime-package values whose Error method
-// cannot be trusted: typed nils and a zero value whose Error method may
-// dereference nil type descriptors depending on the Go version. The result is
-// either the message or the type-only fallback, but never a second panic.
+// TestPanicValueSummary_NeverPanics checks the public recovery path with
+// typed nils and uninitialized runtime errors.
 func TestPanicValueSummary_NeverPanics(t *testing.T) {
 	tests := []struct {
 		name  string
