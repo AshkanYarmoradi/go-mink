@@ -20,7 +20,7 @@ const review = {
     '8790372331138478389017c5e319b060dd3ddd16 and c49e66ef6dac53a476cc62752e8d033dba4cfb59.',
 };
 
-function check({runs = [run], reviews = [review], mergeBase = base, comments, current, event = pr, livePR} = {}) {
+function check({runs = [run], reviews = [review], mergeBase = base, comments, pages, event = pr, livePR} = {}) {
   function api(path, ...flags) {
     if (path.startsWith('/commits/' + head + '/check-runs?')) {
       return JSON.stringify({check_runs: typeof runs === 'function' ? runs() : runs});
@@ -36,8 +36,8 @@ function check({runs = [run], reviews = [review], mergeBase = base, comments, cu
     }
     if (path === 'graphql') {
       assert.match(flags[1], /userContentEdits/);
-      assert.deepEqual(flags.slice(2), ['-f', 'id=walkthrough']);
-      return JSON.stringify({data: {node: current}});
+      assert.deepEqual(flags.slice(2), ['-f', 'id=walkthrough', '--paginate', '--slurp']);
+      return JSON.stringify(pages);
     }
     assert.equal(path, '/compare/' + base + '...' + head);
     assert.deepEqual(flags, ['--jq', '.merge_base_commit.sha']);
@@ -94,13 +94,13 @@ const completed = {
 const stamp = '<!-- coderabbit-ai-generated:v1 -->\n';
 const reviewID = 'a6af4142-7ead-4a39-b9de-56c0b7ac7315';
 const progress = {
-  editor: bot, editedAt: '2026-12-30T01:57:45Z',
+  id: 'initial', editor: bot, editedAt: '2026-12-30T01:57:45Z',
   diff: stamp + '<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n' +
     '- **Run ID**: `' + reviewID + '`\n' +
     review.body + '\n<!-- end of auto-generated comment: review in progress by coderabbit.ai -->',
 };
 const final = {
-  editor: bot, editedAt: '2026-12-30T02:02:15Z',
+  id: 'final', editor: bot, editedAt: '2026-12-30T02:02:15Z',
   diff: stamp + '<!-- final_review_risk_coverage:{"sourceCommitId":"' + head +
     '","coveredCommitId":"' + head + '","kind":"reviewed"} -->\n' +
     '<!-- final_review_risk_target https://app.coderabbit.ai/change-stack/owner/repo/pull/351/commits/' +
@@ -110,6 +110,12 @@ const walkthrough = {
   node_id: 'walkthrough', user: {...review.user, node_id: bot.id},
   performed_via_github_app: run.app, body: final.diff,
 };
+
+function historyPage(nodes, {totalCount = nodes.length, hasNextPage = false, ...current} = {}) {
+  const pageInfo = {hasNextPage, endCursor: 'cursor'};
+  const userContentEdits = {nodes, totalCount, pageInfo};
+  return {data: {node: {body: final.diff, editor: bot, userContentEdits, ...current}}};
+}
 
 test('uses repository REST paths and the global GraphQL endpoint for a clean review', async t => {
   const repo = 'repos/' + process.env.GITHUB_REPOSITORY;
@@ -129,24 +135,27 @@ test('uses repository REST paths and the global GraphQL endpoint for a clean rev
       return JSON.stringify([[], [walkthrough]]);
     }
     assert.equal(endpoint, 'graphql');
-    assert.deepEqual(flags, ['-f', flags[1], '-f', 'id=walkthrough']);
-    assert.match(flags[1], /^query=query\(\$id: ID!\)/);
+    assert.deepEqual(flags, ['-f', flags[1], '-f', 'id=walkthrough', '--paginate', '--slurp']);
+    assert.match(flags[1], /^query=query\(\$id: ID!, \$endCursor: String\)/);
     assert.match(flags[1], /node\(id: \$id\)/);
-    assert.match(flags[1], /userContentEdits/);
-    const node = {body: final.diff, editor: bot, userContentEdits: {nodes: [final, progress]}};
-    return JSON.stringify({data: {node}});
+    assert.match(flags[1], /userContentEdits\(first: 100, after: \$endCursor\)/);
+    assert.match(flags[1], /pageInfo \{ hasNextPage endCursor \}/);
+    return JSON.stringify([historyPage([final, progress])]);
   });
   await verify(pr);
   assert.equal(exec.mock.callCount(), 4);
 });
 
-function clean({runs = [completed], reviews = [], comment = {}, current = {}, event, livePR,
+function clean({runs = [completed], reviews = [], comment = {}, current = {}, event, livePR, pages,
   edits = [final, progress], mergeBase} = {}) {
   return check({runs, reviews, mergeBase, event, livePR, comments: [{...walkthrough, ...comment}],
-    current: {body: comment.body ?? final.diff, editor: bot, userContentEdits: {nodes: edits}, ...current}});
+    pages: pages ?? [historyPage(edits, {body: comment.body ?? final.diff, ...current})]});
 }
 test('checks the exact in-progress range and subsequent completion of a clean review', () => clean());
-const refresh = {...progress, editedAt: '2026-12-30T01:59:00Z', diff: progress.diff + '\nStatus updated'};
+const refresh = {...progress, id: 'refresh', editedAt: '2026-12-30T01:59:00Z', diff: progress.diff + '\nStatus updated'};
+const firstPage = historyPage([final], {totalCount: 2, hasNextPage: true});
+test('finds the authenticated range on a later page of edits', () =>
+  clean({pages: [firstPage, historyPage([progress], {totalCount: 2})]}));
 test('accepts bot status refreshes with identical ranges regardless of edit order', () =>
   clean({edits: [refresh, final, progress]}));
 test('allows a refresh in the same second as a distinct completion after the original scope', () =>
@@ -160,6 +169,15 @@ const forkPR = {...pr, head: {sha: head, repo: {id: 2}}};
 const forkRun = {runs: [{...completed, pull_requests: []}], event: forkPR, livePR: forkPR};
 test('confirms an unassociated fork check against the live PR', () => clean(forkRun));
 for (const [name, params] of [
+  ['empty history', {pages: []}],
+  ['truncated history', {current: {hasNextPage: true}}],
+  ['inconsistent count', {current: {totalCount: 3}}],
+  ['overlapping pages', {pages: [historyPage([final, progress], {totalCount: 3, hasNextPage: true}),
+    historyPage([progress], {totalCount: 3})]}],
+  ['later page with conflicting scope', {pages: [historyPage([final, progress], {totalCount: 3, hasNextPage: true}),
+    historyPage([{...refresh, diff: refresh.diff.replace(base, other)}], {totalCount: 3})]}],
+  ['partial GraphQL result', {pages: [{...historyPage([final, progress]), errors: [{message: 'incomplete'}]}]}],
+  ['editor changed between pages', {pages: [firstPage, historyPage([progress], {totalCount: 2, editor: null})]}],
   ['different fork', {...forkRun, livePR: pr}],
   ['updated fork', {...forkRun, livePR: {...forkPR, head: {...forkPR.head, sha: other}}}],
   ['unassociated same-repo check', {...forkRun, event: pr}],

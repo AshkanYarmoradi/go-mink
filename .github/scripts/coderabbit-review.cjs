@@ -41,17 +41,37 @@ function coversPR(api, pr, match) {
 
 // CodeRabbit replaces the in-progress range with a coverage marker on clean
 // reviews. Read the bot's own revisions, never a range quoted in the summary.
-const history = `query($id: ID!) {
+const history = `query($id: ID!, $endCursor: String) {
   node(id: $id) {
     ... on IssueComment {
       body
       editor { ... on Bot { id } }
-      userContentEdits(first: 100) {
-        nodes { editedAt editor { ... on Bot { id } } diff }
+      userContentEdits(first: 100, after: $endCursor) {
+        totalCount
+        nodes { id editedAt editor { ... on Bot { id } } diff }
+        pageInfo { hasNextPage endCursor }
       }
     }
   }
 }`;
+
+function walkthroughHistory(api, comment, bot) {
+  const pages = JSON.parse(api('graphql', '-f', 'query=' + history, '-f', 'id=' + comment.node_id,
+    '--paginate', '--slurp'));
+  const revisions = [];
+  for (const [index, page] of pages.entries()) {
+    const current = page.data?.node;
+    if (page.errors?.length || current?.editor?.id !== bot || current.body !== comment.body) return [];
+    const edits = current.userContentEdits;
+    if (edits.pageInfo?.hasNextPage !== (index < pages.length - 1)) return [];
+    revisions.push(...edits.nodes);
+  }
+  // A truncated response or a moving page boundary could hide a conflicting scope.
+  const unique = new Set(revisions.map(edit => edit.id));
+  if (unique.size !== revisions.length ||
+      pages.some(page => page.data.node.userContentEdits.totalCount !== revisions.length)) return [];
+  return revisions;
+}
 
 // The check links to the PR with a scope key. The final walkthrough links
 // that same key to the reviewed commit and the run ID from the progress edit.
@@ -80,10 +100,7 @@ function reviewedWalkthrough(api, pr, run, comment) {
 
   const target = reviewTarget(pr, run, comment.body);
   if (!target) return false;
-  const {data} = JSON.parse(api('graphql', '-f', 'query=' + history, '-f', 'id=' + comment.node_id));
-  const current = data.node;
-  if (current.editor?.id !== bot || current.body !== comment.body) return false;
-  const scope = verifiedScope(run, current.userContentEdits.nodes, bot, target, coverage);
+  const scope = verifiedScope(run, walkthroughHistory(api, comment, bot), bot, target, coverage);
   return coversPR(api, pr, scope);
 }
 
