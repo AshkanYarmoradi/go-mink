@@ -7,7 +7,7 @@ require (
 	charm.land/bubbletea/v2 v2.4.1
 	charm.land/huh/v2 v2.0.3
 	charm.land/lipgloss/v2 v2.1.1
-	github.com/aws/aws-sdk-go-v2 v1.51.2
+	github.com/aws/aws-sdk-go-v2 v1.51.4
 	github.com/aws/aws-sdk-go-v2/service/kms v1.66.0
 	github.com/aws/aws-sdk-go-v2/service/sns v1.50.3
 	github.com/charmbracelet/colorprofile v0.4.3
@@ -31,7 +31,7 @@ require (
 	github.com/atotto/clipboard v0.1.4 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.20 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.20 // indirect
-	github.com/aws/smithy-go v1.32.1 // indirect
+	github.com/aws/smithy-go v1.33.1 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bits-and-blooms/bitset v1.30.2 // indirect
 	github.com/catppuccin/go v0.3.0 // indirect
